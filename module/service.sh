@@ -1,0 +1,60 @@
+#!/system/bin/sh
+# 开机 late_start 阶段执行：等系统启动完成后拉起网关守护进程
+MODDIR=${0%/*}
+CTL="$MODDIR/agent2api-ctl"
+DATA=/data/adb/agent2api
+LOGD="$DATA/logs"
+BOOTLOG="$LOGD/boot.log"
+
+until [ "$(getprop sys.boot_completed)" = "1" ]; do sleep 3; done
+sleep 5   # 留点时间给网络栈
+
+# 单级 mkdir，避免部分设备的 busybox mkdir -p 从 / 开始时报 EINVAL。
+make_dir() {
+  [ -d "$1" ] || (umask 077; mkdir "$1") || [ -d "$1" ]
+}
+regular_or_missing() {
+  [ ! -L "$1" ] && { [ ! -e "$1" ] || [ -f "$1" ]; }
+}
+boot_warn() {
+  printf 'Agent2API: %s\n' "$*" >&2
+  [ ! -x /system/bin/log ] || /system/bin/log -p w -t Agent2API "boot: $*" || :
+}
+
+
+# 运行状态由 controller 按进程所有权处理；不删除手动启动刚写入的状态或锁。
+if [ "$(sh "$CTL" get A2A_AUTOSTART)" = "0" ]; then
+  sh "$CTL" desc
+  exit 0
+fi
+
+# 先打开并试写日志；一旦调用了 controller，即使后续日志写入失败也不重试。
+if make_dir "$DATA" && make_dir "$LOGD" && regular_or_missing "$BOOTLOG"; then
+  saved_umask=$(umask)
+  umask 077
+  started=0 recorded=0
+  {
+    umask "$saved_umask"
+    if printf '\n[%s] agent2api-ctl start\n' "$(date '+%F %T')"; then
+      started=1
+      if sh "$CTL" start; then rc=0; else rc=$?; fi
+      printf '[%s] agent2api-ctl start exit=%s\n' "$(date '+%F %T')" "$rc" && recorded=1
+    fi
+  } >> "$BOOTLOG" 2>&1 || :
+  umask "$saved_umask"
+  if [ "$started" = 1 ]; then
+    [ "$recorded" = 1 ] || boot_warn "无法写入 $BOOTLOG；agent2api-ctl start exit=$rc"
+    exit "$rc"
+  fi
+fi
+
+boot_warn "无法写入 $BOOTLOG；继续启动"
+if [ -x /system/bin/log ]; then
+  if output=$(sh "$CTL" start 2>&1); then rc=0; else rc=$?; fi
+  if [ -n "$output" ]; then
+    printf '%s\n' "$output" | while IFS= read -r line; do boot_warn "start: $line"; done
+  fi
+  boot_warn "agent2api-ctl start exit=$rc"
+  exit "$rc"
+fi
+sh "$CTL" start

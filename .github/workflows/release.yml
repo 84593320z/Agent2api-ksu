@@ -1,0 +1,47 @@
+name: Release KSU Module
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify shell syntax and core integrity
+        run: |
+          sh -n module/agent2api-ctl
+          sh -n module/libexec/launch.sh
+          sh -n module/customize.sh
+          sh -n module/service.sh
+          sh -n module/action.sh
+          sh -n module/uninstall.sh
+          node -e '
+            const fs = require("fs");
+            const html = fs.readFileSync("module/webroot/index.html", "utf8");
+            const m = html.match(/<script>([\s\S]*)<\/script>/);
+            new Function(m[1]);
+          '
+
+      - name: Package module ZIP
+        run: |
+          VER=$(grep '^version=' module/module.prop | cut -d= -f2)
+          ZIP_NAME="agent2api-ksu-v${VER}.zip"
+          (cd module && zip -r9 "../${ZIP_NAME}" .)
+          sha256sum "${ZIP_NAME}" > "${ZIP_NAME}.sha256"
+          echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
+
+      - name: Upload Release Asset
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            ${{ env.ZIP_NAME }}
+            ${{ env.ZIP_NAME }}.sha256

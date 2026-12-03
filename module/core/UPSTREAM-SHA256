@@ -1,0 +1,4 @@
+release=v3.6.1-beta.1
+asset=agent2api-server-linux-arm64.tar.gz
+asset_sha256=26eccca18cc34e48aa313e918e69d668ad5a41a34320c64faf74de923cad2c2f
+server_sha256=2916780dc015baa9c72c970e79537dca50492e4634904e0f3880e2bb7d47a60c

@@ -1,0 +1,13 @@
+MODIFICATION NOTICE: The bundled upstream admin UI is based on official Agent2API v3.6.1-beta.1 but is not byte-for-byte upstream. Four UI files are locally modified: `module/core/ui/app.js` restricts `postMessage` target origins (`pushPanelToken` and `pushPanelTheme`) from `'*'` to `window.location.origin`; `module/core/ui/login.html` adapts to the single-token cookie probe, syncs `workbuddy-desktop-theme`, and wraps UI strings with `t(...)`; `module/core/ui/sw.js` scopes cache deletion, avoids caching redirected responses, and provides bilingual offline text; and `module/core/ui/m/mobile.css` defines missing `--fc-line`, `--fc-text-dim`, and `--fc-text-muted` CSS variables. The other 165 of 169 UI files retain upstream bytes.
+
+The ARM64 server bytes match the official Agent2API v3.6.1-beta.1 release asset.
+Release: https://github.com/aimod-cc/Agent2API/releases/tag/v3.6.1-beta.1
+Source commit: 96bbc07cf947913a295a0d9a08c38e2e048a2d84
+ARM64 asset: https://github.com/aimod-cc/Agent2API/releases/download/v3.6.1-beta.1/agent2api-server-linux-arm64.tar.gz
+GitHub checksum: https://github.com/aimod-cc/Agent2API/releases/download/v3.6.1-beta.1/agent2api-server-linux-arm64.tar.gz.sha256
+Asset SHA-256: 26eccca18cc34e48aa313e918e69d668ad5a41a34320c64faf74de923cad2c2f
+Server SHA-256: 2916780dc015baa9c72c970e79537dca50492e4634904e0f3880e2bb7d47a60c
+Server crate: https://github.com/aimod-cc/Agent2API/tree/96bbc07cf947913a295a0d9a08c38e2e048a2d84/desktop-tauri/src-tauri/server
+Cargo.lock: https://github.com/aimod-cc/Agent2API/blob/96bbc07cf947913a295a0d9a08c38e2e048a2d84/desktop-tauri/src-tauri/Cargo.lock
+ARM64 build: https://github.com/aimod-cc/Agent2API/blob/96bbc07cf947913a295a0d9a08c38e2e048a2d84/Dockerfile
+License: AGPL-3.0-only; see licenses/Agent2API-LICENSE-AGPL-3.0.txt. The upstream server was not rebuilt locally. The locally modified UI source files are included under module/core/ui/ and are disclosed above.

@@ -1,0 +1,2493 @@
+#!/system/bin/sh
+# ─────────────────────────────────────────────────────────────────────────────
+# Agent2API KSU 模块控制脚本（开机自启 / 管理页 / 操作按钮 / 命令行 共用这一个入口）
+#
+#   agent2api-ctl start | stop | restart | status | status-json | is-running
+#   agent2api-ctl log [行数]              网关日志（默认 200 行）
+#   agent2api-ctl get KEY                 读取配置
+#   agent2api-ctl set KEY VALUE           写入配置（重启网关后生效）
+#   agent2api-ctl unset KEY               删除配置（回落默认值）
+#   agent2api-ctl lan on|off              允许 / 禁止局域网访问（运行中会自动重启）
+#   agent2api-ctl check-update            查询上游最新版本
+#   agent2api-ctl update [tag] [--force]  在线更新 Agent2API 内核（不用重刷模块）
+#   agent2api-ctl rollback [--with-db]    回滚到上一个内核（--with-db 同时恢复切换前的数据库）
+#   agent2api-ctl fix-owner FILE          把网关写进其它 App 目录的文件还原属主与 SELinux 标签
+#   agent2api-ctl probe-root              隔离根目录自检（另起一个临时命名空间，不影响正在运行的网关）
+#   agent2api-ctl doctor                  环境自检
+#
+# 命令行用法：su -c sh /data/adb/modules/agent2api/agent2api-ctl status
+# ─────────────────────────────────────────────────────────────────────────────
+
+SELF=$(readlink -f "$0" 2>/dev/null || echo "$0")
+MODDIR=${SELF%/*}
+
+# 统一切到 busybox ash（standalone）：unshare / chroot / nsenter / mount --make-rprivate
+# 在各家 ROM 的 toybox 里参差不齐，KernelSU / APatch / Magisk 自带的 busybox 口径最稳。
+if [ -z "$A2A_IN_BB" ]; then
+  for _bb in /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox /data/adb/magisk/busybox; do
+    if [ -x "$_bb" ]; then
+      export A2A_IN_BB=1 A2A_BB="$_bb" ASH_STANDALONE=1
+      exec "$_bb" sh "$SELF" "$@"
+    fi
+  done
+  export A2A_IN_BB=0 A2A_BB=""
+fi
+
+# ── 路径 ─────────────────────────────────────────────────────────────────────
+DATA=/data/adb/agent2api            # 数据目录：模块更新 / 重刷 / 卸载（默认）都不动它
+ENVF=$DATA/agent2api.env            # 用户配置（覆盖 defaults）
+DEFENV=$MODDIR/defaults/agent2api.env
+HOMED=$DATA/home                    # AGENT2API_PROXY_HOME：库、凭据、插件（home/plugins）
+DBF=$HOMED/agent2api.db             # 上游唯一的 SQLite 库
+ETCD=$DATA/etc                      # 隔离根 /etc 里网关专用的文件
+LOGD=$DATA/logs
+LOG=$LOGD/gateway.log
+SUPLOG=$LOGD/supervisor.log
+RUND=$DATA/run
+TMPD=$DATA/tmp
+CORED=$DATA/core
+ACTIVE=$CORED/active                # 模块统一维护的活动内核
+GOOD=$CORED/good                    # 最近一次通过健康检查的内核（自动回滚目标）
+PREV=$CORED/previous                # 再上一个健康内核（手动回滚目标）
+DBB=$CORED/db-backup                # 新内核第一次启动前的数据库备份（回滚时恢复用）
+STAGE=$CORED/.staging
+BUNDLED=$MODDIR/core                # 模块自带内核（首次释放 / 模块升级带来新内核时使用）
+PIDF=$RUND/gateway.pid
+SUPF=$RUND/supervisor.pid
+TICKF=$RUND/ticker.pid
+STOPF=$RUND/stop
+STATEF=$RUND/state
+MODEF=$RUND/mode
+PENDF=$RUND/pending-core
+PENDDB=$RUND/pending-db
+FORCEL=$RUND/force-legacy            # 隔离根模式下连续启动失败：本次运行改用兼容模式
+LATESTF=$RUND/latest.v2             # 单个原子记录：版本 / 通道 / 来源 / 检查时间
+BLOCKF=$CORED/blocked
+HEALTHD=$CORED/healthy                  # cores that passed HTTP readiness at least once
+LIVEF=$RUND/launch.conf              # host|proxy-port|panel-port used by the live gateway
+LIB=$MODDIR/runtime/lib
+LD=$LIB/ld-linux-aarch64.so.1
+UPSTREAM=aimod-cc/Agent2API
+ASSET=agent2api-server-linux-arm64.tar.gz
+WAKE=agent2api
+
+# 由模块托管、不允许用户覆盖的键
+DENY_KEYS=" AGENT2API_PROXY_HOME AGENT2API_UI_DIR AGENT2API_SELF_UPDATE AGENT2API_SYSTEMD_UPDATE AGENT2API_DEPLOY WORKBUDDY_PROXY_HOME "
+
+# ── 小工具 ───────────────────────────────────────────────────────────────────
+# 逐级建目录。不用 mkdir -p：busybox 的 -p 会从 "/" 开始逐级 mkdir，而部分设备上
+# mkdir("/") 返回 EINVAL（不是 EEXIST），于是任何绝对路径都会报 "can't create directory '/'"。
+# 这里只对确实不存在的那几级调用普通 mkdir（busybox 不行再试系统 toybox）。
+mkd() {
+  for _mp in "$@"; do
+    _mq=${_mp%/}; _ml=""
+    while [ -n "$_mq" ] && [ ! -d "$_mq" ]; do _ml="$_mq $_ml"; _mn=${_mq%/*}; [ "$_mn" = "$_mq" ] && break; _mq=$_mn; done
+    for _mx in $_ml; do
+      mkdir "$_mx" 2>/dev/null || /system/bin/mkdir "$_mx" 2>/dev/null || [ -d "$_mx" ] \
+        || { echo "无法创建目录：$_mx" >&2; return 1; }
+    done
+  done
+  return 0
+}
+now() { date +%s; }
+# /proc/uptime is elapsed time, unaffected by clock/NTP adjustments.
+mono_ms() {
+  LC_ALL=C awk 'NR==1 && $1 ~ /^[0-9]+\.[0-9]+$/ {printf "%.0f\n", $1 * 1000; ok=1} END {exit !ok}' /proc/uptime 2>/dev/null
+}
+ms_seconds() { printf '%d.%03d\n' "$(($1 / 1000))" "$(($1 % 1000))"; }
+remaining_ms() {
+  local _rem_now
+  _rem_now=$(mono_ms) || return 1
+  printf '%s\n' "$(($1 - _rem_now))"
+}
+# BusyBox wget's -T is not an end-to-end timeout. Kill the single probe at the deadline.
+health_wget_until() {
+  local _hw_end=$1 _hw_pid _hw_left
+  shift
+  "$A2A_BB" wget -q -Y off -T 3 -O /dev/null "$1" >/dev/null 2>&1 & _hw_pid=$!
+  while kill -0 "$_hw_pid" 2>/dev/null; do
+    _hw_left=$(remaining_ms "$_hw_end") || _hw_left=0
+    if [ "$_hw_left" -le 0 ]; then kill -KILL "$_hw_pid" 2>/dev/null || :; return 1; fi
+    [ "$_hw_left" -le 50 ] || _hw_left=50
+    sleep "$(ms_seconds "$_hw_left")"
+  done
+  wait "$_hw_pid" 2>/dev/null
+}
+ts() { date '+%F %T'; }
+die() { echo "❌ $*" >&2; exit 1; }
+sup_log() { echo "[$(ts)] $*" >> "$SUPLOG"; }
+
+mkdirs() {
+  mkd "$DATA" "$HOMED" "$ETCD" "$LOGD" "$RUND" "$TMPD" "$CORED" || return 1
+  chmod 0700 "$DATA" 2>/dev/null
+}
+
+# Parse manually editable decimal settings before shell arithmetic.
+bounded_uint() {
+  local _bu_v=$1 _bu_min=$2 _bu_max=$3
+  case $_bu_v in ''|*[!0-9]*) return 1 ;; esac
+  while [ "${_bu_v#0}" != "$_bu_v" ]; do _bu_v=${_bu_v#0}; done
+  _bu_v=${_bu_v:-0}
+  [ ${#_bu_v} -le 6 ] || return 1
+  [ "$_bu_v" -ge "$_bu_min" ] && [ "$_bu_v" -le "$_bu_max" ] || return 1
+  printf '%s\n' "$_bu_v"
+}
+
+# Validate literal IPv4/IPv6 addresses without DNS or non-BusyBox dependencies.
+is_ip_literal() {
+  printf '%s\n' "$1" | awk '
+    function ipv4(s, a, n, i) {
+      n=split(s,a,"[.]"); if (n != 4) return 0
+      for (i=1;i<=n;i++) if (a[i] !~ /^[0-9][0-9]?[0-9]?$/ || a[i]+0 > 255) return 0
+      return 1
+    }
+    function ipv6(s, a, n, i, groups, p) {
+      if (s !~ /^[0-9a-fA-F:]+$/ || s ~ /:::/) return 0
+      p=index(s,"::"); if (p && index(substr(s,p+2),"::")) return 0
+      if (!p && (substr(s,1,1)==":" || substr(s,length(s),1)==":")) return 0
+      n=split(s,a,":"); groups=0
+      for (i=1;i<=n;i++) { if (a[i]=="") continue; if (length(a[i])>4 || a[i] !~ /^[0-9a-fA-F]+$/) return 0; groups++ }
+      if (p) return groups < 8
+      return groups == 8
+    }
+    { if (ipv4($0) || ipv6($0)) exit 0; exit 1 }
+  '
+}
+
+load_env() {
+  # 守护进程长驻且一直复用自己的环境：先清掉上一轮导出的配置项，
+  # 否则从配置文件里删掉的键（例如 AGENT2API_PANEL_PORT）在面板重启后仍然生效。
+  for _k in $(env | sed -n 's/^\(AGENT2API_[A-Z0-9_]*\)=.*/\1/p; s/^\(WORKBUDDY_[A-Z0-9_]*\)=.*/\1/p; s/^\(A2A_[A-Z0-9_]*\)=.*/\1/p'); do
+    case "$_k" in A2A_IN_BB|A2A_BB) ;; *) unset "$_k" ;; esac
+  done
+  set -a
+  [ -f "$DEFENV" ] && . "$DEFENV"
+  [ -f "$ENVF" ] && . "$ENVF"
+  set +a
+  : "${AGENT2API_HOST:=127.0.0.1}"
+  : "${AGENT2API_PROXY_PORT:=3065}"
+  : "${A2A_DNS:=223.5.5.5 119.29.29.29}"
+  : "${A2A_ISOLATION:=auto}"
+  : "${A2A_AUTO_UPDATE:=2}"
+  : "${A2A_UPDATE_CHANNEL:=stable}"
+  case "$A2A_UPDATE_CHANNEL" in stable|beta) ;; *) A2A_UPDATE_CHANNEL=stable ;; esac
+  : "${A2A_OOM_ADJ:=-500}"
+  : "${A2A_LOG_MAX_KB:=5120}"
+  : "${A2A_DB_BACKUP_MAX_MB:=1024}"
+  AGENT2API_HOST=$(is_ip_literal "$AGENT2API_HOST" >/dev/null 2>&1 && printf %s "$AGENT2API_HOST" || printf 127.0.0.1)
+  AGENT2API_PROXY_PORT=$(bounded_uint "$AGENT2API_PROXY_PORT" 1 65535 2>/dev/null) || AGENT2API_PROXY_PORT=3065
+  if [ -n "${AGENT2API_PANEL_PORT:-}" ]; then AGENT2API_PANEL_PORT=$(bounded_uint "$AGENT2API_PANEL_PORT" 1 65535 2>/dev/null) || AGENT2API_PANEL_PORT=; fi
+  A2A_LOG_MAX_KB=$(bounded_uint "$A2A_LOG_MAX_KB" 256 999999 2>/dev/null) || A2A_LOG_MAX_KB=5120
+  A2A_DB_BACKUP_MAX_MB=$(bounded_uint "$A2A_DB_BACKUP_MAX_MB" 0 999999 2>/dev/null) || A2A_DB_BACKUP_MAX_MB=1024
+  # 小时去掉前导 0（"08" 在 shell 算术里是非法八进制），非法值回落 4
+  _hr=${A2A_AUTO_UPDATE_HOUR#0}; _hr=${_hr:-0}
+  case "$_hr" in [0-9]|1[0-9]|2[0-3]) A2A_AUTO_UPDATE_HOUR=$_hr ;; *) A2A_AUTO_UPDATE_HOUR=4 ;; esac
+}
+
+has_applet() { [ -n "$A2A_BB" ] && "$A2A_BB" --list 2>/dev/null | grep -qx "$1"; }
+
+# 进程是不是我们的（防 PID 复用误杀）
+is_ours() {
+  [ -n "$1" ] && [ -r "/proc/$1/cmdline" ] && tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null | grep -q "$2"
+}
+sup_pid()  { _p=$(cat "$SUPF" 2>/dev/null); is_ours "$_p" "_supervise" && echo "$_p"; }
+gw_pid()   { _p=$(cat "$PIDF" 2>/dev/null); is_ours "$_p" "agent2api" && echo "$_p"; }
+tick_pid() { _p=$(cat "$TICKF" 2>/dev/null); is_ours "$_p" "_ticker" && echo "$_p"; }
+alive()    { [ -n "$1" ] && kill -0 "$1" 2>/dev/null; }
+
+# 某进程组里残留的网关 / 插件进程全部 KILL（网关异常退出时可能留下插件子进程）。
+# 三重限定：进程组号 = 守护进程 PID（它是会话首进程）；命令行在 /data/adb/agent2api/ 下；
+# 不是本脚本自己（健康检查子 shell 等）。即便 PID 被复用，也不会误杀系统或其它 App 的进程。
+kill_group() {
+  _pg=$1; _skip=$2
+  [ -n "$_pg" ] || return 0
+  for _f in /proc/[0-9]*/stat; do
+    { read -r _l < "$_f"; } 2>/dev/null || continue
+    _pid=${_f#/proc/}; _pid=${_pid%/stat}
+    [ "$_pid" = "$_skip" ] && continue
+    # shellcheck disable=SC2086
+    set -- ${_l##*) }
+    [ "$3" = "$_pg" ] || continue
+    case "$(tr '\0' ' ' < "/proc/$_pid/cmdline" 2>/dev/null)" in
+      *agent2api-ctl*) ;;
+      */data/adb/agent2api/*) kill -9 "$_pid" 2>/dev/null ;;
+    esac
+  done
+  return 0
+}
+
+# ── 互斥锁：先在同一目录准备 owner，再以不覆盖的方式发布 ──────────────────────
+# 只移除观察到的那一代 owner 文件；不用 rm -rf 固定锁目录。rmdir 只删除
+# 空目录，所以并发回收者不会误删已经发布的新锁。
+# 写入调用方的局部变量。直接 read /proc/self/stat，而非 $$ 或命令替换：
+# 守护进程的后台快照子 shell 要用自己的 PID，不能冒用父进程的 PID。
+lock_read_stat() {
+  local _ls_stat
+  { IFS= read -r _ls_stat < "/proc/$1/stat"; } 2>/dev/null || return 1
+  _lock_pid=${_ls_stat%% *}
+  # 跳过可能含空格和括号的 comm；第 22 列 starttime 现在是第 20 个字段。
+  # shellcheck disable=SC2086
+  set -- ${_ls_stat##*) }
+  [ "$#" -ge 20 ] || return 1
+  _lock_start=${20}
+  case "$_lock_pid:$_lock_start" in :*|0:*|*:|*[!0-9:]*) return 1 ;; esac
+  case "$1" in Z|X|x) _lock_start=dead ;; esac
+  return 0
+}
+
+# Read a process generation by PID + start time, treating zombies as gone.
+pid_identity() {
+  local _lock_pid _lock_start
+  case "$1" in ''|0|*[!0-9]*) return 1 ;; esac
+  lock_read_stat "$1" && [ "$_lock_pid" = "$1" ] && [ "$_lock_start" != dead ] && printf '%s\n' "$_lock_start"
+}
+pid_identity_live() {
+  [ -n "$2" ] && [ "$(pid_identity "$1")" = "$2" ]
+}
+
+lock_owner_live() {
+  local _ol_id _ol_pid _ol_start _lock_pid _lock_start
+  case "${1##*/}" in
+    pid)
+      # 兼容旧版的 PID 标记；新锁只使用下方唯一的 owner 文件名。
+      _ol_pid=$(cat "$1" 2>/dev/null)
+      case "$_ol_pid" in ''|0|*[!0-9]*) return 1 ;; esac
+      is_ours "$_ol_pid" agent2api-ctl ;;
+    owner.*)
+      _ol_id=${1##*/}; _ol_id=${_ol_id#owner.}
+      _ol_pid=${_ol_id%%.*}; _ol_id=${_ol_id#*.}; _ol_start=${_ol_id%%.*}
+      case "$_ol_pid" in ''|0|*[!0-9]*) return 1 ;; esac
+      case "$_ol_start" in ''|*[!0-9]*) return 1 ;; esac
+      alive "$_ol_pid" || return 1
+      # 无法读取 stat 时宁可保留活进程的锁。
+      lock_read_stat "$_ol_pid" || return 0
+      [ "$_lock_pid" = "$_ol_pid" ] && [ "$_lock_start" = "$_ol_start" ] ;;
+    *) return 1 ;;
+  esac
+}
+
+# Treat zombies as gone; a live process in the original gateway group blocks stop success.
+group_alive() {
+  local _ga_pgid=$1 _ga_file _ga_line
+  case "$_ga_pgid" in ''|0|*[!0-9]*) return 1 ;; esac
+  for _ga_file in /proc/[0-9]*/stat; do
+    { IFS= read -r _ga_line < "$_ga_file"; } 2>/dev/null || continue
+    # shellcheck disable=SC2086
+    set -- ${_ga_line##*) }
+    [ "${3:-}" = "$_ga_pgid" ] || continue
+    case "${1:-}" in Z|X|x) continue ;; esac
+    return 0
+  done
+  return 1
+}
+
+lock_take() {  # $1=名字 $2=最长等待秒数
+  local _lt_dir="$RUND/$1.lock" _lt_wait=${2:-0} _lt_n=0 _lt_tmp _lt_stage _lt_mark _lt_owner
+  local _lock_pid _lock_start
+  lock_read_stat self || return 1
+  _lt_tmp=$(mktemp -d "$RUND/.lock.XXXXXX") || return 1
+  _lt_stage="$_lt_tmp/$1.lock"
+  _lt_mark="owner.$_lock_pid.$_lock_start.${_lt_tmp##*.}"
+  if ! { mkdir "$_lt_stage" && : > "$_lt_stage/$_lt_mark"; }; then
+    rm -rf "$_lt_tmp"; return 1
+  fi
+  while :; do
+    for _lt_owner in "$_lt_dir"/owner.* "$_lt_dir/pid"; do
+      [ -f "$_lt_owner" ] || continue
+      lock_owner_live "$_lt_owner" || rm -f "$_lt_owner"
+    done
+    [ ! -d "$_lt_dir" ] || rmdir "$_lt_dir" 2>/dev/null || :
+    # 移入父目录，固定目标为 $RUND/$1.lock，不依赖较新的 -T/-n 参数。
+    # 暂存目录已有 owner 标记；并发发布的目标必为非空目录，rename 不会替换。
+    if [ ! -e "$_lt_dir" ] && [ ! -L "$_lt_dir" ] &&
+       mv "$_lt_stage" "$RUND/" 2>/dev/null &&
+       [ ! -d "$_lt_stage" ] && [ -f "$_lt_dir/$_lt_mark" ]; then
+      rmdir "$_lt_tmp" 2>/dev/null || :
+      return 0
+    fi
+    if [ "$_lt_n" -ge "$_lt_wait" ]; then rm -rf "$_lt_tmp"; return 1; fi
+    sleep 1; _lt_n=$((_lt_n + 1))
+  done
+}
+
+lock_drop() {
+  local _ld_dir="$RUND/$1.lock" _ld_owner _lock_pid _lock_start
+  lock_read_stat self || return 1
+  for _ld_owner in "$_ld_dir/owner.$_lock_pid.$_lock_start."*; do
+    [ ! -f "$_ld_owner" ] || rm -f "$_ld_owner"
+  done
+  [ ! -d "$_ld_dir" ] || rmdir "$_ld_dir" 2>/dev/null || :
+}
+
+lock_busy() {
+  local _lb_owner
+  for _lb_owner in "$RUND/$1.lock"/owner.* "$RUND/$1.lock/pid"; do
+    [ -f "$_lb_owner" ] && lock_owner_live "$_lb_owner" && return 0
+  done
+  return 1
+}
+
+# ── 版本 ─────────────────────────────────────────────────────────────────────
+# 从 ELF 里读版本（不执行它——agent2api-server 没有 --version，执行就会起一个网关）。
+# 两个来源交叉确认：User-Agent 串 agent2api/X 与静态文件 ETag 前缀 W/"X-（都来自 CARGO_PKG_VERSION）。
+# 按「大小 + 修改时间」缓存，模块切换内核后自动失效。
+bin_version() {
+  _b=$1
+  [ -f "$_b" ] || { echo unknown; return; }
+  _sig=$(stat -c '%s %Y' "$_b" 2>/dev/null)
+  _cf="${_b%/*}/.a2a-version"
+  _hint=$(tr -d ' \t\r\n' < "${_b%/*}/VERSION" 2>/dev/null)
+  if [ -n "$_hint" ] && ! printf '%s\n' "$_hint" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+    _hint=""
+  fi
+  if [ -f "$_cf" ] && [ "$(sed -n 1p "$_cf")" = "$_sig" ]; then
+    _cached=$(sed -n 2p "$_cf")
+    if [ -z "$_hint" ] || [ "$_cached" = "$_hint" ]; then
+      echo "$_cached"; return
+    fi
+  fi
+  _txtf="$TMPD/.strings.$$"
+  mkd "$TMPD"
+  if has_applet strings || command -v strings >/dev/null 2>&1; then
+    strings -n 8 "$_b" > "$_txtf" 2>/dev/null
+  else
+    tr -c '[:print:]' '\n' < "$_b" > "$_txtf" 2>/dev/null
+  fi
+  # 收紧边界：仅匹配常规 SemVer（可选 -alpha/-beta/-rc.N...），避免紧邻的无分隔符标识符（如 streamcommand）粘连进版本号
+  _ua=$(grep -oE 'agent2api/[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)(\.[0-9]+)*)?' "$_txtf" 2>/dev/null | sed 's|^agent2api/||' | sort -u)
+  _et=$(grep -oE 'W/"[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)(\.[0-9]+)*)?-' "$_txtf" 2>/dev/null | sed 's|^W/"||; s|-$||' | sort -u)
+  rm -f "$_txtf"
+  _v=""
+  if [ -n "$_hint" ]; then
+    # VERSION 文件与包树摘要一并受 .core-sha256 校验；二进制存在同前缀串时优先采信规范化 VERSION
+    if printf '%s\n%s\n' "$_ua" "$_et" | grep -qxF "$_hint"; then
+      _v=$_hint
+    elif [ -n "$_ua" ] && printf '%s\n' "$_ua" | grep -qF "${_hint%%-*}"; then
+      _v=$_hint
+    fi
+  fi
+  if [ -z "$_v" ]; then
+    for _c in $_ua; do printf '%s\n' "$_et" | grep -qxF "$_c" && { _v=$_c; break; }; done
+    # shellcheck disable=SC2086
+    [ -n "$_v" ] || _v=$(printf '%s\n' $_ua $_et | head -n 1)
+  fi
+  [ -n "$_v" ] || _v=$_hint
+  [ -n "$_v" ] || _v=unknown
+  printf '%s\n%s\n' "$_sig" "$_v" > "$_cf" 2>/dev/null
+  echo "$_v"
+}
+core_version() { bin_version "$ACTIVE/agent2api-server"; }
+module_version() { sed -n 's/^version=//p' "$MODDIR/module.prop" 2>/dev/null; }
+sha_of() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
+atomic_record() {
+  local _a2a_record_path="$1" _a2a_record_value="$2" _a2a_record_tmp
+  _a2a_record_tmp="$_a2a_record_path.tmp.$$"
+  [ ! -e "$_a2a_record_tmp" ] && [ ! -L "$_a2a_record_tmp" ] || return 1
+  printf '%s\n' "$_a2a_record_value" > "$_a2a_record_tmp" && mv -f "$_a2a_record_tmp" "$_a2a_record_path" || { rm -f "$_a2a_record_tmp"; return 1; }
+}
+
+# 持锁读取并原子替换配置；写入失败时保留旧文件。不修改读取方。
+env_write() {
+  local _ew_mode="$1" _ew_key="$2" _ew_value="${3-}" _ew_tmp _ew_rc=0
+  mkd "$DATA" "$RUND" && chmod 0700 "$DATA" || die "无法准备配置目录"
+  lock_take config 10 || die "配置正忙或无法加锁，请稍后重试"
+  if [ -e "$ENVF" ] || [ -L "$ENVF" ]; then
+    [ -f "$ENVF" ] || { lock_drop config; die "配置路径不是普通文件：$ENVF"; }
+  elif [ "$_ew_mode" = unset ]; then
+    lock_drop config; return 0
+  fi
+  _ew_tmp=$(mktemp "$ENVF.tmp.XXXXXX") || { lock_drop config; die "无法创建配置临时文件"; }
+  if [ -f "$ENVF" ]; then
+    # grep 退出 1 表示没有保留行（例如删除了最后一个配置项），不是 I/O 错误。
+    grep -v "^$_ew_key=" "$ENVF" > "$_ew_tmp" || _ew_rc=$?
+  fi
+  if [ "$_ew_rc" -gt 1 ] ||
+     { [ "$_ew_mode" = set ] && ! printf "%s='%s'\n" "$_ew_key" "$_ew_value" >> "$_ew_tmp"; } ||
+     ! chmod 0600 "$_ew_tmp" || ! mv -f "$_ew_tmp" "$ENVF"; then
+    rm -f "$_ew_tmp"; lock_drop config; die "无法保存配置：$ENVF"
+  fi
+  [ "$_ew_key" != A2A_UPDATE_CHANNEL ] || rm -f "$LATESTF" "$LATESTF.pre" "$LATESTF.ch"
+  lock_drop config
+  case "$_ew_mode" in
+    set) echo "已保存 $_ew_key" ;;
+    unset) echo "已删除 $_ew_key（回落默认值）" ;;
+  esac
+}
+
+# 语义化版本比较：输出 -1 / 0 / 1。规则同 semver 2.0：
+#   数字段逐个比；数字段相同时，正式版 > 预发布版（3.5.0 > 3.5.0-beta.2）；
+#   预发布标识逐段比（纯数字按数值，数字 < 字母，段多者大：beta.10 > beta.9 > beta）。
+vcmp() {
+  awk -v a="$1" -v b="$2" 'BEGIN {
+    A = a; B = b; sub(/^[vV]/, "", A); sub(/^[vV]/, "", B); sub(/\+.*/, "", A); sub(/\+.*/, "", B)
+    pa = ""; i = index(A, "-"); if (i) { pa = substr(A, i + 1); A = substr(A, 1, i - 1) }
+    pb = ""; i = index(B, "-"); if (i) { pb = substr(B, i + 1); B = substr(B, 1, i - 1) }
+    na = split(A, x, "."); nb = split(B, y, "."); n = (na > nb) ? na : nb
+    for (i = 1; i <= n; i++) {
+      u = (i <= na) ? x[i] + 0 : 0; v = (i <= nb) ? y[i] + 0 : 0
+      if (u < v) { print -1; exit; }; if (u > v) { print 1; exit; }
+    }
+    if (pa == "" && pb == "") { print 0; exit; }
+    if (pa == "") { print 1; exit; }; if (pb == "") { print -1; exit; }
+    na = split(pa, x, "."); nb = split(pb, y, "."); n = (na > nb) ? na : nb
+    for (i = 1; i <= n; i++) {
+      if (i > na) { print -1; exit; }; if (i > nb) { print 1; exit; }
+      u = x[i]; v = y[i]; un = (u ~ /^[0-9]+$/); vn = (v ~ /^[0-9]+$/)
+      if (un && vn) { if (u + 0 < v + 0) { print -1; exit; }; if (u + 0 > v + 0) { print 1; exit; }; continue; }
+      if (un) { print -1; exit; }; if (vn) { print 1; exit; }
+      if (u < v) { print -1; exit; }; if (u > v) { print 1; exit; }
+    }
+    print 0
+  }'
+}
+# $1 >= $2 ？
+ver_ge() { _vc=$(vcmp "$1" "$2"); [ "${_vc:-0}" -ge 0 ]; }
+is_pre() { case "${1#v}" in *-*) return 0 ;; *) return 1 ;; esac; }
+
+# ── 网络 ─────────────────────────────────────────────────────────────────────
+probe_host() {
+  local _ph_host=${1:-$AGENT2API_HOST}
+  case "$_ph_host" in
+    ""|0.0.0.0|127.*|localhost) echo 127.0.0.1 ;;
+    ::|::1) echo ::1 ;;
+    *) echo "$_ph_host" ;;
+  esac
+}
+# Bracket IPv6 literals when they are used in an HTTP authority.
+format_host() { case "$1" in *:*) printf '[%s]' "$1" ;; *) printf '%s' "$1" ;; esac; }
+url_host() { format_host "$(probe_host)"; }
+panel_port() { echo "${AGENT2API_PANEL_PORT:-$AGENT2API_PROXY_PORT}"; }
+lan_enabled() { case "$AGENT2API_HOST" in 127.*|::1|localhost) return 1 ;; *) return 0 ;; esac; }
+
+# The live process may still be bound to previous settings after a config edit.
+live_config_load() {
+  local _lc_host _lc_port _lc_panel
+  A2A_LIVE_HOST=$AGENT2API_HOST; A2A_LIVE_PORT=$AGENT2API_PROXY_PORT; A2A_LIVE_PANEL_PORT=$(panel_port)
+  [ -n "$(gw_pid)" ] && [ -f "$LIVEF" ] && [ ! -L "$LIVEF" ] || return 0
+  IFS='|' read -r _lc_host _lc_port _lc_panel < "$LIVEF" || return 0
+  is_ip_literal "$_lc_host" || return 0
+  _lc_port=$(bounded_uint "$_lc_port" 1 65535 2>/dev/null) || return 0
+  _lc_panel=$(bounded_uint "$_lc_panel" 1 65535 2>/dev/null) || return 0
+  A2A_LIVE_HOST=$_lc_host; A2A_LIVE_PORT=$_lc_port; A2A_LIVE_PANEL_PORT=$_lc_panel
+}
+live_url_host() { live_config_load; format_host "$(probe_host "$A2A_LIVE_HOST")"; }
+live_lan_enabled() { live_config_load; case "$A2A_LIVE_HOST" in 127.*|::1) return 1 ;; *) return 0 ;; esac; }
+live_pending_restart() {
+  local _pr_s _pr_g
+  _pr_s=$(sup_pid); _pr_g=$(gw_pid)
+  [ -n "$_pr_s" ] && [ -n "$_pr_g" ] || return 1
+  live_config_load
+  [ "$A2A_LIVE_HOST" != "$AGENT2API_HOST" ] || [ "$A2A_LIVE_PORT" != "$AGENT2API_PROXY_PORT" ] || [ "$A2A_LIVE_PANEL_PORT" != "$(panel_port)" ]
+}
+
+# Module release traffic is authenticated HTTPS only. Local health can still use wget.
+dl_mode() { if [ -x /system/bin/curl ]; then echo curl; else echo none; fi; }
+curl_https() {
+  [ -x /system/bin/curl ] || return 89
+  # -q must be the first option. Ignore curlrc and ambient proxy defaults.
+  /system/bin/curl -q --proto '=https' --proto-redir '=https' --globoff \
+    --connect-timeout 8 --proxy "${A2A_HTTP_PROXY:-}" --noproxy '' "$@"
+}
+# Fixed-origin metadata endpoints must respond directly; never follow a redirect.
+http_code_get() (
+  case "$1" in
+    https://cdn.agent2api.dev/agent2api/feeds/updates/releases.json|https://api.github.com/repos/"$UPSTREAM"/releases*) ;;
+    *) return 89 ;;
+  esac
+  ulimit -f 4096 || return 89
+  curl_https --silent --max-time "${3:-18}" --max-filesize 2097152 \
+    -o "$2" -w '%{http_code}' -- "$1" 2>/dev/null
+)
+# Archive bytes may come via a configured HTTPS accelerator but never supply the trusted digest.
+http_get() {
+  case "$1" in https://*) ;; *) return 89 ;; esac
+  curl_https --fail --silent --show-error --location --max-redirs 5 \
+    --max-time "$3" --max-filesize "$4" -o "$2" -- "$1"
+}
+# 端口是否处于 LISTEN（/proc/net/tcp 第 4 列 0A）
+port_listening() {
+  _hx=$(printf '%04X' "$1" 2>/dev/null)
+  grep -qE "^ *[0-9]+: [0-9A-F]+:$_hx [0-9A-F]+:0000 0A" /proc/net/tcp /proc/net/tcp6 2>/dev/null
+}
+# Local direct HTTP health check. A listening TCP port alone is not readiness.
+health() {  # $1=seconds (status checks); $2=optional absolute deadline (readiness waits)
+  local _h_now _h_end _h_left _h_limit _h_conn _h_host _h_url _h_client
+  _h_now=$(mono_ms) || return 1
+  _h_end=$((_h_now + ${1:-3} * 1000))
+  if [ -n "${2:-}" ] && [ "$(($2 - _h_end))" -lt 0 ]; then _h_end=$2; fi
+  if [ -x /system/bin/curl ]; then _h_client=curl
+  elif has_applet wget; then _h_client=wget
+  else return 1; fi
+  live_config_load
+  set -- "$(format_host "$(probe_host "$A2A_LIVE_HOST")")"
+  [ "$A2A_LIVE_HOST" != :: ] || set -- "$@" 127.0.0.1
+  for _h_host in "$@"; do
+    _h_left=$(remaining_ms "$_h_end") || return 1
+    [ "$_h_left" -gt 0 ] || return 1
+    _h_url="http://$_h_host:$A2A_LIVE_PORT/health"
+    if [ "$_h_client" = curl ]; then
+      _h_limit=$(ms_seconds "$_h_left"); _h_conn=2
+      [ "$_h_left" -ge 2000 ] || _h_conn=$_h_limit
+      [ "$(/system/bin/curl -q --silent --noproxy '*' --proto '=http' --globoff \
+        --connect-timeout "$_h_conn" --max-time "$_h_limit" -o /dev/null -w '%{http_code}' -- "$_h_url" 2>/dev/null)" = 200 ] || continue
+    else
+      health_wget_until "$_h_end" "$_h_url" || continue
+    fi
+    _h_left=$(remaining_ms "$_h_end") || return 1
+    [ "$_h_left" -gt 0 ] && return 0
+  done
+  return 1
+}
+
+# Require a balanced JSON object and exact top-level panel proof fields.
+panel_status_admin_json() {
+  LC_ALL=C awk '
+    function ws() { while (i<=n && substr(s,i,1) ~ /[[:space:]]/) i++ }
+    function string(    c,e) {
+      if (substr(s,i,1)!="\"") return 0
+      i++; string_value=""
+      while (i<=n) {
+        c=substr(s,i,1); i++
+        if (c=="\"") { last_type="string"; last_true=0; return 1 }
+        if (c ~ /[[:cntrl:]]/) return 0
+        if (c=="\\") {
+          if (i>n) return 0
+          e=substr(s,i,1); i++
+          if (e=="\"" || e=="\\" || e=="/" || e=="b" || e=="f" || e=="n" || e=="r" || e=="t") { string_value=string_value e; continue }
+          if (e=="u" && substr(s,i,4) ~ /^[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]$/) { i+=4; string_value=string_value "?"; continue }
+          return 0
+        }
+        string_value=string_value c
+      }
+      return 0
+    }
+    function value(d,is_data,    c,rest,m) {
+      ws(); c=substr(s,i,1)
+      if (c=="{") return object(d,is_data)
+      if (c=="[") return array(d)
+      if (c=="\"") return string()
+      if (substr(s,i,4)=="true") { i+=4; last_type="bool"; last_true=1; return 1 }
+      if (substr(s,i,5)=="false") { i+=5; last_type="bool"; last_true=0; return 1 }
+      if (substr(s,i,4)=="null") { i+=4; last_type="null"; last_true=0; return 1 }
+      rest=substr(s,i)
+      if (match(rest,/^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?/)) { i+=RLENGTH; last_type="number"; last_true=0; return 1 }
+      return 0
+    }
+    function object(d,is_data,    k,c,typ,truth,first) {
+      if (substr(s,i,1)!="{") return 0
+      i++; ws(); first=1
+      if (substr(s,i,1)=="}") { i++; last_type="object"; last_true=0; return 1 }
+      while (i<=n) {
+        ws(); if (!string()) return 0; k=string_value
+        ws(); if (substr(s,i,1)!=":") return 0; i++
+        if (!value(d+1,d==0 && k=="data")) return 0; typ=last_type; truth=last_true
+        if (d==0 && (k=="ok" || k=="success")) { ok_count++; if (typ=="bool" && truth) ok_true++ }
+        if (d==0 && k=="data") { data_count++; if (typ=="object") data_object++ }
+        if (is_data && k=="registered") { reg_count++; if (typ=="bool" && truth) reg_true++ }
+        ws(); c=substr(s,i,1)
+        if (c=="}") { i++; last_type="object"; last_true=0; return 1 }
+        if (c!=",") return 0
+        i++; ws(); first=0
+      }
+      return 0
+    }
+    function array(d,    c) {
+      if (substr(s,i,1)!="[") return 0
+      i++; ws()
+      if (substr(s,i,1)=="]") { i++; last_type="array"; last_true=0; return 1 }
+      while (i<=n) {
+        if (!value(d+1)) return 0
+        ws(); c=substr(s,i,1)
+        if (c=="]") { i++; last_type="array"; last_true=0; return 1 }
+        if (c!=",") return 0
+        i++; ws()
+      }
+      return 0
+    }
+    { s=s $0 "\n" }
+    END {
+      n=length(s); i=1; ok_count=0; ok_true=0; data_count=0; data_object=0; reg_count=0; reg_true=0
+      ws(); if (substr(s,i,1)!="{" || !object(0)) exit 1
+      ws()
+      if (i<=n || ok_count<1 || ok_true<1 || ok_count!=ok_true || data_count!=1 || data_object!=1 || reg_count!=1 || reg_true!=1) exit 1
+    }
+  ' "$1"
+}
+# The panel owns registration state; fail closed on transport or JSON ambiguity.
+panel_admin_ready() {
+  _PA_REASON=
+  mkd "$TMPD" || { _PA_REASON="无法创建临时目录"; return 1; }
+  local _pa_file="$TMPD/panel-status.$$" _pa_code _pa_rc=1 _pa_client="" _pa_host _pa_hosts _pa_wget=""
+  if [ -x /system/bin/curl ]; then
+    _pa_client=curl
+  elif [ -n "${A2A_BB:-}" ] && "$A2A_BB" --list 2>/dev/null | grep -qx wget; then
+    _pa_client=bb_wget
+  elif command -v wget >/dev/null 2>&1; then
+    _pa_client=wget
+  else
+    _PA_REASON="缺少 /system/bin/curl 且无可用的 wget"
+    return 1
+  fi
+  live_config_load
+  _pa_hosts=$(format_host "$(probe_host "$A2A_LIVE_HOST")")
+  [ "$A2A_LIVE_HOST" != :: ] || _pa_hosts="$_pa_hosts 127.0.0.1"
+  for _pa_host in $_pa_hosts; do
+    : > "$_pa_file"
+    if [ "$_pa_client" = curl ]; then
+      _pa_code=$(/system/bin/curl -q --silent --noproxy '*' --proto '=http' --connect-timeout 2 --max-time 4 --max-filesize 65536 \
+        --output "$_pa_file" --write-out '%{http_code}' -- "http://$_pa_host:$A2A_LIVE_PANEL_PORT/api/panel/status" 2>/dev/null)
+      if [ "$?" -ne 0 ] || [ "$_pa_code" = 000 ] || [ -z "$_pa_code" ]; then
+        _PA_REASON="无法连接面板接口（请确认网关正在运行）"
+        continue
+      fi
+      if [ "$_pa_code" != 200 ]; then
+        _PA_REASON="面板状态接口返回 HTTP $_pa_code"
+        continue
+      fi
+    else
+      if [ "$_pa_client" = bb_wget ]; then
+        http_proxy= HTTP_PROXY= https_proxy= HTTPS_PROXY= all_proxy= ALL_PROXY= \
+          "$A2A_BB" wget -q -Y off -T 4 -O "$_pa_file" "http://$_pa_host:$A2A_LIVE_PANEL_PORT/api/panel/status" 2>/dev/null
+      else
+        http_proxy= HTTP_PROXY= https_proxy= HTTPS_PROXY= all_proxy= ALL_PROXY= \
+          wget -q -T 4 -O "$_pa_file" "http://$_pa_host:$A2A_LIVE_PANEL_PORT/api/panel/status" 2>/dev/null
+      fi
+      if [ "$?" -ne 0 ] || [ ! -s "$_pa_file" ]; then
+        _PA_REASON="无法连接面板接口（请确认网关正在运行）"
+        continue
+      fi
+    fi
+    if panel_status_admin_json "$_pa_file"; then
+      _pa_rc=0; _PA_REASON=; break
+    else
+      _PA_REASON="面板尚未注册管理员；请先打开管理面板设置账号密码"
+      _pa_rc=1
+    fi
+  done
+  rm -f "$_pa_file"; return "$_pa_rc"
+}
+
+lan_ip() {
+  _ipbin=ip; [ -x /system/bin/ip ] && _ipbin=/system/bin/ip
+  _ifs=$($_ipbin -4 -o addr show 2>/dev/null | awk '{split($4,a,"/"); if ($2 != "lo") print $2, a[1]}')
+  for _p in wlan swlan ap eth rndis usb; do
+    _r=$(printf '%s\n' "$_ifs" | awk -v p="$_p" 'index($1,p)==1 {print $2; exit}')
+    [ -n "$_r" ] && { echo "$_r"; return; }
+  done
+  _ifs6=$($_ipbin -6 -o addr show scope global 2>/dev/null | awk '{split($4,a,"/"); if ($2 != "lo") print $2, a[1]}')
+  for _p in wlan swlan ap eth rndis usb; do
+    _r=$(printf '%s\n' "$_ifs6" | awk -v p="$_p" 'index($1,p)==1 {print $2; exit}')
+    case "$_r" in fe80:*|"") ;; *) echo "$_r"; return ;; esac
+  done
+}
+free_kb() { df -Pk "$1" 2>/dev/null | awk 'END{print $4+0}'; }
+
+# ── 时区：从 Android 的 tzdata 里取出当前时区的 TZif，给隔离根当 /etc/localtime ──────
+# Android 把全部时区打包成一个文件（头 + 52 字节一条的有序索引 + 数据），glibc / chrono
+# 都读不了。这里二分查找索引取出那一段，夏令时也就正确了；失败时退回固定偏移的 POSIX TZ。
+tz_file() {
+  for _f in /data/misc/zoneinfo/current/tzdata /apex/com.android.tzdata/etc/tz/tzdata /system/usr/share/zoneinfo/tzdata; do
+    [ -f "$_f" ] && { echo "$_f"; return 0; }
+  done
+  return 1
+}
+be32() { od -A n -t u1 -j "$2" -N 4 "$1" 2>/dev/null | awk 'NF==4 {printf "%d", (($1*256+$2)*256+$3)*256+$4}'; }
+tz_extract() {  # $1=时区名 $2=输出文件
+  _tf=$(tz_file) || return 1
+  head -c 6 "$_tf" | grep -q tzdata || return 1
+  _idx=$(be32 "$_tf" 12); _dat=$(be32 "$_tf" 16)
+  [ -n "$_idx" ] && [ -n "$_dat" ] && [ "$_dat" -gt "$_idx" ] || return 1
+  _lo=0; _hi=$(( (_dat - _idx) / 52 - 1 ))
+  while [ "$_lo" -le "$_hi" ]; do
+    _mid=$(( (_lo + _hi) / 2 )); _off=$(( _idx + _mid * 52 ))
+    _name=$(dd if="$_tf" bs=1 skip="$_off" count=40 2>/dev/null | tr -d '\000')
+    if [ "$_name" = "$1" ]; then
+      _s=$(be32 "$_tf" $((_off + 40))); _len=$(be32 "$_tf" $((_off + 44)))
+      tail -c +$((_dat + _s + 1)) "$_tf" | head -c "$_len" > "$2.tmp"
+      if head -c 4 "$2.tmp" | grep -q TZif; then mv -f "$2.tmp" "$2"; return 0; fi
+      rm -f "$2.tmp"; return 1
+    elif [ "$_name" \< "$1" ]; then _lo=$((_mid + 1))
+    else _hi=$((_mid - 1))
+    fi
+  done
+  return 1
+}
+tz_posix() {
+  _z=$(date +%z 2>/dev/null)
+  case "$_z" in
+    [+-][0-9][0-9][0-9][0-9])
+      _sg=${_z%????}; _hh=${_z#?}; _hh=${_hh%??}; _mm=${_z#???}
+      [ "$_sg" = "+" ] && _sg=- || _sg=+
+      echo "LOC${_sg}${_hh}:${_mm}" ;;
+    *) echo UTC0 ;;
+  esac
+}
+
+write_etc() {
+  mkd "$ETCD"
+  : > "$ETCD/resolv.conf.new"
+  _n=0
+  for _s in $A2A_DNS; do
+    [ $_n -ge 3 ] && { echo "警告：DNS 服务器超过 3 个，已忽略超出部分" >&2; break; }
+    echo "nameserver $_s" >> "$ETCD/resolv.conf.new"; _n=$((_n + 1))
+  done
+  [ $_n -eq 0 ] && echo "nameserver 223.5.5.5" >> "$ETCD/resolv.conf.new"
+  echo "options timeout:2 attempts:2" >> "$ETCD/resolv.conf.new"
+  mv -f "$ETCD/resolv.conf.new" "$ETCD/resolv.conf"
+  printf 'hosts: files dns\nnetworks: files\nservices: files\nprotocols: files\npasswd: files\ngroup: files\n' > "$ETCD/nsswitch.conf"
+  printf 'root:x:0:0:root:%s:/system/bin/sh\n' "$HOMED" > "$ETCD/passwd"
+  printf 'root:x:0:\n' > "$ETCD/group"
+  _zone=$(getprop persist.sys.timezone 2>/dev/null)
+  if [ -n "$_zone" ] && [ "$(cat "$ETCD/.zone" 2>/dev/null)" = "$_zone" ] && [ -f "$ETCD/localtime" ]; then
+    :
+  elif [ -n "$_zone" ] && tz_extract "$_zone" "$ETCD/localtime"; then
+    echo "$_zone" > "$ETCD/.zone"
+  else
+    rm -f "$ETCD/localtime" "$ETCD/.zone" "$ETCD/timezone"
+  fi
+  [ -f "$ETCD/localtime" ] && printf '%s\n' "$_zone" > "$ETCD/timezone"   # 时区名（iana-time-zone 读它）
+  chmod 0644 "$ETCD"/* 2>/dev/null
+}
+
+trim_logs() {
+  _max=$(( A2A_LOG_MAX_KB * 1024 ))
+  for _f in "$LOG" "$SUPLOG"; do
+    # Preserve gateway.log offsets used to classify this launch's failure reason.
+    [ "$_f" != "$LOG" ] || [ -z "$(gw_pid)" ] || continue
+    [ -f "$_f" ] || continue
+    _sz=$(stat -c %s "$_f" 2>/dev/null || echo 0)
+    # copytruncate：两个日志都是以 O_APPEND 打开的，截断后接着从头写，不用重启
+    if [ "${_sz:-0}" -gt "$_max" ]; then cp -f "$_f" "$_f.1" && : > "$_f"; fi
+  done
+}
+
+update_desc() {
+  [ -w "$MODDIR/module.prop" ] || return 0
+  local _ud_tmp
+  _ud_tmp=$(mktemp "$MODDIR/.module.prop.XXXXXX" 2>/dev/null) || return 0
+  if A2A_DESC="$1" awk 'BEGIN{d=ENVIRON["A2A_DESC"]} /^description=/{print "description=" d; seen=1; next} {print} END{if(!seen) print "description=" d}' "$MODDIR/module.prop" > "$_ud_tmp" 2>/dev/null &&
+     chmod 0644 "$_ud_tmp" 2>/dev/null && mv -f "$_ud_tmp" "$MODDIR/module.prop" 2>/dev/null; then
+    return 0
+  fi
+  rm -f "$_ud_tmp" 2>/dev/null || :
+}
+newer_note() {
+  _l=$(latest_cached); _c=$(core_version)
+  if [ -n "$_l" ] && [ "$_c" != unknown ] && ! ver_ge "$_c" "$_l"; then
+    echo " · 🆕 可更新到 $_l$(latest_cached_pre && echo '（预发布）')"
+  fi
+}
+desc_running() {
+  live_config_load
+  _d="✅ 运行中 · 内核 v$(core_version)"
+  [ "$(cat "$MODEF" 2>/dev/null)" = legacy ] && _d="$_d（兼容模式：插件不可用）"
+  _d="$_d · 接口 http://127.0.0.1:${A2A_LIVE_PORT}/v1"
+  if live_lan_enabled; then _ip=$(lan_ip); [ -n "$_ip" ] && _d="$_d · 局域网 http://$(format_host "$_ip"):${A2A_LIVE_PORT}/v1"; fi
+  echo "$_d$(newer_note) · 点开模块进入管理页"
+}
+desc_stopped() { echo "⏹ 已停止 · 内核 v$(core_version)$(newer_note) · 进入管理页或点「操作」按钮启动"; }
+
+# 通知：root 直接调用通常会被拒（包名与 uid 不符），失败就以 shell 身份（uid 2000）再发一次
+notify() {
+  _m=$(printf '%s' "$1" | tr -d "'\"\\\\\`\$")
+  _o=$(cmd notification post -S bigtext -t Agent2API agent2api "$_m" 2>&1)
+  if [ $? -ne 0 ] || printf '%s' "$_o" | grep -qiE 'exception|error|denied'; then
+    su 2000 -c "cmd notification post -S bigtext -t Agent2API agent2api '$_m'" >/dev/null 2>&1
+  fi
+  return 0
+}
+page_size() { getconf PAGESIZE 2>/dev/null || getconf PAGE_SIZE 2>/dev/null || echo unknown; }
+wake_lock()   { echo "$WAKE" > /sys/power/wake_lock 2>/dev/null; }
+wake_unlock() { echo "$WAKE" > /sys/power/wake_unlock 2>/dev/null; }
+json_str() { printf '"%s"' "$(printf '%s' "$1" | tr -d '\000-\037' | sed 's/\\/\\\\/g; s/"/\\"/g')"; }
+
+# 不执行目标程序，只让 ld.so 解析依赖；输出留在 $LDOUT
+ld_check() {
+  LDOUT=$("$LD" --library-path "$LIB" --list "$1" 2>&1)
+  [ $? -eq 0 ] && ! printf '%s' "$LDOUT" | grep -q "not found"
+}
+
+# 把 SRC 里的内核（agent2api-server + ui/ + VERSION）原子地装成 DST
+core_tree_sha() {
+  _a2a_hash_dir=$1; [ ! -L "$_a2a_hash_dir" ] && [ -f "$_a2a_hash_dir/agent2api-server" ] && [ ! -L "$_a2a_hash_dir/agent2api-server" ] && [ -f "$_a2a_hash_dir/ui/index.html" ] && [ ! -L "$_a2a_hash_dir/ui" ] || return 1
+  [ ! -e "$_a2a_hash_dir/VERSION" ] || [ ! -L "$_a2a_hash_dir/VERSION" ] || return 1
+  _a2a_hash_tmp=$(mktemp -d "$RUND/.core-hash.XXXXXX") || return 1
+  find "$_a2a_hash_dir/ui" ! -type f ! -type d -print -quit > "$_a2a_hash_tmp/links" 2>/dev/null || { rm -rf "$_a2a_hash_tmp"; return 1; }
+  [ ! -s "$_a2a_hash_tmp/links" ] || { rm -rf "$_a2a_hash_tmp"; return 1; }
+  _a2a_hash_server=$(sha_of "$_a2a_hash_dir/agent2api-server"); printf %s "$_a2a_hash_server" | grep -Eq '^[0-9a-f]{64}$' || { rm -rf "$_a2a_hash_tmp"; return 1; }
+  [ -z "${2:-}" ] || [ "$_a2a_hash_server" = "$2" ] || { rm -rf "$_a2a_hash_tmp"; return 1; }
+  (cd "$_a2a_hash_dir/ui" && find . -type f -exec sha256sum {} + | LC_ALL=C sort) > "$_a2a_hash_tmp/files" || { rm -rf "$_a2a_hash_tmp"; return 1; }
+  if [ -f "$_a2a_hash_dir/VERSION" ]; then _a2a_hash_version=$(sha_of "$_a2a_hash_dir/VERSION"); printf %s "$_a2a_hash_version" | grep -Eq '^[0-9a-f]{64}$' || { rm -rf "$_a2a_hash_tmp"; return 1; }; printf 'version %s\n' "$_a2a_hash_version" > "$_a2a_hash_tmp/manifest"; else printf 'version absent\n' > "$_a2a_hash_tmp/manifest"; fi
+  { printf 'server %s\n' "$_a2a_hash_server"; cat "$_a2a_hash_tmp/manifest" "$_a2a_hash_tmp/files"; } > "$_a2a_hash_tmp/all" || { rm -rf "$_a2a_hash_tmp"; return 1; }
+  _a2a_hash_result=$(sha_of "$_a2a_hash_tmp/all"); rm -rf "$_a2a_hash_tmp"
+  printf %s "$_a2a_hash_result" | grep -Eq '^[0-9a-f]{64}$' || return 1
+  printf '%s\n' "$_a2a_hash_result"
+}
+core_dir_valid() {
+  _a2a_valid_dir=$1; [ -d "$_a2a_valid_dir" ] && [ ! -L "$_a2a_valid_dir" ] && [ -x "$_a2a_valid_dir/agent2api-server" ] && [ -f "$_a2a_valid_dir/ui/index.html" ] && [ -s "$_a2a_valid_dir/.core-sha256" ] && [ ! -L "$_a2a_valid_dir/.core-sha256" ] || return 1
+  _a2a_valid_hash=$(cat "$_a2a_valid_dir/.core-sha256" 2>/dev/null); case "$_a2a_valid_hash" in *[!0-9a-f]*|"") return 1 ;; esac
+  [ "$(printf %s "$_a2a_valid_hash" | wc -c | tr -d ' ')" = 64 ] && [ "$(core_tree_sha "$_a2a_valid_dir" "${2:-}")" = "$_a2a_valid_hash" ]
+}
+core_dir_seal() {
+  _a2a_seal_dir=$1; [ -d "$_a2a_seal_dir" ] && [ ! -L "$_a2a_seal_dir" ] && [ -f "$_a2a_seal_dir/agent2api-server" ] && [ ! -L "$_a2a_seal_dir/agent2api-server" ] && [ -f "$_a2a_seal_dir/ui/index.html" ] && [ ! -L "$_a2a_seal_dir/ui" ] || return 1
+  [ ! -e "$_a2a_seal_dir/.core-sha256" ] && [ ! -L "$_a2a_seal_dir/.core-sha256" ] || return 1
+  _a2a_seal_hash=$(core_tree_sha "$_a2a_seal_dir"); printf %s "$_a2a_seal_hash" | grep -Eq '^[0-9a-f]{64}$' || return 1
+  atomic_record "$_a2a_seal_dir/.core-sha256" "$_a2a_seal_hash" || return 1
+  core_dir_valid "$_a2a_seal_dir"
+}
+install_core_dir() {  # $1 source $2 destination
+  if [ -d "$2.old" ] || [ -L "$2.old" ]; then
+    if core_dir_valid "$2"; then rm -rf "$2.old" || return 1
+    elif core_dir_valid "$2.old"; then
+      if [ -e "$2" ] || [ -L "$2" ]; then _a2a_broken="$2.broken.$$"; [ ! -e "$_a2a_broken" ] || return 1; mv "$2" "$_a2a_broken" || return 1; fi
+      mv "$2.old" "$2" || { [ ! -e "$_a2a_broken" ] || mv "$_a2a_broken" "$2"; return 1; }
+      sup_log "⚠️ 已从上次中断的目录切换恢复内核 $2"
+    else sup_log "❌ 活动内核及其恢复副本均未通过内容校验：$2"; return 1; fi
+  fi
+  _a2a_src_tree=$(core_tree_sha "$1"); [ -n "$_a2a_src_tree" ] || return 1
+  if [ -e "$1/.core-sha256" ] || [ -L "$1/.core-sha256" ]; then core_dir_valid "$1" || return 1; fi
+  if core_dir_valid "$2" && [ "$(core_tree_sha "$2")" = "$_a2a_src_tree" ]; then return 0; fi
+  _a2a_stage="$2.tmp.$$"; [ ! -e "$_a2a_stage" ] || return 1; mkd "$_a2a_stage" || return 1
+  cp -a "$1/agent2api-server" "$1/ui" "$_a2a_stage/" || { rm -rf "$_a2a_stage"; return 1; }
+  if [ -f "$1/VERSION" ]; then cp -a "$1/VERSION" "$_a2a_stage/" || { rm -rf "$_a2a_stage"; return 1; }; fi
+  chmod 0755 "$_a2a_stage/agent2api-server" || { rm -rf "$_a2a_stage"; return 1; }
+  _a2a_stage_tree=$(core_tree_sha "$_a2a_stage"); [ "$_a2a_stage_tree" = "$_a2a_src_tree" ] || { rm -rf "$_a2a_stage"; return 1; }
+  atomic_record "$_a2a_stage/.core-sha256" "$_a2a_stage_tree" || { rm -rf "$_a2a_stage"; return 1; }
+  core_dir_valid "$_a2a_stage" || { rm -rf "$_a2a_stage"; return 1; }
+  if [ -e "$2" ] || [ -L "$2" ]; then
+    core_dir_valid "$2" || { [ ! -e "$2/.core-sha256" ] && [ ! -L "$2/.core-sha256" ] && core_dir_seal "$2"; } || { rm -rf "$_a2a_stage"; return 1; }
+    [ ! -e "$2.old" ] && [ ! -L "$2.old" ] || { rm -rf "$_a2a_stage"; return 1; }
+    mv "$2" "$2.old" || { rm -rf "$_a2a_stage"; return 1; }
+  fi
+  if ! mv "$_a2a_stage" "$2"; then [ ! -d "$2.old" ] || mv "$2.old" "$2"; rm -rf "$_a2a_stage"; return 1; fi
+  if ! core_dir_valid "$2" || [ "$(core_tree_sha "$2")" != "$_a2a_src_tree" ]; then _a2a_failed="$2.failed.$$"; mv "$2" "$_a2a_failed" || return 1; [ ! -d "$2.old" ] || mv "$2.old" "$2" || return 1; rm -rf "$_a2a_failed"; return 1; fi
+  return 0
+}
+
+# ── 数据库备份：新内核第一次启动前（网关已停，库是一致的）备份一次 ───────────────────
+# 上游的库只能升不能降：新内核迁移过 schema 后，旧内核会直接拒绝启动（「库 schema 版本高于当前程序」）。
+# 所以回滚内核时必须连同切换前的库一起恢复，否则回滚等于停机。
+core_active_recover() {
+  if [ -L "$CORED/current" ] && [ ! -e "$ACTIVE" ]; then
+    _a2a_legacy_current=$(readlink -f "$CORED/current")
+    [ -n "$_a2a_legacy_current" ] && [ -s "$_a2a_legacy_current/agent2api-server" ] && [ -d "$_a2a_legacy_current/ui" ] && install_core_dir "$_a2a_legacy_current" "$ACTIVE" || { sup_log "❌ 旧版 current 内核迁移失败；保留链接并停止"; return 1; }
+    rm -f "$CORED/current" || return 1
+    sup_log "已从旧版 current 内核迁移并校验"
+  fi
+  if core_dir_valid "$ACTIVE"; then return 0; fi
+  if [ -d "$ACTIVE" ] && [ ! -L "$ACTIVE" ] && [ -f "$ACTIVE/agent2api-server" ] && [ -d "$ACTIVE/ui" ] && [ ! -e "$ACTIVE/.core-sha256" ] && [ ! -L "$ACTIVE/.core-sha256" ] && core_dir_seal "$ACTIVE"; then sup_log "旧布局活动内核已完成完整性封存"; return 0; fi
+  if [ -d "$ACTIVE.old" ] && [ ! -L "$ACTIVE.old" ] && [ ! -e "$ACTIVE.old/.core-sha256" ] && [ ! -L "$ACTIVE.old/.core-sha256" ]; then core_dir_seal "$ACTIVE.old" || :; fi
+  if core_dir_valid "$ACTIVE.old"; then
+    _a2a_recovery_bad="$ACTIVE.invalid.$$"
+    if [ -e "$ACTIVE" ] || [ -L "$ACTIVE" ]; then [ ! -e "$_a2a_recovery_bad" ] || return 1; mv "$ACTIVE" "$_a2a_recovery_bad" || return 1; fi
+    mv "$ACTIVE.old" "$ACTIVE" || { [ ! -e "$_a2a_recovery_bad" ] || mv "$_a2a_recovery_bad" "$ACTIVE"; return 1; }
+    core_dir_valid "$ACTIVE" || return 1
+    sup_log "✅ 从 active.old 恢复了校验通过的内核"; return 0
+  fi
+  _a2a_recovery_source=
+  for _a2a_candidate in "$GOOD" "$PREV"; do
+    if [ -d "$_a2a_candidate" ] && [ ! -L "$_a2a_candidate" ] && [ ! -e "$_a2a_candidate/.core-sha256" ] && [ ! -L "$_a2a_candidate/.core-sha256" ]; then core_dir_seal "$_a2a_candidate" || :; fi
+    if core_dir_valid "$_a2a_candidate"; then _a2a_recovery_source=$_a2a_candidate; break; fi
+  done
+  if [ -z "$_a2a_recovery_source" ] && [ -n "$(core_tree_sha "$BUNDLED")" ]; then _a2a_recovery_source=$BUNDLED; fi
+  [ -n "$_a2a_recovery_source" ] || { sup_log "❌ 活动内核和所有恢复候选都未通过校验；保持停止"; return 1; }
+  _a2a_bad_active="$ACTIVE.invalid.$$"; [ ! -e "$_a2a_bad_active" ] || return 1
+  if [ -e "$ACTIVE" ] || [ -L "$ACTIVE" ]; then mv "$ACTIVE" "$_a2a_bad_active" || return 1; fi
+  if [ -e "$ACTIVE.old" ] || [ -L "$ACTIVE.old" ]; then _a2a_bad_old="$ACTIVE.old.invalid.$$"; [ ! -e "$_a2a_bad_old" ] || return 1; mv "$ACTIVE.old" "$_a2a_bad_old" || return 1; fi
+  install_core_dir "$_a2a_recovery_source" "$ACTIVE" && core_dir_valid "$ACTIVE" || { sup_log "❌ 从恢复候选重建活动内核失败；保留无效目录现场"; return 1; }
+  sup_log "✅ 已从 $_a2a_recovery_source 恢复活动内核"
+}
+
+db_schema() { [ -f "$1" ] && be32 "$1" 60; }   # SQLite 文件头 60~63 字节 = PRAGMA user_version
+db_backup_valid() {  # $1 = 目标内核摘要
+  case "$1" in *[!0-9a-f]*|"") return 1 ;; esac
+  [ "$(printf '%s' "$1" | wc -c | tr -d ' ')" = 64 ] || return 1
+  [ "$(cat "$DBB/.for" 2>/dev/null)" = "$1" ] || return 1
+  if [ -f "$DBB/.no-db" ]; then [ ! -e "$DBB/agent2api.db" ] && [ ! -e "$DBB/agent2api.db-wal" ] && [ ! -e "$DBB/agent2api.db-shm" ]; return $?; fi
+  [ -s "$DBB/agent2api.db" ] && [ -f "$DBB/.sha.agent2api.db" ] || return 1
+  for _n in agent2api.db agent2api.db-wal agent2api.db-shm; do
+    if [ -f "$DBB/$_n" ]; then
+      [ -f "$DBB/.sha.$_n" ] && [ "$(sha_of "$DBB/$_n")" = "$(cat "$DBB/.sha.$_n" 2>/dev/null)" ] || return 1
+    elif [ -f "$DBB/.sha.$_n" ]; then return 1
+    fi
+  done
+  return 0
+}
+core_was_healthy() {
+  case "$1" in *[!0-9a-f]*|"") return 1 ;; esac
+  [ "$(printf %s "$1" | wc -c | tr -d ' ')" = 64 ] && [ -f "$HEALTHD/$1" ] && [ ! -L "$HEALTHD/$1" ]
+}
+mark_core_healthy() {
+  _mh=$(sha_of "$ACTIVE/agent2api-server"); case "$_mh" in *[!0-9a-f]*|"") return 1 ;; esac
+  [ "$(printf %s "$_mh" | wc -c | tr -d ' ')" = 64 ] || return 1
+  mkd "$HEALTHD" || return 1
+  [ -f "$HEALTHD/$_mh" ] || atomic_record "$HEALTHD/$_mh" "$(now)"
+}
+db_backup_preflight() {
+  if [ ! -e "$DBF" ] && [ ! -e "$DBF-wal" ] && [ ! -e "$DBF-shm" ]; then return 0; fi
+  [ -f "$DBF" ] && [ ! -L "$DBF" ] && [ -s "$DBF" ] || { sup_log "❌ 数据库缺失、为空或不是普通文件；拒绝提交未验证的新内核"; return 1; }
+  for _pf in "$DBF-wal" "$DBF-shm"; do [ ! -e "$_pf" ] || { [ -f "$_pf" ] && [ ! -L "$_pf" ]; } || { sup_log "❌ 数据库伴随文件不是普通文件；拒绝提交未验证的新内核"; return 1; }; done
+  _pf_kb=$(du -sk "$DBF" "$DBF-wal" "$DBF-shm" 2>/dev/null | awk '{s+=$1} END{print s+0}')
+  case "$_pf_kb" in ''|*[!0-9]*) sup_log "❌ 无法读取数据库大小；拒绝提交未验证的新内核"; return 1 ;; esac
+  if [ "$_pf_kb" -gt $(( A2A_DB_BACKUP_MAX_MB * 1024 )) ] || [ "$(free_kb "$DATA")" -lt $(( _pf_kb * 2 + 204800 )) ]; then
+    sup_log "❌ 数据库备份条件不足（$((_pf_kb / 1024)) MB 或空间不足）；拒绝提交未验证的新内核"; return 1
+  fi
+  return 0
+}
+db_backup_recent() {
+  _br_at=$(cat "$DBB/.epoch" 2>/dev/null); _br_now=$(now)
+  case "$_br_at:$_br_now" in *[!0-9:]*|:*) return 1 ;; esac
+  [ "$_br_now" -ge "$_br_at" ] && [ $((_br_now - _br_at)) -le 604800 ]
+}
+backup_db_for() {  # $1 = SHA-256 of the core about to boot
+  _tmp="$DBB.tmp"; _old="$DBB.old"
+  # Recover an interrupted directory rotation before considering a new snapshot.
+  if [ -d "$_old" ]; then
+    if db_backup_valid "$1"; then rm -rf "$_old" || return 1
+    elif [ ! -e "$DBB" ]; then mv "$_old" "$DBB" || return 1
+    else sup_log "❌ 数据库备份新旧目录均存在且无法匹配；保留两份并拒绝启动"; return 1; fi
+  fi
+  db_backup_valid "$1" && [ -f "$DBB/.epoch" ] && return 0
+  rm -rf "$_tmp" || return 1; mkd "$_tmp" || { sup_log "❌ 无法创建数据库备份暂存目录"; return 1; }
+  if [ ! -f "$DBF" ]; then
+    if [ -e "$DBF-wal" ] || [ -e "$DBF-shm" ]; then sup_log "❌ 主数据库缺失但 WAL/SHM 存在；拒绝建立空库恢复点"; rm -rf "$_tmp"; return 1; fi
+    : > "$_tmp/.no-db" || { rm -rf "$_tmp"; return 1; }; _kb=0
+  else
+    _kb=$(du -sk "$DBF" "$DBF-wal" "$DBF-shm" 2>/dev/null | awk '{s+=$1} END{print s+0}')
+    if [ "$_kb" -gt $(( A2A_DB_BACKUP_MAX_MB * 1024 )) ] || [ "$(free_kb "$DATA")" -lt $(( _kb * 2 + 204800 )) ]; then
+      sup_log "❌ 数据库 $((_kb / 1024)) MB 超过备份上限或空间不足；拒绝启动未验证的新内核"; rm -rf "$_tmp"; return 1
+    fi
+    for _n in agent2api.db agent2api.db-wal agent2api.db-shm; do
+      if [ -e "$HOMED/$_n" ]; then
+        [ -f "$HOMED/$_n" ] || { sup_log "❌ 数据库伴随文件不是普通文件：$_n"; rm -rf "$_tmp"; return 1; }
+        cp -p "$HOMED/$_n" "$_tmp/$_n" || { sup_log "❌ 数据库备份失败：$_n"; rm -rf "$_tmp"; return 1; }
+        [ "$(sha_of "$HOMED/$_n")" = "$(sha_of "$_tmp/$_n")" ] || { sup_log "❌ 数据库备份校验失败：$_n"; rm -rf "$_tmp"; return 1; }
+        sha_of "$_tmp/$_n" > "$_tmp/.sha.$_n" || { rm -rf "$_tmp"; return 1; }
+      fi
+    done
+    [ -s "$_tmp/agent2api.db" ] || { sup_log "❌ 数据库主文件缺失或为空"; rm -rf "$_tmp"; return 1; }
+  fi
+  echo "$1" > "$_tmp/.for" || { rm -rf "$_tmp"; return 1; }
+  if [ -f "$_tmp/.no-db" ]; then : > "$_tmp/.schema"; else db_schema "$DBF" > "$_tmp/.schema" || { rm -rf "$_tmp"; return 1; }; fi
+  ts > "$_tmp/.time" || { rm -rf "$_tmp"; return 1; }
+  now > "$_tmp/.epoch" || { rm -rf "$_tmp"; return 1; }
+  _had_old=0
+  if [ -e "$DBB" ]; then [ ! -e "$_old" ] || { rm -rf "$_tmp"; return 1; }; mv "$DBB" "$_old" || { rm -rf "$_tmp"; return 1; }; _had_old=1; fi
+  if ! mv "$_tmp" "$DBB"; then [ $_had_old -eq 0 ] || mv "$_old" "$DBB"; rm -rf "$_tmp"; return 1; fi
+  if ! db_backup_valid "$1"; then
+    _failed="$DBB.failed.$$"
+    if mv "$DBB" "$_failed"; then
+      if [ $_had_old -eq 1 ]; then mv "$_old" "$DBB" || { sup_log "❌ 新备份与旧备份均保留；目录恢复失败"; return 1; }; fi
+      rm -rf "$_failed"
+    else sup_log "❌ 新数据库备份验证失败；无法移出暂存，保留目录"; return 1; fi
+    sup_log "❌ 数据库备份提交校验失败"; return 1
+  fi
+  [ $_had_old -eq 0 ] || rm -rf "$_old" || sup_log "⚠️ 保留旧数据库备份目录 $_old"
+  sup_log "新内核数据库备份已校验（$((_kb / 1024)) MB）"; return 0
+}
+restore_db() {
+  _target=$(cat "$DBB/.for" 2>/dev/null); db_backup_valid "$_target" || { sup_log "❌ 数据库备份缺失或校验失败"; return 1; }
+  [ ! -f "$PENDDB" ] || [ "$(cat "$PENDDB" 2>/dev/null)" = "$_target" ] || { sup_log "❌ 待恢复数据库摘要与备份不匹配"; return 1; }
+  _txn="$HOMED/.db-restore"
+  if [ -d "$_txn" ] && [ ! -f "$_txn/.ready" ]; then rm -rf "$_txn" || return 1; fi
+  if [ ! -f "$_txn/.ready" ]; then
+    _stage="$HOMED/.db-restore-stage.$$"; [ ! -e "$_stage" ] || return 1
+    mkd "$_stage/new" "$_stage/old" || return 1
+    for _n in agent2api.db agent2api.db-wal agent2api.db-shm; do
+      if [ -f "$DBB/$_n" ]; then cp -p "$DBB/$_n" "$_stage/new/$_n" || { rm -rf "$_stage"; return 1; }; [ "$(sha_of "$_stage/new/$_n")" = "$(cat "$DBB/.sha.$_n" 2>/dev/null)" ] || { rm -rf "$_stage"; return 1; }; cp "$DBB/.sha.$_n" "$_stage/new/.sha.$_n" || { rm -rf "$_stage"; return 1; }; fi
+      if [ -f "$HOMED/$_n" ]; then cp -p "$HOMED/$_n" "$_stage/old/$_n" || { rm -rf "$_stage"; return 1; }; fi
+    done
+    [ ! -f "$DBB/.no-db" ] || : > "$_stage/.no-db"
+    echo "$_target" > "$_stage/.for" && : > "$_stage/.ready" || { rm -rf "$_stage"; return 1; }
+    mv "$_stage" "$_txn" || { rm -rf "$_stage"; return 1; }
+  fi
+  [ "$(cat "$_txn/.for" 2>/dev/null)" = "$_target" ] || { sup_log "❌ 数据库恢复日志摘要冲突；保留现场"; return 1; }
+  for _n in agent2api.db agent2api.db-wal agent2api.db-shm; do
+    if [ -f "$_txn/.no-db" ] || [ ! -f "$_txn/new/$_n" ]; then
+      if [ -e "$HOMED/$_n" ] && ! rm -f "$HOMED/$_n"; then sup_log "❌ 移除新数据库文件失败；保留恢复日志"; return 1; fi
+    else
+      _tmp="$HOMED/.db-restore-file.$$"; cp -p "$_txn/new/$_n" "$_tmp" || { rm -f "$_tmp"; return 1; }
+      [ "$(sha_of "$_tmp")" = "$(cat "$_txn/new/.sha.$_n" 2>/dev/null)" ] || { rm -f "$_tmp"; return 1; }
+      mv -f "$_tmp" "$HOMED/$_n" || { rm -f "$_tmp"; return 1; }
+    fi
+  done
+  for _n in agent2api.db agent2api.db-wal agent2api.db-shm; do
+    if [ -f "$_txn/.no-db" ] || [ ! -f "$_txn/new/$_n" ]; then [ ! -e "$HOMED/$_n" ] || { sup_log "❌ 验证删除数据库失败；保留恢复日志"; return 1; }
+    else [ "$(sha_of "$HOMED/$_n")" = "$(cat "$_txn/new/.sha.$_n" 2>/dev/null)" ] || { sup_log "❌ 数据库恢复后摘要不匹配；保留恢复日志"; return 1; }; fi
+  done
+  if [ -d "$_txn/old" ]; then
+    _stamp=$(now); _replaced="$HOMED/.db-replaced.$_stamp.$$"; _suffix=0
+    while [ -e "$_replaced" ] || [ -L "$_replaced" ]; do
+      _suffix=$((_suffix + 1))
+      [ "$_suffix" -le 99 ] || { sup_log "❌ 无法为替换前数据库生成唯一保留路径；保留恢复日志"; return 1; }
+      _replaced="$HOMED/.db-replaced.$_stamp.$$.$_suffix"
+    done
+    mv "$_txn/old" "$_replaced" || { sup_log "❌ 无法保留被替换的数据库；保留恢复日志"; return 1; }
+    sup_log "替换前数据库已保留：$_replaced"
+  fi
+  rm -rf "$_txn" || { sup_log "⚠️ 数据库已恢复但恢复日志清理失败"; return 1; }
+  return 0
+}
+
+# ── 内核目录维护（调用方持有 core 锁）────────────────────────────────────────────
+sync_core() {
+  core_active_recover || return 1
+  # Migrate the legacy symlink only after validating and installing its target.
+  if [ -L "$CORED/current" ] && [ ! -d "$ACTIVE" ]; then
+    _o=$(readlink -f "$CORED/current")
+    [ -s "$_o/agent2api-server" ] && [ -d "$_o/ui" ] && install_core_dir "$_o" "$ACTIVE" || { sup_log "❌ 旧内核迁移失败；保留 current 链接并停止"; return 1; }
+    sup_log "已从旧版 current 内核迁移"
+  fi
+  _bv=$(bin_version "$BUNDLED/agent2api-server")
+  if [ ! -x "$ACTIVE/agent2api-server" ] || [ ! -d "$ACTIVE/ui" ]; then
+    install_core_dir "$BUNDLED" "$ACTIVE" || { sup_log "❌ 无法释放模块自带内核；保留旧版本文件"; return 1; }
+    sup_log "已从模块释放内核 v$_bv"
+  fi
+  [ -s "$ACTIVE/agent2api-server" ] && [ -d "$ACTIVE/ui" ] || return 1
+  [ -L "$CORED/current" ] && rm -f "$CORED/current" 2>/dev/null || :
+  _av=$(core_version)
+  if [ "$_bv" != unknown ] && [ "$_av" != unknown ] && ! ver_ge "$_av" "$_bv"; then
+    if [ "$(cat "$BLOCKF" 2>/dev/null)" = "$_bv" ]; then
+      sup_log "模块自带内核 v$_bv 曾启动失败并被回滚，继续使用 v$_av（手动更新可强制换上）"
+    else
+      if ! db_backup_preflight; then
+        sup_log "⚠️ 数据库备份条件不足；保留当前内核 v$_av，稍后重试模块内核切换"
+      else
+        install_core_dir "$BUNDLED" "$ACTIVE" || { sup_log "❌ 模块内核切换失败；旧内核保留于 active.old"; return 1; }
+        sup_log "模块自带内核 v$_bv 比当前 v$_av 新，已切换"
+      fi
+    fi
+  fi
+  return 0
+}
+
+# 网关健康后调用（后台子 shell）：内核变了就轮转快照
+snapshot_good() {
+  mark_core_healthy || sup_log "⚠️ 无法写入已健康内核标记；自动回滚将受备份时效限制"
+  lock_take core 60 || return 1
+  _snap_tree=$(core_tree_sha "$ACTIVE")
+  if [ -z "$_snap_tree" ] || ! core_dir_valid "$ACTIVE"; then sup_log "❌ 健康内核快照来源无效"; lock_drop core; return 1; fi
+  if core_dir_valid "$GOOD" && [ "$(core_tree_sha "$GOOD")" = "$_snap_tree" ]; then lock_drop core; return 0; fi
+  for _stale_snapshot in "$GOOD".next.*; do [ -d "$_stale_snapshot" ] || continue; rm -rf "$_stale_snapshot" || { sup_log "❌ 无法清除旧快照暂存目录"; lock_drop core; return 1; }; done
+  _snap_next="$GOOD.next.$$"; [ ! -e "$_snap_next" ] || { lock_drop core; return 1; }
+  if ! install_core_dir "$ACTIVE" "$_snap_next"; then sup_log "❌ 无法准备健康内核快照；保留现有回滚点"; lock_drop core; return 1; fi
+  core_dir_valid "$_snap_next" || { rm -rf "$_snap_next"; lock_drop core; return 1; }
+  if [ -d "$GOOD" ] && ! core_dir_valid "$GOOD" && [ ! -e "$GOOD/.core-sha256" ] && [ ! -L "$GOOD/.core-sha256" ]; then core_dir_seal "$GOOD" || :; fi
+  if [ -e "$GOOD" ] && ! core_dir_valid "$GOOD"; then _snap_bad="$GOOD.invalid.$$"; [ ! -e "$_snap_bad" ] && [ ! -L "$_snap_bad" ] && mv "$GOOD" "$_snap_bad" || { sup_log "❌ 无效健康快照无法安全隔离；保留现场"; rm -rf "$_snap_next"; lock_drop core; return 1; }; fi
+  if core_dir_valid "$GOOD"; then
+    if ! install_core_dir "$GOOD" "$PREV"; then sup_log "❌ 无法轮转健康内核；保留 GOOD 和 PREV"; rm -rf "$_snap_next"; lock_drop core; return 1; fi
+  fi
+  if ! install_core_dir "$_snap_next" "$GOOD"; then sup_log "❌ 快照提交失败；GOOD.old 保留为恢复点"; rm -rf "$_snap_next"; lock_drop core; return 1; fi
+  core_dir_valid "$GOOD" && [ "$(core_tree_sha "$GOOD")" = "$_snap_tree" ] || { sup_log "❌ 已提交健康快照未通过验证"; lock_drop core; return 1; }
+  rm -rf "$_snap_next" || sup_log "⚠️ 快照已提交但暂存清理失败"
+  sup_log "内核 v$(core_version) 运行正常，已保存经校验的完整快照"
+  lock_drop core
+  if [ "$(cat "$BLOCKF" 2>/dev/null)" = "$(core_version)" ]; then rm -f "$BLOCKF"; fi
+  return 0
+}
+
+# 连续启动失败：当前内核从没通过健康检查 → 换回最近的健康版本（没有就换回模块自带的）
+auto_rollback() {  # $1 = reason
+  # Core lock serializes automatic rollback with all core directory changes.
+  lock_take core 90 || return 1
+  [ ! -f "$PENDF" ] && [ ! -f "$PENDDB" ] || { sup_log "❌ 已有内核/数据库事务；不启动并发回滚"; lock_drop core; return 1; }
+  _s=$(sha_of "$ACTIVE/agent2api-server"); _active_tree=$(core_tree_sha "$ACTIVE"); _src=""
+  if core_was_healthy "$_s"; then
+    sup_log "⚠️ 当前内核已通过健康检查；为避免覆盖运行期间的新数据库，拒绝自动恢复旧数据库"
+    notify "Agent2API 自动回滚已保护当前数据库；请查看 supervisor.log 并手动处理内核"
+    lock_drop core; return 1
+  fi
+  if core_dir_valid "$GOOD"; then
+    _good_tree=$(core_tree_sha "$GOOD")
+    if [ -n "$_active_tree" ] && [ "$_active_tree" = "$_good_tree" ]; then lock_drop core; return 1; fi
+    [ -z "$_active_tree" ] || _src=$GOOD
+  fi
+  if [ -z "$_src" ] && [ -n "$_active_tree" ]; then _bundled_tree=$(core_tree_sha "$BUNDLED"); [ -n "$_bundled_tree" ] && [ "$_active_tree" != "$_bundled_tree" ] && _src=$BUNDLED; fi
+  if [ -z "$_src" ] || [ -z "$_s" ] || ! db_backup_valid "$_s"; then lock_drop core; return 1; fi
+  if ! db_backup_recent; then
+    sup_log "⚠️ 数据库备份已超过 7 天或缺少安全时间戳；拒绝自动恢复旧数据"
+    notify "Agent2API 自动回滚未恢复过期数据库备份；请查看日志"
+    lock_drop core; return 1
+  fi
+  _bad=$(core_version); _dst="$CORED/.rollback-core-$$"
+  [ ! -e "$_dst" ] || { sup_log "❌ 自动回滚暂存路径已存在；保留现场"; lock_drop core; return 1; }
+  install_core_dir "$_src" "$_dst" || { sup_log "❌ 无法暂存回滚内核"; lock_drop core; return 1; }
+  atomic_record "$_dst/.db-restore-for" "$_s" || { rm -rf "$_dst"; lock_drop core; return 1; }
+  atomic_record "$PENDDB" "$_s" || { rm -rf "$_dst"; lock_drop core; return 1; }
+  atomic_record "$PENDF" "$_dst" || { rm -f "$PENDDB"; rm -rf "$_dst"; lock_drop core; return 1; }
+  if ! apply_pending || ! restore_db; then sup_log "❌ 自动回滚中断；保留待处理标记、数据库备份和恢复日志"; lock_drop core; return 1; fi
+  rm -f "$PENDF" || { sup_log "⚠️ 回滚完成但待处理内核标记未清理"; lock_drop core; return 1; }
+  rm -f "$PENDDB" || { sup_log "⚠️ 回滚完成但待处理数据库标记未清理"; lock_drop core; return 1; }
+  rm -rf "$_dst" || sup_log "⚠️ 已回滚；暂存内核清理失败"
+  echo "$_bad" > "$BLOCKF"; lock_drop core
+  sup_log "内核 v$_bad $1，已回滚到 v$(core_version)，数据库已恢复"
+  notify "Agent2API 内核 v$_bad $1，已回滚到 v$(core_version)"; return 0
+}
+
+apply_pending() {  # caller holds core lock; source and marker stay until DB commit
+  _src=$(cat "$PENDF" 2>/dev/null)
+  [ -s "$_src/agent2api-server" ] && [ -d "$_src/ui" ] || { sup_log "❌ 待切换内核无效；保留请求：$_src"; return 1; }
+  core_dir_valid "$_src" || { sup_log "❌ 待切换内核内容摘要无效；保留请求"; return 1; }
+  _want=$(core_tree_sha "$_src"); [ -n "$_want" ] || return 1
+  if core_dir_valid "$ACTIVE" && [ "$(core_tree_sha "$ACTIVE")" = "$_want" ]; then return 0; fi
+  install_core_dir "$_src" "$ACTIVE" || { sup_log "❌ 内核切换失败；保留待处理请求"; return 1; }
+  core_dir_valid "$ACTIVE" && [ "$(core_tree_sha "$ACTIVE")" = "$_want" ] || { sup_log "❌ 活动内核树摘要校验失败；保留待处理请求"; return 1; }
+  return 0
+}
+
+# 从 App（KSU 管理器 / WebUI）里启动时，进程会落在该 App 的 cgroup 里：App 被划掉或进后台
+# 冻结（Android 11+ cached apps freezer）时网关会被一起杀掉 / 冻住，cpuset 也会被限制在小核。
+escape_cgroup() {
+  grep -q 'uid_' /proc/self/cgroup 2>/dev/null || return 0
+  for _f in /sys/fs/cgroup/cgroup.procs /acct/cgroup.procs; do
+    [ -w "$_f" ] && echo $$ > "$_f" 2>/dev/null
+  done
+  case "$(cat /proc/self/cpuset 2>/dev/null)" in
+    /top-app|/foreground|/background|/restricted)
+      [ -w /dev/cpuset/cgroup.procs ] && echo $$ > /dev/cpuset/cgroup.procs 2>/dev/null ;;
+  esac
+  grep -q 'uid_' /proc/self/cgroup 2>/dev/null && sup_log "⚠️ 未能脱离 App 的 cgroup，关闭管理器可能连带停止网关"
+  return 0
+}
+
+preflight() {
+  [ -x "$LD" ] || die "缺少 glibc 运行时：$LD（模块不完整，请重刷）"
+  [ -x "$BUNDLED/agent2api-server" ] || [ -x "$ACTIVE/agent2api-server" ] || die "缺少内核（模块不完整，请重刷）"
+  return 0
+}
+
+# ── 启动网关（在 & 子 shell 里调用；整条 exec 链 PID 不变）────────────────────────
+# 网关与隔离根自检共用的环境
+# 模块 UI 只对字节完全相同的服务器启用；活动目录、快照和数据库保持不变。
+gateway_ui_dir() {
+  if [ -n "${1:-}" ] && core_dir_valid "$BUNDLED" "$1"; then
+    printf '%s\n' "$BUNDLED/ui"
+  else
+    printf '%s\n' "$ACTIVE/ui"
+  fi
+}
+
+prep_launch_env() {
+  _ui_bin_sha=${1:-$(sha_of "$ACTIVE/agent2api-server")}
+  export AGENT2API_PROXY_HOME="$HOMED" AGENT2API_UI_DIR="$(gateway_ui_dir "$_ui_bin_sha")" AGENT2API_SYSTEMD_UPDATE=0
+  export AGENT2API_SELF_UPDATE=0
+  unset AGENT2API_DEPLOY LD_PRELOAD LD_LIBRARY_PATH TZ A2A_PROBE
+  export HOME="$HOMED" TMPDIR="$TMPD" LANG=C.UTF-8 LC_ALL=C.UTF-8
+  export PATH=/system/bin:/system/xbin:/vendor/bin
+  if [ -n "$A2A_HTTP_PROXY" ]; then
+    export HTTP_PROXY="$A2A_HTTP_PROXY" HTTPS_PROXY="$A2A_HTTP_PROXY"
+    export http_proxy="$A2A_HTTP_PROXY" https_proxy="$A2A_HTTP_PROXY"
+    export NO_PROXY="127.0.0.1,localhost,::1" no_proxy="127.0.0.1,localhost,::1"
+  fi
+  export A2A_LD="$LD" A2A_LIB="$LIB" A2A_BIN="$ACTIVE/agent2api-server"
+  export A2A_ROOT="$RUND/rootfs" A2A_ETC_SRC="$ETCD" A2A_HOME="$HOMED" A2A_TMP="$TMPD" A2A_MODEF="$MODEF"
+  export A2A_TZ_POSIX="$(tz_posix)" A2A_PARENT_NS="$(readlink /proc/self/ns/mnt)"
+}
+
+# 不能用隔离根的原因；可以用时输出空
+isolation_blocker() {
+  [ "$A2A_ISOLATION" = legacy ] && { echo "已手动设为兼容模式（A2A_ISOLATION=legacy）"; return; }
+  [ -f "$FORCEL" ] && { echo "隔离根模式下连续启动失败，本次运行改用兼容模式（重新「启动」会再试隔离根）"; return; }
+  has_applet unshare && has_applet chroot || { echo "busybox 缺少 unshare / chroot"; return; }
+  # 先试一次：unshare 本身失败时如果直接 exec，网关会陷入「启动即退出」的循环，永远退不回兼容模式
+  "$A2A_BB" unshare -m "$A2A_BB" true > /dev/null 2>&1 || { echo "当前环境不允许创建挂载命名空间"; return; }
+}
+
+launch_gateway() {
+  prep_launch_env "${1:-}"
+  cd "$HOMED" || exit 1
+  if [ ! -x "$ACTIVE/agent2api-server" ] || [ ! -d "$ACTIVE/ui" ]; then
+    echo "[launch] ❌ 内核不在 $ACTIVE（释放失败），请看 supervisor.log 里的报错"
+    exit 126
+  fi
+  _why=$(isolation_blocker)
+  if [ -z "$_why" ]; then
+    exec "$A2A_BB" unshare -m "$A2A_BB" sh "$MODDIR/libexec/launch.sh"
+  fi
+  echo "[launch] ⚠️ 兼容模式（$_why）：插件进程不可用，DNS 可能失败"
+  echo legacy > "$MODEF"
+  export TZ="$A2A_TZ_POSIX"
+  exec "$LD" --library-path "$LIB" "$ACTIVE/agent2api-server"
+}
+
+# ── 守护进程：拉起网关、异常退出按退避重启、自动回滚 ─────────────────────────────
+# Wait for this launch's HTTP readiness. 1 = child left / a stop or switch was requested;
+# 2 = deadline elapsed while the same child is still live.
+wait_candidate_health() {
+  local _wc_pid=$1 _wc_started _wc_end _wc_left
+  _wc_started=$(mono_ms) || return 2
+  _wc_end=$((_wc_started + $2 * 1000))
+  while pid_identity_live "$_wc_pid" "$3" && [ ! -f "$STOPF" ] && ! pending_transaction_present; do
+    _wc_left=$(remaining_ms "$_wc_end") || return 2
+    [ "$_wc_left" -gt 0 ] || return 2
+    if health 3 "$_wc_end" && pid_identity_live "$_wc_pid" "$3" && [ ! -f "$STOPF" ] && ! pending_transaction_present; then
+      return 0
+    fi
+    _wc_left=$(remaining_ms "$_wc_end") || return 2
+    [ "$_wc_left" -gt 0 ] || continue
+    [ "$_wc_left" -le 1000 ] || _wc_left=1000
+    sleep "$(ms_seconds "$_wc_left")"
+  done
+  return 1
+}
+
+# Signal only this child generation. Never reap/restore while it may still write the DB.
+stop_candidate() {
+  local _sc_pid=$1 _sc_id=$2 _sc_now _sc_end _sc_left
+  pid_identity_live "$_sc_pid" "$_sc_id" || return 0
+  kill -TERM "$_sc_pid" 2>/dev/null || :
+  _sc_now=$(mono_ms) || _sc_now=
+  if [ -n "$_sc_now" ]; then
+    _sc_end=$((_sc_now + 5000))
+    while pid_identity_live "$_sc_pid" "$_sc_id"; do
+      _sc_left=$(remaining_ms "$_sc_end") || break
+      [ "$_sc_left" -gt 0 ] || break
+      sleep 0.1
+    done
+  fi
+  pid_identity_live "$_sc_pid" "$_sc_id" || return 0
+  kill -KILL "$_sc_pid" 2>/dev/null || :
+  _sc_now=$(mono_ms) || return 1
+  _sc_end=$((_sc_now + 2000))
+  while pid_identity_live "$_sc_pid" "$_sc_id"; do
+    _sc_left=$(remaining_ms "$_sc_end") || return 1
+    [ "$_sc_left" -gt 0 ] || return 1
+    sleep 0.1
+  done
+  return 0
+}
+
+on_term() {
+  touch "$STOPF"
+  [ -n "$GW" ] && kill -TERM "$GW" 2>/dev/null
+  [ -n "$SP" ] && kill "$SP" 2>/dev/null
+}
+# USR1：有人改了内核 / 配置，或手动重启——打断退避等待、清零失败计数
+on_wake() { KICK=1; [ -n "$SP" ] && kill "$SP" 2>/dev/null; }
+# 守护进程的等待都要能被 TERM / USR1 打断：前台 sleep 会把信号处理推迟到睡完为止。
+# 已有待处理的唤醒 / 停止请求时立即返回；唤醒请求同时清零失败计数。
+sup_nap() {
+  sleep "$1" & SP=$!
+  if [ "$KICK" = 1 ] || [ -f "$STOPF" ]; then kill "$SP" 2>/dev/null; fi
+  wait "$SP" 2>/dev/null; SP=
+  if [ "$KICK" = 1 ]; then KICK=0; fails=0; fi
+}
+
+cmd_supervise() {
+  mkdirs
+  echo $$ > "$SUPF"
+  escape_cgroup
+  trap on_term TERM INT
+  trap on_wake USR1
+  fails=0; KICK=0; GW=; SP=
+  load_env
+  sup_log "守护进程启动（PID $$）"
+  if [ -n "$A2A_BB" ]; then
+    "$A2A_BB" setsid "$A2A_BB" sh "$SELF" _ticker $$ < /dev/null >> "$SUPLOG" 2>&1 &
+  fi
+  if [ -f "$PENDF" ] || [ -f "$PENDDB" ]; then sup_log "检测到待处理事务；跳过初始内核同步"
+  elif lock_take core 120; then sync_core || sup_log "❌ 初始内核同步失败"; lock_drop core
+  else sup_log "❌ 内核同步锁获取失败"; fi
+  while [ ! -f "$STOPF" ]; do
+    # Resolve a marked kernel/database transaction before the incomplete-active fallback.
+    # A power loss between active→active.old and staged→active must never trigger sync_core.
+    if [ -f "$PENDF" ] || [ -f "$PENDDB" ]; then
+      if ! lock_take core 120; then sup_log "❌ 更新锁忙；网关保持停止"; sup_nap 30; continue; fi
+      _pending_ok=1; _pending_db=0; [ -f "$PENDDB" ] && _pending_db=1
+      if [ $_pending_db -eq 1 ] && [ -f "$PENDF" ]; then
+        _pending_src=$(cat "$PENDF" 2>/dev/null)
+        [ "$(cat "$_pending_src/.db-restore-for" 2>/dev/null)" = "$(cat "$PENDDB" 2>/dev/null)" ] && core_dir_valid "$_pending_src" || { sup_log "❌ 数据库事务与内核快照不配对；保留现场并保持停止"; _pending_ok=0; }
+      fi
+      if [ $_pending_ok -eq 1 ] && [ $_pending_db -eq 1 ] && [ ! -f "$PENDF" ]; then
+        _pending_candidate=""
+        for _pc in "$STAGE/core" "$CORED"/.rollback-core-*; do
+          if [ -d "$_pc" ] && [ -s "$_pc/agent2api-server" ] && [ -d "$_pc/ui" ] && [ "$(cat "$_pc/.db-restore-for" 2>/dev/null)" = "$(cat "$PENDDB" 2>/dev/null)" ] && core_dir_valid "$_pc"; then
+            if [ -n "$_pending_candidate" ]; then _pending_candidate=ambiguous; break; else _pending_candidate=$_pc; fi
+          fi
+        done
+        if [ -n "$_pending_candidate" ] && [ "$_pending_candidate" != ambiguous ]; then
+          echo "$_pending_candidate" > "$PENDF.tmp" && mv -f "$PENDF.tmp" "$PENDF" || _pending_candidate=ambiguous
+        fi
+        [ -f "$PENDF" ] || { sup_log "❌ 数据库事务缺少唯一可识别的回滚内核；保留现场并保持停止"; _pending_ok=0; }
+      fi
+      if [ $_pending_ok -eq 1 ] && [ -f "$PENDF" ] && ! apply_pending; then _pending_ok=0; sup_log "❌ 内核切换失败；网关保持停止"; fi
+      if [ $_pending_ok -eq 1 ] && [ $_pending_db -eq 1 ] && ! restore_db; then _pending_ok=0; sup_log "❌ 数据库恢复失败；保留待处理标志和备份"; fi
+      if [ $_pending_ok -eq 1 ]; then
+        _pending_src=$(cat "$PENDF" 2>/dev/null)
+        rm -f "$PENDF" || _pending_ok=0
+        [ $_pending_ok -eq 0 ] || rm -f "$PENDDB" || _pending_ok=0
+        # Keep the verified snapshot after restore; the next successful update rotates it.
+        if [ $_pending_ok -eq 1 ]; then
+          case "$_pending_src" in
+            "$STAGE/core") cleanup_committed_stage || sup_log "⚠️ 内核事务已提交；暂存目录仍有残留，保留现场" ;;
+            "$CORED"/.rollback-core-*) rm -rf "$_pending_src" || sup_log "⚠️ 内核事务已提交；回滚暂存内核清理失败" ;;
+          esac
+        fi
+        [ $_pending_ok -eq 0 ] || sup_log "内核事务完成$( [ $_pending_db -eq 1 ] && echo '（数据库已恢复）' )"
+      fi
+      lock_drop core
+      if [ $_pending_ok -ne 1 ]; then sup_nap 30; continue; fi
+    fi
+    if ! core_dir_valid "$ACTIVE"; then
+      sup_log "❌ 活动内核完整性校验失败；尝试恢复后再启动"
+      if lock_take core 30; then core_active_recover; lock_drop core; fi
+      core_dir_valid "$ACTIVE" || { sup_nap 30; continue; }
+    fi
+    load_env
+    if [ "$A2A_KEEP_AWAKE" = 1 ]; then wake_lock; else wake_unlock; fi
+    # 新内核启动前必须生成并验证数据库恢复点；失败时保持停止。
+    if ! lock_take core 60; then sup_log "❌ 内核目录正忙；保持停止"; sup_nap 30; continue; fi
+    _boot_ok=1; [ ! -f "$PENDF" ] && [ ! -f "$PENDDB" ] || _boot_ok=0
+    _cs=$(sha_of "$ACTIVE/agent2api-server"); [ -n "$_cs" ] && core_dir_valid "$ACTIVE" || _boot_ok=0
+    if [ $_boot_ok -eq 1 ] && ! db_backup_valid "$_cs" && ! backup_db_for "$_cs"; then update_desc "⚠️ 数据库备份失败 · 网关保持停止"; _boot_ok=0; fi
+    if [ $_boot_ok -ne 1 ]; then lock_drop core; sup_nap 30; continue; fi
+    write_etc
+    trim_logs
+    t0=$(now)
+    logoff=$(stat -c %s "$LOG" 2>/dev/null || echo 0)
+    sup_log "启动网关：内核 v$(core_version)，监听 ${AGENT2API_HOST}:${AGENT2API_PROXY_PORT}"
+    echo "──── [$(ts)] 启动 Agent2API v$(core_version) ────" >> "$LOG"
+    atomic_record "$LIVEF" "$AGENT2API_HOST|$AGENT2API_PROXY_PORT|$(panel_port)" || sup_log "⚠️ 无法记录当前监听配置；状态页暂用配置值"
+    rm -f "$MODEF"
+    launch_gateway "$_cs" >> "$LOG" 2>&1 &
+    GW=$!
+    _gw_id=$(pid_identity "$GW")
+    if ! atomic_record "$PIDF" "$GW"; then
+      kill -TERM "$GW" 2>/dev/null; wait "$GW" 2>/dev/null; GW=
+      lock_drop core; sup_log "❌ 无法原子记录网关 PID；已停止未登记的启动进程"; sup_nap 5; continue
+    fi
+    echo "$A2A_OOM_ADJ" > "/proc/$GW/oom_score_adj" 2>/dev/null
+    echo running > "$STATEF"
+    lock_drop core
+    # 停止请求若落在循环顶检查与 GW=$! 之间，on_term 还没有网关 PID 可发，只留下 STOPF；此处补发 TERM，免得网关一直跑到 cmd_stop 超时强杀。
+    [ ! -f "$STOPF" ] || kill -TERM "$GW" 2>/dev/null
+    _ready_rc=0; wait_candidate_health "$GW" 120 "$_gw_id" || _ready_rc=$?
+    if [ "$_ready_rc" -eq 0 ]; then
+      mark_core_healthy || sup_log "⚠️ 无法记录已健康内核标记"
+      snapshot_good || :
+      update_desc "$(desc_running)"
+    elif [ "$_ready_rc" -eq 2 ]; then
+      sup_log "❌ 网关启动 120 秒内未通过健康检查，正在停止未就绪内核"
+      # If even SIGKILL cannot stop it (e.g. uninterruptible kernel I/O), do not touch its DB.
+      stop_candidate "$GW" "$_gw_id" || { echo crashloop > "$STATEF"; sup_log "❌ 网关尚未退出；暂不回滚数据库"; }
+    fi
+    wait "$GW"; rc=$?
+    while pid_identity_live "$GW" "$_gw_id"; do wait "$GW"; rc=$?; done
+    GW=
+    rm -f "$PIDF"
+    lastmode=$(cat "$MODEF" 2>/dev/null)
+    kill_group $$ $$          # 网关异常退出时残留的插件子进程
+    [ -f "$STOPF" ] && break
+    dur=$(( $(now) - t0 ))
+    seg=$(tail -c +$((logoff + 1)) "$LOG" 2>/dev/null | tail -n 300)
+    case "$seg" in
+      *"库 schema 版本"*) why=schema ;;
+      *"网关启动失败：端口"*) why=port ;;
+      *) why="" ;;
+    esac
+    if [ -f "$PENDF" ] || [ -f "$PENDDB" ]; then
+      fails=0; d=1
+      sup_log "网关已停下，准备切换"
+    elif [ "$_ready_rc" -eq 2 ]; then
+      if auto_rollback "启动后健康检查超时"; then fails=0; d=1
+      else
+        fails=$((fails + 1)); d=30; echo crashloop > "$STATEF"
+        sup_log "⚠️ 没有可安全使用的自动回滚点；保留数据库和事务记录"
+      fi
+    elif [ "$rc" = "0" ]; then
+      fails=0; d=1
+      sup_log "网关正常退出（面板重启 / 配置变更），${d}s 后拉起"
+    else
+      [ "$dur" -ge 120 ] && fails=0
+      fails=$((fails + 1))
+      case $fails in 1) d=2 ;; 2) d=4 ;; 3) d=8 ;; 4) d=16 ;; 5) d=30 ;; 6|7) d=60 ;; *) d=300 ;; esac
+      sup_log "网关异常退出 rc=$rc（运行 ${dur}s），连续第 $fails 次，${d}s 后重启"
+      if [ "$why" = port ]; then
+        # 端口冲突不是内核的问题，回滚也没用
+        [ $fails -eq 1 ] && notify "Agent2API 端口 ${AGENT2API_PROXY_PORT} 被占用，网关无法启动；可在模块管理页的设置里改端口"
+        update_desc "⚠️ 端口 ${AGENT2API_PROXY_PORT} 被占用 · 进入管理页改端口"
+      elif [ "$why" = schema ] && auto_rollback "无法打开当前数据库（库结构比它新）"; then
+        fails=0; d=1
+      elif [ $fails -ge 3 ] && auto_rollback "连续启动失败"; then
+        fails=0; d=1
+      elif [ $fails -ge 3 ] && [ "$lastmode" = chroot ] && [ ! -f "$FORCEL" ]; then
+        # 换不了内核、而又是在隔离根里起不来：先退到兼容模式保住 API 可用。
+        # 如果兼容模式也起不来，说明不是隔离根的问题，之后照常退避重启。
+        : > "$FORCEL"
+        fails=0; d=1
+        sup_log "隔离根模式下连续 3 次启动失败，本次运行改用兼容模式（插件暂不可用）"
+        notify "Agent2API 在隔离根模式下起不来，已临时改用兼容模式；请在模块管理页运行环境自检"
+      else
+        [ $fails -ge 3 ] && echo crashloop > "$STATEF"
+        update_desc "⚠️ 网关异常退出 $fails 次，正在退避重启 · 进入管理页看日志"
+        [ $fails -eq 5 ] && notify "Agent2API 网关连续 5 次启动失败，请在 KernelSU 里点开本模块查看日志"
+      fi
+    fi
+    sup_nap "$d"
+  done
+  rm -f "$SUPF" "$PIDF"
+  echo stopped > "$STATEF"
+  wake_unlock
+  load_env; update_desc "$(desc_stopped)"
+  sup_log "守护进程退出"
+}
+
+# ── 后台定时：日志截断、模块被禁用时停机、检查 / 自动安装上游新内核 ─────────────────
+auto_try_count() {
+  local _day="" _count=""
+  { read -r _day _count < "$RUND/auto-try"; } 2>/dev/null || :
+  case "$_day:$_count" in "$1":[0-9]) printf '%s\n' "$_count" ;; *) echo 0 ;; esac
+}
+
+auto_update_done() {
+  # 由持有 update 锁的安装进程标记当天完成，而不是让 ticker 在锁外写记录。
+  if [ -n "$1" ] && ! atomic_record "$RUND/auto-try" "$1 9"; then
+    sup_log "自动更新已完成，但无法记录当天完成状态"
+  fi
+}
+
+auto_update_tick() {
+  load_env
+  [ "$A2A_AUTO_UPDATE" != 0 ] || return 0
+  local _t _old _c _h _w _age
+  latest_read || :
+  _age=$(( $(now) - _LATEST_AT ))
+  if [ -z "$_LATEST_TAG" ] || [ "$_age" -lt 0 ] || [ "$_age" -ge 21600 ]; then
+    _old=$_LATEST_TAG
+    if ! refresh_latest; then
+      sup_log "定时更新检查失败：$_LATEST_FAILURE"
+      return 0
+    fi
+    _c=$(core_version)
+    if [ "$A2A_AUTO_UPDATE" = 2 ] && [ "$_LATEST_TAG" != "$_old" ] && [ "$_c" != unknown ] && ! ver_ge "$_c" "$_LATEST_TAG"; then
+      notify "Agent2API 发布了 $_LATEST_TAG$(is_pre "$_LATEST_TAG" && echo '（预发布版）')，当前 v$_c，可在模块管理页查看"
+    fi
+    [ -n "$(sup_pid)" ] && update_desc "$(desc_running)"
+  fi
+  [ "$A2A_AUTO_UPDATE" = 1 ] || return 0
+  _t=$_LATEST_TAG; [ -n "$_t" ] || return 0
+  _c=$(core_version); [ "$_c" != unknown ] && ! ver_ge "$_c" "$_t" || return 0
+  [ "$(cat "$BLOCKF" 2>/dev/null)" = "${_t#v}" ] && return 0
+  _h=$(date +%H); _h=${_h#0}
+  _w=$(( (${_h:-0} - A2A_AUTO_UPDATE_HOUR + 24) % 24 ))
+  [ "$_w" -lt 3 ] || return 0
+  # cmd_update checks the daily quota under update lock after reclaiming safe stale staging.
+  sh "$SELF" update "$_t" --auto >> "$SUPLOG" 2>&1 || :
+}
+
+cmd_ticker() {
+  echo $$ > "$TICKF"
+  _n=0
+  while sleep 60; do
+    alive "$1" || break
+    [ -f "$STOPF" ] && break
+    if [ -f "$MODDIR/disable" ] || [ -f "$MODDIR/remove" ]; then
+      sup_log "模块已在管理器中被禁用 / 标记移除，停止网关"
+      [ "$(cat "$TICKF" 2>/dev/null)" = "$$" ] && rm -f "$TICKF"
+      sh "$SELF" stop > /dev/null 2>&1
+      exit 0
+    fi
+    _n=$((_n + 1))
+    [ $((_n % 10)) -eq 0 ] && { load_env; trim_logs; }
+    [ $((_n % 30)) -eq 1 ] && auto_update_tick
+  done
+  [ "$(cat "$TICKF" 2>/dev/null)" = "$$" ] && rm -f "$TICKF"
+}
+
+# ── 子命令 ───────────────────────────────────────────────────────────────────
+addr_line() {
+  echo "本机 API http://127.0.0.1:${AGENT2API_PROXY_PORT}/v1 · 面板 http://$(url_host):$(panel_port)/"
+  if lan_enabled; then _ip=$(lan_ip); [ -n "$_ip" ] && echo "局域网 API http://$(format_host "$_ip"):${AGENT2API_PROXY_PORT}/v1"; fi
+}
+
+start_detached() {
+  if [ -n "$A2A_BB" ]; then
+    # 从 App 里调用时先回到 init 的挂载命名空间，行为与开机自启完全一致
+    if has_applet nsenter && [ "$(readlink /proc/self/ns/mnt)" != "$(readlink /proc/1/ns/mnt)" ] \
+       && "$A2A_BB" nsenter -t 1 -m "$A2A_BB" true 2>/dev/null; then
+      "$A2A_BB" nsenter -t 1 -m "$A2A_BB" setsid "$A2A_BB" sh "$SELF" _supervise < /dev/null >> "$SUPLOG" 2>&1 &
+    else
+      "$A2A_BB" setsid "$A2A_BB" sh "$SELF" _supervise < /dev/null >> "$SUPLOG" 2>&1 &
+    fi
+  else
+    setsid sh "$SELF" _supervise < /dev/null >> "$SUPLOG" 2>&1 &
+  fi
+}
+
+wait_healthy() {  # $1=真实最长秒数 $2=旧网关 PID（要求换成新进程）
+  local _wh_start _wh_end _wh_left _wh_g
+  _wh_start=$(mono_ms) || return 1
+  _wh_end=$((_wh_start + $1 * 1000))
+  while :; do
+    _wh_left=$(remaining_ms "$_wh_end") || return 1
+    [ "$_wh_left" -gt 0 ] || return 1
+    _wh_g=$(gw_pid)
+    if [ -n "$_wh_g" ] && [ "$_wh_g" != "$2" ] && health 3 "$_wh_end"; then return 0; fi
+    [ -n "$(sup_pid)" ] || { [ "$_wh_left" -le 40000 ] && return 1; }
+    [ "$_wh_left" -le 1000 ] || _wh_left=1000
+    sleep "$(ms_seconds "$_wh_left")"
+  done
+}
+
+cmd_start() {
+  mkdirs || die "无法创建运行目录"
+  load_env
+  lock_take lifecycle 90 || die "已有启动 / 停止操作正在进行"
+  if [ -n "$(sup_pid)" ]; then lock_drop lifecycle; echo "已在运行（守护进程 PID $(sup_pid)）"; return 0; fi
+  preflight || { lock_drop lifecycle; die "启动前检查失败"; }
+  rm -f "$STOPF" "$FORCEL"
+  start_detached || { lock_drop lifecycle; die "守护进程启动失败"; }
+  echo "正在启动…"
+  if wait_healthy 90 ""; then
+    update_desc "$(desc_running)"
+    echo "✅ 已启动"
+    [ "$(cat "$MODEF" 2>/dev/null)" = legacy ] && echo "⚠️ 当前为兼容模式：插件进程不可用（运行 doctor 查看原因）"
+    addr_line; lock_drop lifecycle; return 0
+  fi
+  echo "⚠️ 90 秒内健康检查未通过。最近日志："
+  tail -n 30 "$LOG" 2>/dev/null
+  lock_drop lifecycle; return 1
+}
+
+# 守护进程在就只重启网关（快、不丢后台定时器）；不在就整套启动
+cmd_restart() {
+  mkdirs; load_env
+  lock_take lifecycle 90 || die "已有启动 / 停止操作正在进行"
+  _s=$(sup_pid)
+  if [ -z "$_s" ]; then lock_drop lifecycle; cmd_start; return; fi
+  _old=$(gw_pid)
+  echo "正在重启网关…"
+  [ -n "$_old" ] && kill -TERM "$_old" 2>/dev/null
+  kill -USR1 "$_s" 2>/dev/null
+  if wait_healthy 75 "$_old"; then echo "✅ 已重启"; addr_line; lock_drop lifecycle; return 0; fi
+  echo "⚠️ 75 秒内健康检查未通过。最近日志："
+  tail -n 30 "$LOG" 2>/dev/null
+  lock_drop lifecycle; return 1
+}
+
+cmd_stop() {
+  mkdirs || die "无法创建运行目录"
+  lock_take lifecycle 120 || die "已有启动 / 停止操作正在进行"
+  touch "$STOPF"
+  _s=$(sup_pid); _g=$(gw_pid); _t=$(tick_pid)
+  _pg=$(cat "$SUPF" 2>/dev/null)   # 守护进程即使已死，网关 / 插件的进程组号仍是它的 PID
+  [ -n "$_t" ] && kill "$_t" 2>/dev/null
+  if [ -z "$_s$_g" ]; then
+    kill_group "$_pg" $$
+    _orphan_start=$(mono_ms) || _orphan_start=0; _orphan_end=$((_orphan_start + 2000))
+    while { [ -n "$(tick_pid)" ] || group_alive "$_pg"; }; do
+      _orphan_left=$(remaining_ms "$_orphan_end") || break; [ "$_orphan_left" -gt 0 ] || break
+      [ "$_orphan_left" -le 100 ] || _orphan_left=100; sleep "$(ms_seconds "$_orphan_left")"
+    done
+    _t=$(tick_pid); [ -z "$_t" ] || kill -KILL "$_t" 2>/dev/null
+    kill_group "$_pg" $$
+    _orphan_start=$(mono_ms) || _orphan_start=0; _orphan_end=$((_orphan_start + 2000))
+    while { [ -n "$(tick_pid)" ] || group_alive "$_pg"; }; do
+      _orphan_left=$(remaining_ms "$_orphan_end") || break; [ "$_orphan_left" -gt 0 ] || break
+      [ "$_orphan_left" -le 100 ] || _orphan_left=100; sleep "$(ms_seconds "$_orphan_left")"
+    done
+    if [ -n "$(tick_pid)" ] || group_alive "$_pg"; then
+      echo crashloop > "$STATEF"; sup_log "❌ 停止失败；原网关进程组仍存活，保留 PID 状态"
+      echo "❌ 停止失败：进程组仍存活，状态已保留" >&2
+      lock_drop lifecycle; return 1
+    fi
+    rm -f "$SUPF" "$PIDF" "$TICKF" "$LIVEF"; echo stopped > "$STATEF"; wake_unlock; load_env; update_desc "$(desc_stopped)"
+    echo "未在运行"; lock_drop lifecycle; return 0
+  fi
+  [ -n "$_s" ] && kill -TERM "$_s" 2>/dev/null
+  [ -n "$_g" ] && kill -TERM "$_g" 2>/dev/null
+  _stop_start=$(mono_ms) || _stop_start=0; _stop_end=$((_stop_start + 35000))
+  while alive "$_g" || alive "$_s" || [ -n "$(tick_pid)" ]; do
+    _stop_left=$(remaining_ms "$_stop_end") || break; [ "$_stop_left" -gt 0 ] || break
+    [ "$_stop_left" -le 1000 ] || _stop_left=1000; sleep "$(ms_seconds "$_stop_left")"
+  done
+  alive "$_g" && kill -KILL "$_g" 2>/dev/null
+  alive "$_s" && kill -KILL "$_s" 2>/dev/null
+  _t=$(tick_pid); [ -z "$_t" ] || kill -KILL "$_t" 2>/dev/null
+  kill_group "$_pg" $$
+  _kill_start=$(mono_ms) || _kill_start=0; _kill_end=$((_kill_start + 2000))
+  while { [ -n "$(gw_pid)" ] || [ -n "$(sup_pid)" ] || [ -n "$(tick_pid)" ] || group_alive "$_pg"; }; do
+    _kill_left=$(remaining_ms "$_kill_end") || break; [ "$_kill_left" -gt 0 ] || break
+    [ "$_kill_left" -le 100 ] || _kill_left=100; sleep "$(ms_seconds "$_kill_left")"
+  done
+  if [ -n "$(gw_pid)" ] || [ -n "$(sup_pid)" ] || [ -n "$(tick_pid)" ] || group_alive "$_pg"; then
+    echo crashloop > "$STATEF"; sup_log "❌ 停止超时；原网关进程组仍存活，保留 PID 状态"
+    echo "❌ 停止失败：进程组仍存活，状态已保留" >&2
+    lock_drop lifecycle; return 1
+  fi
+  rm -f "$SUPF" "$PIDF" "$TICKF" "$LIVEF"; echo stopped > "$STATEF"; wake_unlock
+  load_env; update_desc "$(desc_stopped)"
+  echo "⏹ 已停止"
+  lock_drop lifecycle
+}
+
+cmd_status() {
+  load_env
+  _s=$(sup_pid); _g=$(gw_pid)
+  echo "模块版本：$(module_version)"
+  echo "内核版本：v$(core_version)$(newer_note)"
+  if [ -n "$_s" ]; then
+    if health; then echo "状态：✅ 运行中（守护 $_s / 网关 ${_g:-?}）"; else echo "状态：⚠️ 守护进程在，但健康检查未通过（$(cat "$STATEF" 2>/dev/null)）"; fi
+    case "$(cat "$MODEF" 2>/dev/null)" in
+      chroot) echo "运行方式：隔离根目录（插件可用；内核由模块管理）" ;;
+      legacy) echo "运行方式：⚠️ 兼容模式（插件不可用；内核由模块管理）"
+              [ -f "$FORCEL" ] && echo "          原因：隔离根模式下连续启动失败。运行 probe-root 查看详情" ;;
+    esac
+  else
+    echo "状态：⏹ 已停止"
+  fi
+  echo "监听：${AGENT2API_HOST}:${AGENT2API_PROXY_PORT}${AGENT2API_PANEL_PORT:+（面板 :$AGENT2API_PANEL_PORT）}（局域网访问：$(lan_enabled && echo 开 || echo 关)）"
+  addr_line
+  [ -f "$DBB/agent2api.db" ] && echo "数据库备份：$(cat "$DBB/.time" 2>/dev/null)（v$(core_version) 第一次启动前）"
+  echo "数据：$HOMED"
+  echo "日志：$LOG"
+}
+
+cmd_status_json() {
+  load_env
+  _s=$(sup_pid); _g=$(gw_pid); _h=false; _up=0
+  # 状态查询保留进程/版本信息的输出时间；IPv6 通配时可能串行探测两次。
+  [ -n "$_s" ] && [ -n "$_g" ] && health 2 && _h=true
+  [ -n "$_g" ] && [ -f "$PIDF" ] && _up=$(( $(now) - $(stat -c %Y "$PIDF" 2>/dev/null || now) ))
+  _plugins=0
+  for _p in "$HOMED"/plugins/*/; do
+    [ -d "$_p" ] || continue
+    _has_plg=0
+    for _pf in "$_p"*/*.wasm "$_p"*/bin/* "$_p"*/pack.json; do
+      [ -e "$_pf" ] && { _has_plg=1; break; }
+    done
+    [ "$_has_plg" -eq 1 ] && _plugins=$((_plugins + 1))
+  done
+  printf '{'
+  printf '"running":%s,' "$([ -n "$_s" ] && echo true || echo false)"
+  printf '"healthy":%s,' "$_h"
+  printf '"state":%s,' "$(json_str "$(cat "$STATEF" 2>/dev/null || echo stopped)")"
+  printf '"mode":%s,' "$(json_str "$([ -n "$_s" ] && cat "$MODEF" 2>/dev/null)")"
+  printf '"updating":%s,' "$(lock_busy update && echo true || echo false)"
+  printf '"supervisor_pid":%s,' "$(json_str "$_s")"
+  printf '"pid":%s,' "$(json_str "$_g")"
+  printf '"uptime":%s,' "${_up:-0}"
+  printf '"core_version":%s,' "$(json_str "$(core_version)")"
+  latest_read || :
+  printf '"latest":%s,' "$(json_str "$_LATEST_TAG")"
+  printf '"latest_pre":%s,' "$([ "$_LATEST_PRE" = 1 ] && echo true || echo false)"
+  printf '"latest_source":%s,' "$(json_str "$_LATEST_SOURCE")"
+  printf '"latest_checked":%s,' "$(json_str "$([ -n "$_LATEST_TAG" ] && date -d "@$_LATEST_AT" '+%m-%d %H:%M' 2>/dev/null)")"
+  printf '"channel":%s,' "$(json_str "$A2A_UPDATE_CHANNEL")"
+  printf '"blocked":%s,' "$(json_str "$(cat "$BLOCKF" 2>/dev/null)")"
+  printf '"has_previous":%s,' "$([ -x "$PREV/agent2api-server" ] && echo true || echo false)"
+  printf '"previous_version":%s,' "$(json_str "$([ -x "$PREV/agent2api-server" ] && bin_version "$PREV/agent2api-server")")"
+  printf '"db_backup":%s,' "$(json_str "$([ -f "$DBB/agent2api.db" ] && cat "$DBB/.time" 2>/dev/null)")"
+  printf '"plugins":%s,' "$_plugins"
+  printf '"module_version":%s,' "$(json_str "$(module_version)")"
+  printf '"host":%s,' "$(json_str "$AGENT2API_HOST")"
+  printf '"probe_host":%s,' "$(json_str "$(probe_host)")"
+  printf '"url_host":%s,' "$(json_str "$(url_host)")"
+  printf '"port":%s,' "$(json_str "$AGENT2API_PROXY_PORT")"
+  printf '"panel_port":%s,' "$(json_str "$(panel_port)")"
+  live_config_load
+  printf '"live_port":%s,' "$(json_str "$A2A_LIVE_PORT")"
+  printf '"live_panel_port":%s,' "$(json_str "$A2A_LIVE_PANEL_PORT")"
+  printf '"live_url_host":%s,' "$(json_str "$(live_url_host)")"
+  printf '"live_lan":%s,' "$(live_lan_enabled && echo true || echo false)"
+  printf '"pending_restart":%s,' "$(live_pending_restart && echo true || echo false)"
+  printf '"http_proxy_set":%s,' "$([ -n "$A2A_HTTP_PROXY" ] && echo true || echo false)"
+  printf '"lan":%s,' "$(lan_enabled && echo true || echo false)"
+  printf '"lan_ip":%s,' "$(json_str "$(lan_ip)")"
+  printf '"autostart":%s,' "$([ "$A2A_AUTOSTART" = 0 ] && echo false || echo true)"
+  printf '"keep_awake":%s,' "$([ "$A2A_KEEP_AWAKE" = 1 ] && echo true || echo false)"
+  printf '"auto_update":%s,' "$(json_str "$A2A_AUTO_UPDATE")"
+  printf '"auto_update_hour":%s,' "$(json_str "$A2A_AUTO_UPDATE_HOUR")"
+  printf '"dl_mode":%s,' "$(json_str "$(dl_mode)")"
+  printf '"dns":%s,' "$(json_str "$A2A_DNS")"
+  printf '"http_proxy":%s,' "$(json_str "$(proxy_safe_url "$A2A_HTTP_PROXY")")"
+  printf '"mirror":%s,' "$(json_str "$A2A_UPDATE_MIRROR")"
+  printf '"captcha":%s,' "$(json_str "${AGENT2API_CAPTCHA_ENABLED:-1}")"
+  printf '"data_dir":%s,' "$(json_str "$DATA")"
+  printf '"log":%s' "$(json_str "$LOG")"
+  printf '}\n'
+}
+
+check_key() {
+  case "$1" in AGENT2API_*|A2A_*|WORKBUDDY_*) ;; *) die "不支持的配置项：$1" ;; esac
+  case "$1" in *[!A-Z0-9_]*) die "不支持的配置项：$1" ;; esac
+  case "$1" in A2A_IN_BB|A2A_BB|A2A_LD|A2A_LIB|A2A_BIN|A2A_ROOT|A2A_ETC_SRC|A2A_HOME|A2A_TMP|A2A_MODEF|A2A_PARENT_NS|A2A_TZ_POSIX) die "$1 是内部变量" ;; esac
+  case "$DENY_KEYS" in *" $1 "*) die "$1 由模块托管，不能修改" ;; esac
+}
+
+cmd_get() {
+  case "$1" in [A-Z]*) ;; *) die "不支持的配置项：$1" ;; esac
+  case "$1" in *[!A-Z0-9_]*) die "不支持的配置项：$1" ;; esac
+  load_env; eval "printf '%s\n' \"\${$1}\""
+}
+
+cmd_set() {
+  _k=$1; shift; _v="$*"
+  check_key "$_k"
+  case "$_v" in *"'"*) die "值里不能包含单引号" ;; esac
+  case "$_v" in *"
+"*) die "值里不能包含换行" ;; esac
+  case "$_k" in
+    AGENT2API_PROXY_PORT|AGENT2API_PANEL_PORT)
+      [ -z "$_v" ] || { echo "$_v" | grep -Eq '^[0-9]+$' && [ "$_v" -ge 1 ] && [ "$_v" -le 65535 ]; } || die "端口不合法：$_v" ;;
+    AGENT2API_HOST)
+      is_ip_literal "$_v" || die "监听地址必须是有效 IPv4 / IPv6：$_v"
+      case "$_v" in 127.*|::1) ;; *) panel_admin_ready || die "${_PA_REASON:-面板未确认已注册管理员}；为安全起见没有开启局域网访问" ;; esac ;;
+    A2A_AUTOSTART|A2A_KEEP_AWAKE|AGENT2API_CAPTCHA_ENABLED|AGENT2API_VERBOSE|AGENT2API_ALLOW_NO_KEY)
+      case "$_v" in 0|1) ;; *) die "$_k 只能是 0 或 1" ;; esac ;;
+    A2A_AUTO_UPDATE)
+      case "$_v" in 0|1|2) ;; *) die "A2A_AUTO_UPDATE 只能是 0（关）/ 1（自动安装）/ 2（只提醒）" ;; esac ;;
+    A2A_AUTO_UPDATE_HOUR)
+      _v=${_v#0}; _v=${_v:-0}
+      case "$_v" in [0-9]|1[0-9]|2[0-3]) ;; *) die "小时只能是 0~23" ;; esac ;;
+    A2A_ISOLATION)
+      case "$_v" in auto|legacy) ;; *) die "A2A_ISOLATION 只能是 auto 或 legacy" ;; esac ;;
+    A2A_UPDATE_CHANNEL)
+      case "$_v" in stable|beta) ;; *) die "更新通道只能是 stable（仅正式版）或 beta（包含预发布版）" ;; esac ;;
+    A2A_OOM_ADJ)
+      echo "$_v" | grep -Eq '^-?[0-9]+$' && [ "$_v" -ge -1000 ] && [ "$_v" -le 1000 ] || die "A2A_OOM_ADJ 范围 -1000~1000" ;;
+    A2A_LOG_MAX_KB)
+      echo "$_v" | grep -Eq '^[0-9]+$' && [ "$_v" -ge 256 ] && [ "$_v" -le 999999 ] || die "A2A_LOG_MAX_KB 范围 256~999999" ;;
+    A2A_DB_BACKUP_MAX_MB)
+      echo "$_v" | grep -Eq '^[0-9]+$' && [ "$_v" -le 999999 ] || die "A2A_DB_BACKUP_MAX_MB 范围 0~999999" ;;
+    A2A_DNS)
+      # 先限定字符集再分词：不会触发通配符展开，制表符等其它空白也会被拒绝
+      case "$_v" in *[!0-9a-fA-F:.\ ]*) die "DNS 只能填 IP 地址，用空格分隔：$_v" ;; esac
+      _dns_n=0
+      for _d in $_v; do
+        is_ip_literal "$_d" || die "DNS 只能填有效的 IPv4 / IPv6 地址：$_d"
+        _dns_n=$((_dns_n + 1))
+      done
+      [ "$_dns_n" -le 3 ] || die "DNS 最多填写 3 个地址" ;;
+    A2A_HTTP_PROXY)
+      [ -z "$_v" ] || printf '%s\n' "$_v" | grep -Eq '^(http|https|socks5h?)://[^[:space:]]+$' || die "代理地址格式：http(s):// 或 socks5(h)://主机:端口" ;;
+    A2A_ALLOW_INSECURE_DL) die "模块更新不再支持关闭 TLS 校验" ;;
+    A2A_UPDATE_MIRROR)
+      [ -z "$_v" ] || printf '%s\n' "$_v" | grep -Eq '^https://[^[:space:]?#@]+/$' || die "加速前缀要以 https:// 开头、以 / 结尾，且不能含 ?/#/@" ;;
+  esac
+  env_write set "$_k" "$_v"
+}
+
+cmd_unset() {
+  check_key "$1"
+  env_write unset "$1"
+}
+
+cmd_lan() {
+  case "$1" in
+    on)  panel_admin_ready || die "${_PA_REASON:-面板未确认已注册管理员}；为安全起见没有开启局域网访问"
+         cmd_set AGENT2API_HOST 0.0.0.0 >/dev/null || die "无法开启局域网访问"
+         if [ -n "$(sup_pid)" ] && ! sh "$SELF" restart; then
+           cmd_set AGENT2API_HOST 127.0.0.1 >/dev/null || :
+           sh "$SELF" restart >/dev/null 2>&1 || :
+           die "重启失败；已恢复仅本机配置，并尝试重新绑定本机监听"
+         fi
+         echo "已开启局域网访问（监听 0.0.0.0；管理员已注册）" ;;
+    off) cmd_set AGENT2API_HOST 127.0.0.1 >/dev/null || die "无法关闭局域网访问"
+         if [ -n "$(sup_pid)" ] && ! sh "$SELF" restart; then die "已保存关闭设置，但重启失败；运行中的网关可能仍开放局域网访问"; fi
+         echo "已关闭局域网访问（只监听 127.0.0.1）" ;;
+    *) die "用法：lan on|off" ;;
+  esac
+  return 0
+}
+
+# Upgrade ignores the legacy multi-file cache. Readers see one tag/source/channel/timestamp tuple.
+release_tag_valid() {
+  case "$1" in v*[^a-z0-9.-]*|[!v]*|v|'') return 1 ;; esac
+  printf '%s\n' "$1" | grep -Eq '^v(0|[1-7])\.(0|[1-9][0-9]?)\.(0|[1-9][0-9]?)(-beta\.([1-9][0-9]?)(\.[1-7])?)?$'
+}
+latest_read() {
+  local _lc_t _lc_p _lc_c _lc_s _lc_w _lc_extra
+  _LATEST_TAG=""; _LATEST_PRE=0; _LATEST_SOURCE=""; _LATEST_AT=0
+  { IFS=' ' read -r _lc_t _lc_p _lc_c _lc_s _lc_w _lc_extra < "$LATESTF"; } 2>/dev/null || return 1
+  [ "$_lc_c" = "$A2A_UPDATE_CHANNEL" ] && [ -z "$_lc_extra" ] && release_tag_valid "$_lc_t" || return 1
+  case "$_lc_s" in official-feed|github-api) ;; *) return 1 ;; esac
+  case "$_lc_w" in [1-9]*) ;; *) return 1 ;; esac
+  case "$_lc_w" in *[!0-9]*) return 1 ;; esac
+  [ "${#_lc_w}" -le 12 ] || return 1
+  if is_pre "$_lc_t"; then [ "$_lc_p" = 1 ] && [ "$_lc_c" = beta ] || return 1
+  else [ "$_lc_p" = 0 ] || return 1; fi
+  _LATEST_TAG=$_lc_t; _LATEST_PRE=$_lc_p; _LATEST_SOURCE=$_lc_s; _LATEST_AT=$_lc_w
+}
+latest_cached() { latest_read && printf '%s\n' "$_LATEST_TAG"; }
+latest_cached_pre() { latest_read && [ "$_LATEST_PRE" = 1 ]; }
+release_rows() {
+  LC_ALL=C awk -v mode="$1" -v asset="$ASSET" -v upstream="$UPSTREAM" -v wanted_tag="${2:-}" \
+    -f "$MODDIR/libexec/release-json.awk"
+}
+select_release() {
+  local _sr_tag _sr_pre _sr_best="" _sr_bpre=0
+  while read -r _sr_tag _sr_pre; do
+    [ -n "$_sr_tag" ] || continue
+    [ "$1" = beta ] || [ "$_sr_pre" = 0 ] || continue
+    if [ -z "$_sr_best" ] || ! ver_ge "$_sr_best" "$_sr_tag"; then
+      _sr_best=$_sr_tag; _sr_bpre=$_sr_pre
+    fi
+  done <<EOF
+$2
+EOF
+  [ -n "$_sr_best" ] && printf '%s %s\n' "$_sr_best" "$_sr_bpre"
+}
+request_reason() {
+  if [ "$1" -eq 0 ]; then
+    case "$2" in 403|429) printf 'HTTP %s（限流或请求被拒绝）' "$2" ;; *) printf 'HTTP %s' "$2" ;; esac
+    return
+  fi
+  case "$1" in
+    5|6) printf 'DNS 解析失败（curl %s）' "$1" ;;
+    7) printf '连接失败（curl 7）' ;;
+    28) printf '请求超时（curl 28）' ;;
+    35|51|60|77|83|90|91) printf 'TLS 或证书校验失败（curl %s）' "$1" ;;
+    63) printf '响应超过大小上限（curl 63）' ;;
+    *) printf 'HTTPS 请求失败（curl %s）' "$1" ;;
+  esac
+}
+refresh_latest() {
+  local _rl_dir _rl_ch="$A2A_UPDATE_CHANNEL" _rl_m _rl_url _rl_source _rl_label _rl_code _rl_rc
+  local _rl_rows _rl_sel _rl_why _rl_errors="" _rl_tag _rl_pre _rl_time
+  _LATEST_TAG=""; _LATEST_PRE=0; _LATEST_SOURCE=""; _LATEST_AT=0; _LATEST_FAILURE=""; _LATEST_NOTE=""
+  if [ "$(dl_mode)" != curl ]; then
+    _LATEST_FAILURE="本机没有 /system/bin/curl，模块无法安全检查更新。请安装完整模块 ZIP；不会改用不验证证书的 wget。"
+    return 1
+  fi
+  if [ ! -r "$MODDIR/libexec/release-json.awk" ]; then
+    _LATEST_FAILURE="模块更新组件缺失，请重新刷入完整模块 ZIP。"; return 1
+  fi
+  if ! mkd "$TMPD" || ! _rl_dir=$(mktemp -d "$TMPD/update-check.XXXXXX"); then
+    _LATEST_FAILURE="无法创建更新检查临时目录，请检查模块数据目录或存储空间。"; return 1
+  fi
+  # Same official feed the upstream panel uses; GitHub fallback uses structured JSON only.
+  for _rl_m in official github; do
+    case "$_rl_m" in
+      official) _rl_url=https://cdn.agent2api.dev/agent2api/feeds/updates/releases.json; _rl_label="Agent2API 官网"; _rl_source=official-feed ;;
+      github) _rl_url="https://api.github.com/repos/$UPSTREAM/releases?per_page=20"; _rl_label="GitHub API"; _rl_source=github-api ;;
+    esac
+    _rl_rc=0; _rl_code=$(http_code_get "$_rl_url" "$_rl_dir/releases.json" 18) || _rl_rc=$?
+    if [ "$_rl_rc" -ne 0 ] || [ "$_rl_code" != 200 ]; then
+      _rl_why=$(request_reason "$_rl_rc" "${_rl_code:-000}")
+    elif ! _rl_rows=$(release_rows "$_rl_m" < "$_rl_dir/releases.json" 2>/dev/null); then
+      _rl_why="版本清单格式不正确或响应超限"
+    elif ! _rl_sel=$(select_release "$_rl_ch" "$_rl_rows"); then
+      _rl_why="没有符合当前更新通道且含准确 ARM64 服务端包的版本"
+    else
+      _rl_tag=${_rl_sel%% *}; _rl_pre=${_rl_sel#* }; _rl_time=$(now)
+      if ! atomic_record "$LATESTF" "$_rl_tag $_rl_pre $_rl_ch $_rl_source $_rl_time"; then
+        _LATEST_FAILURE="无法保存版本检查结果；请检查模块数据目录。"; rm -rf "$_rl_dir"; return 1
+      fi
+      _LATEST_TAG=$_rl_tag; _LATEST_PRE=$_rl_pre; _LATEST_AT=$_rl_time; _LATEST_SOURCE=$_rl_source
+      _LATEST_NOTE="检查来源：$_rl_label${_rl_errors:+（$_rl_errors，已切换来源）}"
+      rm -rf "$_rl_dir"; return 0
+    fi
+    _rl_errors="${_rl_errors:+$_rl_errors；}$_rl_label：$_rl_why"
+  done
+  rm -rf "$_rl_dir"
+  _LATEST_FAILURE="$_rl_errors。请检查网络或模块的出网代理（不是下载加速）。"
+  return 1
+}
+chan_name() { [ "$A2A_UPDATE_CHANNEL" = beta ] && echo "包含预发布版" || echo "仅正式版"; }
+# Accept only one sha256sum-format record naming the exact ARM64 archive.
+release_checksum() {
+  local _rc_size _rc_nontext
+  _rc_size=$(wc -c < "$1") || return 1
+  [ "$_rc_size" -le 4096 ] || return 1
+  # Some awk implementations truncate a record at NUL; reject non-ASCII first.
+  _rc_nontext=$(LC_ALL=C tr -d '\11\12\15\40-\176' < "$1" | wc -c)
+  [ "$_rc_nontext" -eq 0 ] || return 1
+  LC_ALL=C awk -v asset="$ASSET" '
+    {
+      sub(/\r$/, "")
+      sha = substr($0, 1, 64); name = substr($0, 65)
+      if (NR != 1 || length(sha) != 64 || sha !~ /^[0-9a-fA-F]+$/ || name !~ /^[ \t]+/) { bad = 1; next }
+      sub(/^[ \t]+[*]?/, "", name)
+      if (name != asset) bad = 1
+    }
+    END { if (bad || NR != 1) exit 1; print tolower(sha) }
+  ' "$1"
+}
+
+# The discovery catalog and configurable mirror never authorize archive bytes.
+asset_digest() {
+  local _ad_dir _ad_code _ad_rc=0 _ad_digest="" _ad_reason _ad_retry=0
+  release_tag_valid "$1" && mkd "$TMPD" && _ad_dir=$(mktemp -d "$TMPD/update-digest.XXXXXX") || return 1
+  _ad_code=$(http_code_get "https://api.github.com/repos/$UPSTREAM/releases/tags/$1" "$_ad_dir/release.json" 18) || _ad_rc=$?
+  if [ "$_ad_rc:$_ad_code" = 0:200 ]; then
+    _ad_digest=$(release_rows digest "$1" < "$_ad_dir/release.json" 2>/dev/null) || _ad_digest=""
+    [ "${#_ad_digest}" -eq 64 ] || echo "⚠️ GitHub API 未提供与该版本匹配的有效 ARM64 摘要" >&2
+  else
+    _ad_reason=$(request_reason "$_ad_rc" "${_ad_code:-000}")
+    case "$_ad_rc:$_ad_code" in
+      0:403|0:429|0:5[0-9][0-9]|5:*|6:*|7:*|28:*|52:*|55:*|56:*) _ad_retry=1 ;;
+    esac
+    if [ "$_ad_retry" -eq 1 ]; then
+      echo "→ GitHub API 暂不可用（$_ad_reason），改用 GitHub 官方发布校验文件" >&2
+      # A file limit also bounds chunked responses on older curl versions.
+      if (ulimit -f 8 && http_get "https://github.com/$UPSTREAM/releases/download/$1/$ASSET.sha256" "$_ad_dir/asset.sha256" 30 4096) &&
+         _ad_digest=$(release_checksum "$_ad_dir/asset.sha256"); then
+        :
+      else
+        _ad_digest=""
+        echo "⚠️ GitHub 官方发布校验文件无法获取或格式不正确" >&2
+      fi
+    else
+      echo "⚠️ GitHub API：$_ad_reason；不切换校验来源" >&2
+    fi
+  fi
+  rm -rf "$_ad_dir"
+  [ "${#_ad_digest}" -eq 64 ] && printf '%s\n' "$_ad_digest"
+}
+
+cmd_check_update() {
+  mkdirs; load_env
+  refresh_latest || die "$_LATEST_FAILURE"
+  local _cur _t=$_LATEST_TAG
+  _cur=$(core_version)
+  echo "更新通道：$(chan_name)"
+  echo "当前内核：v$_cur$(is_pre "$_cur" && echo '（预发布版）')"
+  echo "通道最新：$_t$(is_pre "$_t" && echo '（预发布版）')"
+  echo "$_LATEST_NOTE"
+  if [ "$_cur" = unknown ]; then echo "已查询到上游版本；无法读取当前内核版本。"
+  elif ! ver_ge "$_cur" "$_t"; then echo "有新版本可更新；安装前还会核对 GitHub 官方发布的 ARM64 包 SHA-256。"
+  elif [ "$A2A_UPDATE_CHANNEL" = stable ] && is_pre "$_cur"; then echo "当前为预发布版；正式通道没有更新的版本，不会自动降级。"
+  else echo "当前通道没有更高版本。"; fi
+  [ "$(cat "$BLOCKF" 2>/dev/null)" = "${_t#v}" ] && echo "（$_t 曾启动失败并被回滚，自动更新会跳过它。）"
+  [ -n "$(sup_pid)" ] && update_desc "$(desc_running)"
+  return 0
+}
+
+pending_transaction_present() {
+  [ -e "$PENDF" ] || [ -L "$PENDF" ] || [ -e "$PENDDB" ] || [ -L "$PENDDB" ]
+}
+
+staging_dirs_valid() {
+  local _sd_dir
+  [ "$STAGE" = "$CORED/.staging" ] || return 1
+  for _sd_dir in "$DATA" "$CORED" "$RUND"; do
+    [ -d "$_sd_dir" ] && [ ! -L "$_sd_dir" ] && [ -x "$_sd_dir" ] || return 1
+  done
+}
+
+# 调用者持有 update → core 锁。只回收确认未提交且布局已知的固定暂存区。
+clear_staging_area() {
+  local _cs_entry _cs_name
+  staging_dirs_valid || { echo "内核事务目录异常；保留暂存现场" >&2; return 1; }
+  if pending_transaction_present; then
+    echo "已有待处理内核/数据库事务；保留暂存现场" >&2
+    return 1
+  fi
+  [ ! -e "$STAGE" ] && [ ! -L "$STAGE" ] && return 0
+  if [ -L "$STAGE" ] || [ ! -d "$STAGE" ] || [ ! -r "$STAGE" ] || [ ! -x "$STAGE" ]; then
+    echo "内核暂存路径不是可访问的普通目录；保留现场并停止" >&2
+    return 1
+  fi
+  for _cs_entry in "$STAGE"/* "$STAGE"/.[!.]* "$STAGE"/..?*; do
+    [ -e "$_cs_entry" ] || [ -L "$_cs_entry" ] || continue
+    _cs_name=${_cs_entry##*/}
+    case "$_cs_name" in
+      dl|x|core) ;;
+      *) echo "内核暂存目录含未知内容；保留现场并停止" >&2; return 1 ;;
+    esac
+    [ -d "$_cs_entry" ] && [ ! -L "$_cs_entry" ] && [ -x "$_cs_entry" ] || { echo "内核暂存内容不是可访问的普通目录；保留现场并停止" >&2; return 1; }
+    # DB 回滚先写快照标记，再发布外部事务标记；中断在两者之间也不删除。
+    if [ -e "$_cs_entry/.db-restore-for" ] || [ -L "$_cs_entry/.db-restore-for" ]; then
+      echo "检测到数据库回滚快照标记；保留暂存现场并停止" >&2
+      return 1
+    fi
+  done
+  echo "检测到未提交的内核暂存目录（无待处理事务）；清理后继续"
+  rm -rf "$STAGE" || { echo "内核暂存目录清理失败；停止更新" >&2; return 1; }
+  [ ! -e "$STAGE" ] && [ ! -L "$STAGE" ] || { echo "内核暂存目录仍存在；停止更新" >&2; return 1; }
+  return 0
+}
+
+# 调用者持有 update 锁。$1=1 时在 core 锁下重检并创建空暂存目录。
+prepare_staging_area() {
+  local _ps_create=${1:-0} _ps_rc=0
+  lock_take core 60 || { echo "内核目录正忙；保留暂存现场" >&2; return 1; }
+  if ! clear_staging_area; then _ps_rc=1
+  elif [ "$_ps_create" = 1 ] && ! mkdir "$STAGE"; then echo "创建内核暂存目录失败" >&2; _ps_rc=1
+  fi
+  lock_drop core || _ps_rc=1
+  return "$_ps_rc"
+}
+
+# 失败清理也要避开刚发布的事务；拿不到 core 锁就留给下次检查。
+discard_update_stage() {
+  lock_take core 0 || { echo "⚠️ 内核目录正忙；保留本次暂存" >&2; return 0; }
+  clear_staging_area || :
+  lock_drop core
+}
+
+# 调用者持有 core 锁；仅在内核切换和可选的 DB 恢复均提交后调用。
+cleanup_committed_stage() {
+  staging_dirs_valid && ! pending_transaction_present && [ -d "$STAGE" ] && [ ! -L "$STAGE" ] && [ -d "$STAGE/core" ] && [ ! -L "$STAGE/core" ] || return 1
+  rm -rf "$STAGE/core" && rmdir "$STAGE" 2>/dev/null
+}
+
+cmd_update() {
+  mkdirs || die "无法创建运行目录"
+  load_env; preflight
+  [ "$(dl_mode)" = curl ] || die "安全更新需要带 TLS 校验的 /system/bin/curl；本机不可用，请安装完整模块 ZIP"
+  staging_dirs_valid || die "内核事务目录异常；保留暂存现场"
+  local _auto_day="" _auto_tries
+  _tag=""; _force=0; _auto=0
+  for _a in "$@"; do case "$_a" in --force) _force=1 ;; --auto) _auto=1 ;; *) _tag=$_a ;; esac; done
+  if [ -z "$_tag" ] || [ "$_tag" = latest ]; then refresh_latest || die "无法查询上游版本：$_LATEST_FAILURE"; _tag=$_LATEST_TAG; fi
+  case "$_tag" in v*) ;; *) _tag="v$_tag" ;; esac
+  release_tag_valid "$_tag" || die "版本号格式不正确"
+  lock_take update 0 || {
+    # 自动任务让出给正在运行的更新/回滚，不消耗每日次数。
+    [ "$_auto" -eq 1 ] && return 0
+    die "已有更新 / 回滚在进行中"
+  }
+  trap 'lock_drop update' EXIT
+  if [ "$_auto" -eq 1 ]; then
+    load_env
+    [ "$A2A_AUTO_UPDATE" = 1 ] || return 0
+    [ "$A2A_UPDATE_CHANNEL" = beta ] || ! is_pre "$_tag" || return 0
+    [ "$(cat "$BLOCKF" 2>/dev/null)" != "${_tag#v}" ] || return 0
+  fi
+  _cur=$(core_version)
+  if [ "$_force" -eq 0 ] && [ "$_cur" != unknown ] && ver_ge "$_cur" "$_tag"; then
+    echo "当前内核 v$_cur 已不低于 $_tag，无需更新（强制更新加 --force）"; return 0
+  fi
+  if [ "$_auto" -eq 1 ]; then
+    _auto_day=$(date +%F) || die "无法读取自动更新日期"
+    _auto_tries=$(auto_try_count "$_auto_day")
+  fi
+  # 即使今日配额用尽也先安全回收明确未提交的遗留目录；不启动下载。
+  if ! prepare_staging_area; then
+    if [ "$_auto" -eq 1 ]; then sup_log "自动更新跳过：存在待处理事务或暂存目录异常"; return 0; fi
+    die "无法安全准备更新暂存目录"
+  fi
+  if [ "$_auto" -eq 1 ] && [ "$_auto_tries" -ge 3 ]; then return 0; fi
+  fail() { discard_update_stage; die "$*"; }
+  [ "$(free_kb "$DATA")" -ge 153600 ] || fail "存储空间不足：更新至少需要 150 MB 空闲"
+  if ! prepare_staging_area 1; then
+    if [ "$_auto" -eq 1 ]; then sup_log "自动更新跳过：无法创建干净的暂存目录"; return 0; fi
+    die "无法创建更新暂存目录；已保留现场"
+  fi
+  if [ "$_auto" -eq 1 ]; then
+    # 事务阻塞或暂存回收失败不消耗当天的下载尝试。
+    atomic_record "$RUND/auto-try" "$_auto_day $((_auto_tries + 1))" || fail "无法记录自动更新次数"
+    echo "自动更新：v$_cur → $_tag（今天第 $((_auto_tries + 1)) 次尝试；先独立验证资产 SHA-256）"
+  fi
+  _base="https://github.com/$UPSTREAM/releases/download/$_tag"
+  _download_base=$_base
+  case "$A2A_UPDATE_MIRROR" in
+    https://*) _download_base="${A2A_UPDATE_MIRROR}$_base" ;;
+    "") ;;
+    *) echo "⚠️ 忽略旧版非 HTTPS 下载加速配置，本次直连 GitHub（不会发送到明文 HTTP 地址）" ;;
+  esac
+  _want=$(asset_digest "$_tag") || fail "未取得该 ARM64 包的官方 SHA-256；未下载内核。请查看上方原因。"
+  _cur=$(core_version)
+  if [ "$_force" -eq 0 ] && [ "$_cur" != unknown ] && ver_ge "$_cur" "$_tag"; then
+    discard_update_stage; echo "当前内核不低于 $_tag，无需更新"; return 0
+  fi
+  db_backup_preflight || fail "当前数据库无法安全备份；未下载或切换新内核"
+  mkdir "$STAGE/dl" || fail "创建下载暂存目录失败"
+  echo "→ GitHub 官方发布的 SHA-256：$_want"
+  is_pre "$_tag" && echo "⚠️ $_tag 是预发布版，可能不稳定；起不来会自动回滚"
+  echo "→ 下载 $_tag$([ "$_download_base" != "$_base" ] && echo '（经 HTTPS 加速源）')"
+  (ulimit -f 524289 2>/dev/null || exit 1; http_get "$_download_base/$ASSET" "$STAGE/dl/$ASSET" 900 268435456) || fail "HTTPS 下载失败、文件超过 256 MiB 或无法设置文件上限"
+  _got=$(sha_of "$STAGE/dl/$ASSET")
+  [ ${#_want} -eq 64 ] && [ "$_want" = "$_got" ] || fail "SHA-256 不匹配（期望 $_want，实际 $_got），已放弃"
+  echo "→ SHA-256 校验通过"
+  mkdir "$STAGE/x" || fail "创建解包暂存目录失败"
+  # -o：不还原包内记录的属主，解出的文件归当前用户（root），避免沿用构建机上的 UID/GID
+  tar -xozf "$STAGE/dl/$ASSET" -C "$STAGE/x" || fail "解包失败"
+  _bin=$(find "$STAGE/x" -maxdepth 2 -type f -name agent2api-server | head -n 1)
+  [ -n "$_bin" ] && [ -d "${_bin%/*}/ui" ] || fail "包内缺少 agent2api-server 或 ui/"
+  chmod 0755 "$_bin"
+  ld_check "$_bin" || { echo "$LDOUT"; fail "新内核无法被模块的 glibc 运行时加载（可能需要更新模块），已放弃"; }
+  echo "→ 加载检查通过"
+  mkdir "$STAGE/core" || fail "创建新内核暂存目录失败"
+  mv "$_bin" "$STAGE/core/agent2api-server" && mv "${_bin%/*}/ui" "$STAGE/core/ui" || fail "整理文件失败"
+  echo "${_tag#v}" > "$STAGE/core/VERSION" || fail "无法写入暂存内核版本"
+  core_dir_seal "$STAGE/core" || fail "下载内核树摘要校验失败"
+  rm -rf "$STAGE/dl" "$STAGE/x" || fail "无法清理下载和解包目录"
+  _new=$(bin_version "$STAGE/core/agent2api-server")
+
+  # 下载期间守护进程可能发起回滚。在线和离线共用锁内的最后一次检查，
+  # 并且在此之后的失败不进入未提交暂存区的清理路径。
+  lock_take core 60 || die "内核目录正忙；保留本次暂存"
+  trap 'lock_drop core; lock_drop update' EXIT
+  staging_dirs_valid || die "内核事务目录异常；保留暂存现场"
+  pending_transaction_present && die "已有待处理内核/数据库事务；保留本次暂存"
+  _s=$(sup_pid)
+  _old=""; [ -z "$_s" ] || _old=$(gw_pid)
+  [ -d "$STAGE" ] && [ ! -L "$STAGE" ] && [ -x "$STAGE" ] && core_dir_valid "$STAGE/core" || die "更新内核暂存无效；保留现场"
+  db_backup_preflight || die "当前数据库备份条件不足；拒绝提交新内核"
+  atomic_record "$PENDF" "$STAGE/core" || die "无法记录待更新内核；保留本次暂存"
+  if [ -n "$_s" ]; then
+    lock_drop core
+    trap 'lock_drop update' EXIT
+    echo "→ 通知守护进程切换到 v$_new（网关会优雅停机，最长等 30 秒在途请求）"
+    [ -n "$_old" ] && kill -TERM "$_old" 2>/dev/null
+    kill -USR1 "$_s" 2>/dev/null
+    _upd_start=$(mono_ms) || die "无法读取单调时钟；更新保持待处理"
+    _upd_end=$((_upd_start + 150000))
+    while :; do
+      _upd_left=$(remaining_ms "$_upd_end") || break; [ "$_upd_left" -gt 0 ] || break
+      if ! pending_transaction_present && [ "$(core_version)" = "$_new" ] && [ -n "$(gw_pid)" ] && [ "$(gw_pid)" != "$_old" ] && health 3 "$_upd_end"; then
+        auto_update_done "$_auto_day"
+        load_env; update_desc "$(desc_running)"
+        echo "✅ 内核已更新到 v$_new 并通过健康检查"; return 0
+      fi
+      _upd_left=$(remaining_ms "$_upd_end") || break; [ "$_upd_left" -gt 0 ] || break
+      [ "$_upd_left" -le 1000 ] || _upd_left=1000; sleep "$(ms_seconds "$_upd_left")"
+    done
+    echo "⚠️ v$_new 150 秒内未通过健康检查；如果持续失败，守护进程会自动回滚到上一个健康版本（连同数据库）"
+    return 1
+  fi
+  apply_pending || die "内核切换失败；保留待处理事务"
+  [ "$(core_version)" = "$_new" ] || die "切换后的内核版本校验失败；保留待处理事务"
+  rm -f "$PENDF" || die "内核已切换但待处理记录清理失败"
+  cleanup_committed_stage || echo "⚠️ 内核更新已提交；暂存目录仍有残留，保留现场" >&2
+  lock_drop core
+  trap 'lock_drop update' EXIT
+  auto_update_done "$_auto_day"
+  load_env; update_desc "$(desc_stopped)"
+  echo "✅ 内核已更新到 v$_new（网关未运行，下次启动生效）"
+}
+
+cmd_rollback() {
+  mkdirs || die "无法创建运行目录"
+  load_env
+  _wdb=0; [ "$1" = "--with-db" ] && _wdb=1
+  [ -x "$PREV/agent2api-server" ] && [ -d "$PREV/ui" ] || die "没有可回滚的旧版本"
+  lock_take update 0 || die "已有更新 / 回滚在进行中"
+  trap 'lock_drop update' EXIT
+  lock_take core 60 || die "内核目录正忙"
+  trap 'lock_drop core; lock_drop update' EXIT
+  core_dir_valid "$PREV" || { [ ! -e "$PREV/.core-sha256" ] && core_dir_seal "$PREV"; } || die "旧版本快照完整性校验失败；拒绝回滚"
+  pending_transaction_present && die "已有待处理内核/数据库事务"
+  # 回滚后的内核启动前必须先备份数据库；备份条件不足时不切换，否则网关会一直保持停止。
+  db_backup_preflight || die "当前数据库无法安全备份（详见守护日志）；未回滚，当前内核保持不变"
+  clear_staging_area || die "无法安全准备回滚暂存目录；保留现场"
+  _from=$(core_version); _to=$(bin_version "$PREV/agent2api-server")
+  _as=$(sha_of "$ACTIVE/agent2api-server")
+  _dbok=0
+  db_backup_valid "$_as" && _dbok=1
+  if [ $_wdb -eq 1 ]; then
+    [ $_dbok -eq 1 ] || die "没有 v$_from 第一次启动前的数据库备份，无法连同数据库回滚"
+  else
+    # 库结构被新内核升级过时，旧内核会拒绝启动 —— 提前拦下（文件头可能略滞后，守护进程的自动回滚兜底）
+    _now=$(db_schema "$DBF"); _then=$(cat "$DBB/.schema" 2>/dev/null)
+    if [ $_dbok -eq 1 ] && [ -n "$_now" ] && [ -n "$_then" ] && [ "$_now" -gt "$_then" ]; then
+      echo "⚠️ v$_from 已把数据库结构从 $_then 升级到 $_now，v$_to 会拒绝打开它。"
+      echo "   要回滚就得同时恢复 $(cat "$DBB/.time" 2>/dev/null) 的数据库备份，之后新增的账号、Key、请求记录会丢失。"
+      echo "   确认的话运行：agent2api-ctl rollback --with-db"
+      exit 2
+    fi
+  fi
+  mkdir "$STAGE" || die "创建回滚暂存目录失败；保留现场"
+  install_core_dir "$PREV" "$STAGE/core" || die "复制旧版本失败；保留现场"
+  echo "$_from" > "$BLOCKF"
+  _s=$(sup_pid)
+  if [ -n "$_s" ]; then
+    _old=$(gw_pid)
+    if [ $_wdb -eq 1 ]; then
+      atomic_record "$STAGE/core/.db-restore-for" "$_as" || die "无法记录数据库回滚快照；保留现场"
+      atomic_record "$PENDDB" "$_as" || die "无法记录数据库回滚事务；保留快照现场"
+    fi
+    atomic_record "$PENDF" "$STAGE/core" || die "无法记录内核回滚事务；保留可能的数据库事务现场"
+    lock_drop core
+    [ -n "$_old" ] && kill -TERM "$_old" 2>/dev/null
+    kill -USR1 "$_s" 2>/dev/null
+    _rb_start=$(mono_ms) || die "无法读取单调时钟；回滚保持待处理"
+    _rb_end=$((_rb_start + 120000))
+    while :; do
+      _rb_left=$(remaining_ms "$_rb_end") || break; [ "$_rb_left" -gt 0 ] || break
+      if ! pending_transaction_present && [ "$(core_version)" = "$_to" ] && [ -n "$(gw_pid)" ] && [ "$(gw_pid)" != "$_old" ] && health 3 "$_rb_end"; then
+        echo "✅ 已从 v$_from 回滚到 v$(core_version)$([ $_wdb -eq 1 ] && echo '（含数据库快照）')（自动更新会跳过 v$_from）"; return 0
+      fi
+      _rb_left=$(remaining_ms "$_rb_end") || break; [ "$_rb_left" -gt 0 ] || break
+      [ "$_rb_left" -le 1000 ] || _rb_left=1000; sleep "$(ms_seconds "$_rb_left")"
+    done
+    echo "⚠️ 回滚后 120 秒内未通过健康检查，请看日志"; return 1
+  fi
+  if [ $_wdb -eq 1 ]; then
+    atomic_record "$STAGE/core/.db-restore-for" "$_as" || die "无法记录数据库回滚快照；保留现场"
+    atomic_record "$PENDDB" "$_as" || die "无法记录数据库回滚事务；保留快照现场"
+  fi
+  atomic_record "$PENDF" "$STAGE/core" || die "无法记录内核回滚事务；保留可能的数据库事务现场"
+  if ! apply_pending; then lock_drop core; die "内核切换失败；待处理标志和备份已保留，网关不会启动"; fi
+  if [ $_wdb -eq 1 ] && ! restore_db; then lock_drop core; die "数据库恢复失败；内核已切到回滚目标，待处理标志和备份已保留，启动将被阻止"; fi
+  [ "$(core_version)" = "$_to" ] || { lock_drop core; die "回滚后内核版本校验失败"; }
+  if [ $_wdb -eq 1 ]; then rm -f "$PENDDB" || { lock_drop core; die "数据库已恢复但事务标记清理失败"; }; echo "→ 已恢复并校验数据库备份（保留校验快照）"; fi
+  rm -f "$PENDF" || { lock_drop core; die "回滚完成但待处理标记清理失败"; }
+  cleanup_committed_stage || echo "⚠️ 内核回滚已提交；暂存目录仍有残留，保留现场" >&2
+  lock_drop core
+  echo "✅ 已从 v$_from 回滚到 v$_to（下次启动生效；自动更新会跳过 v$_from）"
+}
+
+# 网关以 root 写进其它 App 数据目录的文件（例如「Agent 接管」写 Termux 里的 ~/.claude/settings.json）
+# 属主会是 root、SELinux 标签不带该 App 的类别，App 自己就读写不了。这里按所在目录还原。
+cmd_fix_owner() {
+  [ -e "$1" ] || die "文件不存在：$1"
+  _target=$(readlink -f "$1") || die "无法解析目标路径"
+  [ -f "$_target" ] || die "只处理单个普通文件；拒绝目录或设备节点"
+  case "$_target" in /data/data/*|/data/user/*|/data/media/*|/storage/*|/sdcard/*) ;; *) die "只处理 App 数据目录或存储卡里的文件" ;; esac
+  _dir=$(dirname "$_target")
+  _own=$(stat -c '%u:%g' "$_dir") || die "读不到目录属主"
+  chown "$_own" "$_target" || die "恢复文件属主失败"
+  restorecon "$_target" 2>/dev/null || die "恢复 SELinux 标签失败（属主已调整）"
+  echo "已把 $_target 的属主还原为 $_own 并恢复 SELinux 标签"
+}
+
+# 隔离根自检：另起一个临时挂载命名空间，按网关启动时完全相同的步骤搭一遍最小根，
+# 在里面检查内核 / 插件能否加载、DNS 能否解析、挂载有没有泄漏到系统，然后整个销毁。
+# 正在运行的网关不受影响（用的是另一个目录、另一个命名空间）。
+cmd_probe_root() {
+  mkdirs; load_env
+  echo "== 隔离根自检 =="
+  _why=$(A2A_ISOLATION=auto; FORCEL=/nonexistent; isolation_blocker)
+  if [ -n "$_why" ]; then echo "❌ $_why"; return 1; fi
+  [ "$(readlink /proc/self/ns/mnt)" = "$(readlink /proc/1/ns/mnt)" ] \
+    || echo "（当前 shell 不在系统主命名空间里，例如从 App 内执行；结果仍然有效）"
+  write_etc
+  _out=$(
+    prep_launch_env
+    export A2A_PROBE=1 A2A_ROOT="$RUND/probe-root" A2A_MODEF=/dev/null
+    cd "$HOMED" && "$A2A_BB" unshare -m "$A2A_BB" sh "$MODDIR/libexec/launch.sh" 2>&1
+  ); _rc=$?
+  printf '%s\n' "$_out" | grep '^\[launch\]' | sed 's/^\[launch\] */  /'
+  _ok=0
+  printf '%s\n' "$_out" | while read -r _k _v; do
+    case "$_k" in
+      PROBE_FAIL)        echo "❌ 搭建失败：$_v" ;;
+      PROBE_PLUGIN_OK)   echo "✅ 插件可加载：$_v" ;;
+      PROBE_PLUGIN_FAIL) echo "❌ 插件加载失败：$_v" ;;
+      PROBE_DNS_OK)      echo "✅ 隔离根内 DNS 解析 api.github.com 正常" ;;
+      PROBE_DNS_FAIL)    echo "⚠️ 隔离根内 DNS 解析失败（检查 A2A_DNS / 网络）" ;;
+      PROBE_MOUNTS)      echo "ℹ️ 隔离根共 $_v 个挂载" ;;
+      PROBE_NOLEAK)      echo "✅ 系统主命名空间里看不到隔离根的任何挂载" ;;
+      PROBE_LEAK)        echo "❌ 系统主命名空间里出现了隔离根的挂载！请立即停止网关并反馈" ;;
+      PROBE_OK)          echo "✅ 内核在隔离根内可以加载：插件可用；内核由模块管理" ;;
+    esac
+  done
+  rmdir "$RUND/probe-root" 2>/dev/null || :
+  case "$_out" in *PROBE_OK*) ;; *) _rc=1 ;; esac
+  case "$_out" in *PROBE_LEAK*) _rc=1 ;; esac
+  return $_rc
+}
+
+# Doctor output is intended to be shareable; never print proxy URLs that may contain
+# userinfo, tokens in query strings, or private endpoint paths.
+proxy_safe_url() {
+  case "$1" in
+    http://*) printf '%s\n' '已配置（HTTP 凭据和地址已隐藏）' ;;
+    https://*) printf '%s\n' '已配置（HTTPS 凭据和地址已隐藏）' ;;
+    socks5://*|socks5h://*) printf '%s\n' '已配置（SOCKS5 凭据和地址已隐藏）' ;;
+    '') printf '%s\n' '' ;;
+    *) printf '%s\n' '已配置（凭据和地址已隐藏）' ;;
+  esac
+}
+
+doctor_proxy_status() {
+  case "$A2A_HTTP_PROXY" in
+    "") echo "出网代理：无" ;;
+    http://*) echo "出网代理：已配置（HTTP 地址与认证信息已隐藏）" ;;
+    https://*) echo "出网代理：已配置（HTTPS 地址与认证信息已隐藏）" ;;
+    socks5://*|socks5h://*) echo "出网代理：已配置（SOCKS5 地址与认证信息已隐藏）" ;;
+    *) echo "出网代理：已配置（地址与认证信息已隐藏）" ;;
+  esac
+}
+
+cmd_doctor() {
+  load_env
+  echo "== 设备 =="
+  echo "Android：$(getprop ro.build.version.release)（API $(getprop ro.build.version.sdk)） $(getprop ro.product.model)"
+  echo "系统内核：$(uname -r)  架构：$(uname -m)  内存页：$(page_size) 字节（4K / 16K 均可）"
+  echo "Root 方案：$( [ -d /data/adb/ksu ] && echo 'KernelSU ')$( [ -d /data/adb/ap ] && echo 'APatch ')$( [ -d /data/adb/magisk ] && echo Magisk)"
+  echo "工具箱（busybox）：${A2A_BB:-未找到}"
+  for _ap in unshare chroot nsenter mount setsid strings od wget; do
+    has_applet "$_ap" && _ok=✅ || _ok=❌
+    printf '  %s %s' "$_ap" "$_ok"
+  done
+  echo
+  if [ "$(dl_mode)" = curl ]; then echo "模块更新工具：系统 curl（HTTPS 证书校验）"; else echo "模块更新工具：缺少 /system/bin/curl，更新检查停用"; fi
+  echo "时区：$(getprop persist.sys.timezone)  时区数据：$( [ -f "$ETCD/localtime" ] && echo '已提取（含夏令时）' || echo "未提取，按固定时差 $(tz_posix)")"
+  echo "进程分组：$(grep -q uid_ /proc/self/cgroup && echo '当前在 App 的分组里（启动网关时会自动脱离）' || echo 正常)"
+  echo "空闲空间：$(( $(free_kb "$DATA") / 1024 )) MB"
+  echo
+  echo "== 内核 =="
+  echo "当前：v$(core_version)  路径：$ACTIVE"
+  echo "模块自带：v$(bin_version "$BUNDLED/agent2api-server")"
+  [ -x "$GOOD/agent2api-server" ] && echo "健康快照：v$(bin_version "$GOOD/agent2api-server")"
+  [ -x "$PREV/agent2api-server" ] && echo "可回滚到：v$(bin_version "$PREV/agent2api-server")"
+  [ -f "$BLOCKF" ] && echo "已拉黑（自动更新跳过）：v$(cat "$BLOCKF")"
+  [ -f "$DBB/agent2api.db" ] && echo "数据库备份：$(cat "$DBB/.time" 2>/dev/null)（schema $(cat "$DBB/.schema" 2>/dev/null)；当前 schema $(db_schema "$DBF")）"
+  _c="$ACTIVE/agent2api-server"; [ -x "$_c" ] || _c="$BUNDLED/agent2api-server"
+  if ld_check "$_c"; then echo "运行库加载：✅"; else echo "运行库加载：❌"; echo "$LDOUT"; fi
+  echo "运行方式：$(case "$(cat "$MODEF" 2>/dev/null)" in chroot) echo 隔离运行环境（完整功能） ;; legacy) echo '⚠️ 兼容模式' ;; *) echo 未运行 ;; esac)"
+  echo "更新通道：$(chan_name)"
+  [ -f "$FORCEL" ] && echo "  （隔离根模式下连续启动失败，已临时改用兼容模式）"
+  echo
+  cmd_probe_root
+  echo
+  echo "== 插件 =="
+  _any=0
+  for _p in "$HOMED"/plugins/*/*/*.wasm; do
+    case "$_p" in */current/*) continue ;; esac
+    [ -f "$_p" ] || continue
+    _any=1
+    echo "✅ ${_p#$HOMED/plugins/}（WASM 插件）"
+  done
+  for _p in "$HOMED"/plugins/*/*/bin/*; do
+    case "$_p" in */current/*) continue ;; esac
+    [ -f "$_p" ] && [ -x "$_p" ] || continue
+    _any=1
+    if ld_check "$_p"; then echo "✅ ${_p#$HOMED/plugins/}"; else echo "❌ ${_p#$HOMED/plugins/}"; echo "$LDOUT"; fi
+  done
+  for _rt in "$HOMED"/runtimes/bun/*/*/bun; do
+    [ -f "$_rt" ] && [ -x "$_rt" ] || continue
+    _any=1
+    if ld_check "$_rt"; then echo "✅ 运行时 ${_rt#$HOMED/runtimes/}"; else echo "❌ 运行时 ${_rt#$HOMED/runtimes/}"; echo "$LDOUT"; fi
+  done
+  [ $_any -eq 0 ] && echo "尚未安装（网关启动后会按上游设置自动安装官方插件）"
+  echo
+  echo "== 网络 =="
+  echo "域名解析服务器（仅网关使用）：$A2A_DNS"
+  doctor_proxy_status
+  echo "局域网地址：$(lan_ip)"
+  if port_listening "$AGENT2API_PROXY_PORT"; then
+    echo "端口 ${AGENT2API_PROXY_PORT}：已被监听$( [ -n "$(gw_pid)" ] && echo "（网关）" || echo "（⚠️ 网关没在运行，被其它进程占用）")"
+  else
+    echo "端口 ${AGENT2API_PROXY_PORT}：空闲"
+  fi
+  echo "健康检查：$(health && echo ✅ || echo ❌)"
+  echo
+  echo "== 存储 =="
+  du -sh "$CORED" "$HOMED" "$LOGD" 2>/dev/null
+  echo
+  echo "== 最近日志 =="
+  tail -n 20 "$LOG" 2>/dev/null
+}
+
+# ── 管理页的后台任务 ──────────────────────────────────────────────────────────
+# KernelSU 管理页调用命令时，页面要等命令结束才能响应。启动 / 更新这类要几十秒的操作，
+# 交给这里在后台独立运行（关掉管理页也不中断），管理页只每秒取一次进度。
+UIOP=$RUND/uiop
+
+uiop_age() {
+  local _ua_start
+  _ua_start=$(cat "$UIOP/start" 2>/dev/null) || return 1
+  case "$_ua_start" in ''|0?*|*[!0-9]*) return 1 ;; esac
+  echo $(( $(now) - _ua_start ))
+}
+
+uiop_active() {
+  local _ua_pid _ua_id _ua_age
+  [ -f "$UIOP/cmd" ] && [ ! -f "$UIOP/rc" ] || return 1
+  _ua_pid=$(cat "$UIOP/pid" 2>/dev/null)
+  _ua_id=$(cat "$UIOP/id" 2>/dev/null)
+  case "$_ua_pid" in
+    ''|0|*[!0-9]*) ;;
+    *) is_ours "$_ua_pid" "_uiop_run${_ua_id:+ $_ua_id }" && return 0 ;;
+  esac
+  # setsid 的子进程可能还没登记 PID。给启动留一个短窗口；过期的
+  # 子进程仍须在写入状态前核对任务 ID，不能接手已被替换的任务。
+  _ua_age=$(uiop_age) || return 1
+  [ "$_ua_age" -ge 0 ] && [ "$_ua_age" -lt 5 ]
+}
+
+uiop_start() {  # 调用者持有 uiop 锁
+  local _us_tmp _us_stage _us_id
+  if [ -z "$A2A_BB" ] && ! command -v setsid >/dev/null 2>&1; then
+    echo "无法启动后台任务：缺少 setsid" >&2; return 1
+  fi
+  _us_tmp=$(mktemp -d "$RUND/.uiop.XXXXXX") || return 1
+  _us_stage="$_us_tmp/${UIOP##*/}"
+  _us_id=${_us_tmp##*.}
+  if ! { mkdir "$_us_stage" && printf '%s\n' "$_us_id" > "$_us_stage/id" &&
+         printf '%s\n' "$*" > "$_us_stage/cmd" && now > "$_us_stage/start" && : > "$_us_stage/out" &&
+         rm -rf "$UIOP" && mv "$_us_stage" "$RUND/"; }; then
+    rm -rf "$_us_tmp"; echo "无法初始化后台任务" >&2; return 1
+  fi
+  rmdir "$_us_tmp" 2>/dev/null || :
+  if [ -n "$A2A_BB" ]; then
+    "$A2A_BB" setsid "$A2A_BB" sh "$SELF" _uiop_run "$_us_id" "$@" < /dev/null > /dev/null 2>&1 &
+  else
+    setsid sh "$SELF" _uiop_run "$_us_id" "$@" < /dev/null > /dev/null 2>&1 &
+  fi
+  echo STARTED
+}
+
+cmd_uiop() {
+  local _sub=$1 _uo_rc=0 _uo_age
+  shift
+  case "$_sub" in
+    start|clear)
+      if [ "$_sub" = start ]; then
+        case "$1" in start|stop|restart|lan|update|rollback|check-update|doctor|probe-root) ;; *) die "不支持的操作：$1" ;; esac
+      else
+        [ -d "$RUND" ] || return 0
+      fi
+      mkdirs || die "无法创建运行目录"
+      lock_take uiop 0 || { echo "BUSY initializing"; return 3; }
+      if uiop_active; then
+        echo "BUSY $(cat "$UIOP/cmd" 2>/dev/null)"
+        _uo_rc=3
+      elif [ "$_sub" = start ]; then
+        uiop_start "$@" || _uo_rc=$?
+      else
+        rm -rf "$UIOP" || _uo_rc=$?
+      fi
+      lock_drop uiop
+      return "$_uo_rc" ;;
+    poll)
+      # 第一行：状态（RUNNING / DONE <退出码> / LOST / NONE）；第二行：命令；第三行：已用秒数；之后是输出
+      if [ ! -f "$UIOP/cmd" ]; then echo NONE; return 0; fi
+      if [ -f "$UIOP/rc" ]; then echo "DONE $(cat "$UIOP/rc")"
+      elif uiop_active; then echo RUNNING
+      else echo LOST
+      fi
+      cat "$UIOP/cmd"
+      _uo_age=$(uiop_age) || _uo_age=0
+      [ "$_uo_age" -ge 0 ] || _uo_age=0
+      echo "$_uo_age"
+      tail -n "${1:-120}" "$UIOP/out" 2>/dev/null ;;
+    *) die "用法：uiop start|poll|clear" ;;
+  esac
+}
+
+cmd_uiop_run() {
+  local _ur_id=$1 _ur_rc=0
+  shift
+  [ -n "$_ur_id" ] && lock_take uiop 5 || return 1
+  if [ "$_ur_id" != "$(cat "$UIOP/id" 2>/dev/null)" ] || [ -f "$UIOP/pid" ] || [ -f "$UIOP/rc" ] ||
+     ! atomic_record "$UIOP/pid" "$$"; then
+    lock_drop uiop; return 1
+  fi
+  lock_drop uiop
+  sh "$SELF" "$@" >> "$UIOP/out" 2>&1 || _ur_rc=$?
+  atomic_record "$UIOP/rc" "$_ur_rc"
+}
+
+case "$1" in
+  start)          cmd_start ;;
+  stop)           cmd_stop ;;
+  restart)        cmd_restart ;;
+  status)         cmd_status ;;
+  status-json)    cmd_status_json ;;
+  is-running)     [ -n "$(sup_pid)" ] ;;
+  log|logs)       tail -n "${2:-200}" "$LOG" 2>/dev/null ;;
+  supervisor-log) tail -n "${2:-100}" "$SUPLOG" 2>/dev/null ;;
+  get)            [ -n "$2" ] || die "用法：get KEY"; cmd_get "$2" ;;
+  set)            [ -n "$2" ] || die "用法：set KEY VALUE"; _k=$2; shift 2; cmd_set "$_k" "$@" ;;
+  unset)          [ -n "$2" ] || die "用法：unset KEY"; cmd_unset "$2" ;;
+  lan)            cmd_lan "$2" ;;
+  check-update)   cmd_check_update ;;
+  update)         shift; cmd_update "$@" ;;
+  rollback)       cmd_rollback "$2" ;;
+  fix-owner)      [ -n "$2" ] || die "用法：fix-owner FILE"; cmd_fix_owner "$2" ;;
+  probe-root)     cmd_probe_root ;;
+  doctor)         cmd_doctor ;;
+  uiop)           shift; cmd_uiop "$@" ;;
+  _uiop_run)      shift; cmd_uiop_run "$@" ;;
+  desc)           load_env; if [ -n "$(sup_pid)" ]; then update_desc "$(desc_running)"; else update_desc "$(desc_stopped)"; fi ;;
+  _supervise)     cmd_supervise ;;
+  _ticker)        load_env; cmd_ticker "$2" ;;
+  *)              sed -n '3,19p' "$SELF" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac

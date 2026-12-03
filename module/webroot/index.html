@@ -1,0 +1,1329 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>Agent2API 网关</title>
+<style>
+/* ── miuix v0.9.5-rc04（HyperOS）Design Tokens ──────────────────── */
+:root{
+  --bg:#f7f7f7;                     /* surface */
+  --bg-page:#fff;                   /* background */
+  --card:#fff;                      /* surfaceContainer */
+  --card-high:#e8e8e8;              /* surfaceContainerHigh */
+  --on:#000;                        /* onSurface / onBackground */
+  --on-sec:rgba(0,0,0,.8);          /* onSurfaceSecondary */
+  --sum:rgba(0,0,0,.6);             /* onSurfaceVariantSummary */
+  --actions:rgba(0,0,0,.4);         /* onSurfaceVariantActions */
+  --stitle:#8c93b0;                 /* onBackgroundVariant (SmallTitle) */
+  --disabled:#b2b2b2;               /* disabledOnSurface */
+  --primary:#3482ff;                /* primary */
+  --on-primary:#fff;                /* onPrimary */
+  --primary-soft:#eaf2ff;           /* tertiaryContainer */
+  --on-primary-soft:#3482ff;        /* onTertiaryContainer */
+  --secondary:#e6e6e6;              /* secondary (Switch unchecked track) */
+  --on-secondary:#fff;              /* onSecondary (Switch thumb) */
+  --sec-btn:#f0f0f0;                /* secondaryVariant (Button default) */
+  --on-sec-btn:#303030;             /* onSecondaryVariant */
+  --field:#f0f0f0;                  /* secondaryContainer (TextField bg) */
+  --field-label:#a9a9a9;            /* onSecondaryContainer */
+  --press:rgba(0,0,0,.078);         /* MiuixIndication LIGHT_PRESS_ALPHA_DELTA (20/255) */
+  --hover:rgba(0,0,0,.08);          /* MiuixIndication LIGHT_HOVER_ALPHA_DELTA */
+  --danger:#e94634;                 /* error */
+  --danger-soft:#fdf6f4;            /* errorContainer */
+  --on-danger-soft:#410002;         /* onErrorContainer */
+  --warn:#ff8f1f;
+  --ok:#32b85d;
+  --popup:#fff;                     /* surfaceContainer */
+  --dlg-bg:#fff;                    /* background (DialogDefaults) */
+  --mask:rgba(0,0,0,.3);            /* windowDimming */
+  --line:#e0e0e0;                   /* dividerLine (0.75dp) */
+  --outline:#d9d9d9;                /* outline */
+  --nav:rgba(247,247,247,.94);      /* surface */
+  --snackbar-bg:#303030;            /* onSecondaryVariant */
+  --snackbar-fg:#f0f0f0;            /* secondaryVariant */
+  --font:"MiSans","MiSans VF","HarmonyOS Sans SC","PingFang SC","Noto Sans SC",system-ui,sans-serif;
+  --mono:ui-monospace,"JetBrains Mono",Menlo,Consolas,monospace;
+}
+@media (prefers-color-scheme:dark){
+  :root{
+    --bg:#000;                      /* surface */
+    --bg-page:#242424;              /* background */
+    --card:#242424;                 /* surfaceContainer */
+    --card-high:#2d2d2d;            /* surfaceContainerHighest */
+    --on:#f2f2f2;                   /* onSurface */
+    --on-card:rgba(255,255,255,.9); /* onSurfaceContainer / onBackground */
+    --on-sec:rgba(255,255,255,.8);  /* onSurfaceSecondary */
+    --sum:rgba(255,255,255,.5);     /* onSurfaceVariantSummary */
+    --actions:rgba(255,255,255,.4); /* onSurfaceVariantActions */
+    --stitle:#787e96;               /* onBackgroundVariant (SmallTitle) */
+    --disabled:#666;                /* disabledOnSurface */
+    --primary:#277af7;              /* primary */
+    --primary-soft:#2b3b54;         /* tertiaryContainer */
+    --on-primary-soft:#4788ff;      /* onTertiaryContainer */
+    --secondary:#505050;            /* secondary (Switch unchecked track) */
+    --on-secondary:#fff;            /* onSecondary (Switch thumb) */
+    --sec-btn:#434343;              /* secondaryVariant (Button default) */
+    --on-sec-btn:#d9d9d9;           /* onSecondaryVariant */
+    --field:#434343;                /* secondaryContainer (TextField bg) */
+    --field-label:#7c7c7c;          /* onSecondaryContainer */
+    --press:rgba(255,255,255,.141); /* MiuixIndication DARK_PRESS_ALPHA_DELTA (36/255) */
+    --hover:rgba(255,255,255,.06);  /* MiuixIndication DARK_HOVER_ALPHA_DELTA */
+    --danger:#f12522;               /* error */
+    --danger-soft:#2e0603;          /* errorContainer */
+    --on-danger-soft:#ffd9d6;       /* onErrorContainer */
+    --popup:#242424;                /* surfaceContainer (ListPopupContentImpl) */
+    --dlg-bg:#242424;               /* background (DialogDefaults) */
+    --mask:rgba(0,0,0,.6);          /* windowDimming */
+    --line:#393939;                 /* dividerLine */
+    --outline:#404040;              /* outline */
+    --nav:rgba(0,0,0,.92);          /* surface */
+    --snackbar-bg:#d9d9d9;          /* onSecondaryVariant */
+    --snackbar-fg:#434343;          /* secondaryVariant */
+  }
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;background:var(--bg);color:var(--on);font:15px/1.45 var(--font);-webkit-font-smoothing:antialiased}
+body{padding-bottom:calc(76px + env(safe-area-inset-bottom))}
+button{font:inherit;border:0;background:none;color:inherit;padding:0;cursor:pointer}
+svg{display:block}
+
+/* 顶栏：TopAppBar (CollapsedHeight=56dp, TitlePadding=26dp, title3=20px/500, title1=32px/400) */
+.appbar{position:sticky;top:0;z-index:20;height:calc(56px + env(safe-area-inset-top));padding-top:env(safe-area-inset-top);
+  display:flex;align-items:center;justify-content:center;background:var(--bg);transition:box-shadow .2s}
+.appbar .st{font-size:20px;font-weight:500;color:var(--on);opacity:0;transform:translateY(20px);
+  transition:opacity .3s cubic-bezier(.22,1,.36,1),transform .3s cubic-bezier(.22,1,.36,1)}
+.appbar.collapsed .st{opacity:1;transform:none}
+.appbar.collapsed{box-shadow:0 .75px 0 var(--line)}
+.ltitle{font-size:32px;font-weight:400;padding:2px 26px 14px;line-height:1.25;transition:opacity .15s}
+.ltitle.faded{opacity:.35}
+.ltitle small{font-size:14px;font-weight:400;color:var(--sum);margin-left:8px}
+
+/* 卡片与列表项：Card(16px), SmallTitle(28px 8px, 14px Bold), BasicComponent(min-height:56px, headline1 17px/500, body2 14px) */
+.card{background:var(--card);color:var(--on-card,var(--on));border-radius:16px;margin:0 12px 12px;overflow:hidden}
+.stitle{font-size:14px;font-weight:700;color:var(--stitle);padding:8px 28px}
+.item{position:relative;display:flex;align-items:center;gap:8px;padding:16px;min-height:56px;cursor:pointer;user-select:none}
+.item::after{content:"";position:absolute;inset:0;background:var(--on);opacity:0;pointer-events:none;
+  transition:opacity .3s cubic-bezier(.22,1,.36,1)}
+@media (hover:hover){.item:hover::after{opacity:.08}}
+.item:active::after{opacity:.078;transition:opacity .15s cubic-bezier(.22,1,.36,1)}
+@media (prefers-color-scheme:dark){
+  @media (hover:hover){.item:hover::after{opacity:.06}}
+  .item:active::after{opacity:.141}
+}
+.item.static{cursor:default}.item.static::after{display:none}
+.item.disabled{opacity:.4;pointer-events:none}
+.item .tx{flex:1;min-width:0}
+.item .t{font-size:17px;font-weight:500;color:var(--on)}
+.item .s{font-size:14px;color:var(--sum);margin-top:2px;word-break:break-all}
+.item .s.mono{font-family:var(--mono);font-size:13px;-webkit-user-select:text;user-select:text}
+.item .val{font-size:14px;color:var(--sum);max-width:52%;text-align:right;overflow-wrap:anywhere}
+.item .ic{width:22px;height:22px;color:var(--actions);flex:none}
+.item .t.danger{color:var(--danger)}
+.badge{display:inline-block;font-size:11px;font-weight:600;line-height:18px;padding:0 6px;border-radius:9px;margin-left:6px;vertical-align:2px}
+.badge.pre{background:rgba(255,143,31,.15);color:var(--warn)}
+.badge.new{background:var(--primary-soft);color:var(--on-primary-soft)}
+.badge.ok{background:rgba(50,184,93,.15);color:var(--ok)}
+.chev{width:9px;height:16px;color:var(--actions);flex:none}
+.updown{width:10px;height:16px;color:var(--actions);flex:none}
+
+/* 开关：Switch (49x28, thumb 20x20, thumbScale 1.127 on press, ThumbPositionSpring damping 0.6) */
+.sw{width:49px;height:28px;border-radius:14px;background:var(--secondary);position:relative;flex:none;
+  transition:background .28s cubic-bezier(.22,1,.36,1)}
+.sw::after{content:"";position:absolute;top:4px;left:4px;width:20px;height:20px;border-radius:50%;background:var(--on-secondary);
+  box-shadow:0 1px 3px rgba(0,0,0,.12);transition:transform .34s cubic-bezier(.34,1.56,.64,1)}
+.item:active .sw::after{transform:scale(1.127)}
+.sw.on{background:var(--primary)}
+.sw.on::after{transform:translateX(21px)}
+.item:active .sw.on::after{transform:translateX(21px) scale(1.127)}
+
+/* 按钮：ButtonDefaults (MinHeight 40dp / padding 13dp 16dp -> ~48px, CornerRadius 16px, MiuixIndication overlay) */
+.btns{display:flex;gap:12px;padding:4px 16px 16px}
+.btns.solo{padding:16px}
+.btn{position:relative;overflow:hidden;flex:1;min-height:48px;padding:13px 16px;border-radius:16px;font-size:17px;font-weight:500;
+  background:var(--sec-btn);color:var(--on-sec-btn);display:flex;align-items:center;justify-content:center;gap:8px;transition:transform .15s}
+.btn::after{content:"";position:absolute;inset:0;background:var(--on);opacity:0;pointer-events:none;transition:opacity .3s}
+.btn:active::after{opacity:.078;transition:opacity .15s}
+@media (prefers-color-scheme:dark){.btn:active::after{opacity:.141}}
+.btn:active{transform:scale(.98)}
+.btn.pri{background:var(--primary);color:var(--on-primary)}
+.btn.pri::after{background:#000}
+.btn.danger{color:var(--danger)}
+.btn:disabled{opacity:.42;pointer-events:none}
+.spin{width:18px;height:18px;border-radius:50%;border:2.5px solid currentColor;border-right-color:transparent;animation:rot .8s linear infinite}
+@keyframes rot{to{transform:rotate(360deg)}}
+
+/* 首页状态卡与双列磁贴（PressFeedback Sink 0.94） */
+.hero{margin:0 12px 12px;border-radius:16px;padding:20px 20px 22px;position:relative;overflow:hidden;
+  background:var(--card);color:var(--on-card,var(--on));transition:background .3s,color .3s}
+.hero.ok{background:var(--primary);color:var(--on-primary)}
+.hero.warn{background:#b45309;color:#fff}
+.hero.bad{background:var(--danger);color:#fff}
+.hero .h1{font-size:24px;font-weight:600}
+.hero .h2{font-size:14px;opacity:.94;margin-top:6px}
+.hero .h3{font-size:14px;opacity:.94;margin-top:2px}
+.hero .big{position:absolute;right:-6px;bottom:-14px;width:112px;height:112px;opacity:.18}
+.hero:not(.ok):not(.warn):not(.bad) .big{color:var(--sum);opacity:.25}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:0 12px 12px}
+.mini{background:var(--card);color:var(--on-card,var(--on));border-radius:16px;padding:16px}
+.mini .k{font-size:14px;color:var(--sum)}
+.mini .v{font-size:22px;font-weight:600;margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mini .v small{font-size:14px;font-weight:400;color:var(--sum);margin-left:2px}
+
+/* 提示条 */
+.banner{margin:0 12px 12px;border-radius:16px;padding:14px 16px;background:var(--primary-soft);color:var(--on);display:flex;align-items:center;gap:12px}
+.banner .tx{flex:1;font-size:14px;color:var(--on);overflow-wrap:anywhere}
+.banner .act{font-size:15px;font-weight:600;color:var(--on-primary-soft);padding:6px 4px;white-space:nowrap}
+.banner.warn{background:var(--danger-soft);color:var(--on-danger-soft)}
+.banner.warn .tx{color:var(--on-danger-soft)}
+.banner.warn .act{color:var(--danger)}
+.upd-source{margin-top:6px;font-size:13px;opacity:.85;overflow-wrap:anywhere}
+[data-page="update"] .btn{min-width:0;height:auto;min-height:48px;padding:10px 14px;text-align:center;overflow-wrap:anywhere}
+.tip{font-size:13px;color:var(--sum);padding:0 28px 14px;line-height:1.6}
+
+/* 日志页 */
+.chips{display:flex;gap:8px;padding:0 12px 12px;overflow-x:auto;scrollbar-width:none}
+.chips::-webkit-scrollbar{display:none}
+.chip{flex:none;height:36px;padding:0 16px;border-radius:18px;background:var(--card);color:var(--on);font-size:15px;transition:.2s}
+.chip.on{background:var(--primary);color:var(--on-primary);font-weight:500}
+pre.out{margin:0;padding:16px;font:12px/1.6 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere;color:var(--on);
+  max-height:62vh;overflow:auto;-webkit-user-select:text;user-select:text}
+pre.out.empty{color:var(--sum);font-family:var(--font);font-size:14px;text-align:center;padding:36px 16px}
+
+/* 底部导航：NavigationBarDefaults (ItemHeight=64dp, IconSize=26dp, LabelFontSize=12sp, Divider=0.75dp, UnselectedAlpha=0.4, SelectedPressedAlpha=0.5, UnselectedPressedAlpha=0.6) */
+.nav{position:fixed;left:0;right:0;bottom:0;z-index:30;display:flex;background:var(--nav);
+  -webkit-backdrop-filter:blur(20px);backdrop-filter:blur(20px);border-top:.75px solid var(--line);
+  padding-bottom:env(safe-area-inset-bottom)}
+.nav button{flex:1;height:64px;padding:8px 0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;
+  font-size:12px;color:var(--on);opacity:.4;transition:opacity .18s}
+.nav button svg{width:26px;height:26px}
+.nav button.on{opacity:1;font-weight:700}
+.nav button:active{opacity:.6}
+.nav button.on:active{opacity:.5}
+.nav .dot{position:relative}
+.nav .dot::after{content:"";position:absolute;top:-1px;right:-3px;width:8px;height:8px;border-radius:50%;background:var(--danger);display:none}
+.nav .dot.show::after{display:block}
+
+/* 弹窗：DialogDefaults & DialogMotion (outsideMargin 12dp, insideMargin 24dp, title4 18px/500, body1 16px, CenterRadius 32dp) */
+.mask{position:fixed;inset:0;z-index:50;background:var(--mask);opacity:0;transition:opacity .3s cubic-bezier(.2,0,0,1)}
+.mask.show{opacity:1}
+.dlg{position:fixed;z-index:51;left:12px;right:12px;bottom:calc(12px + env(safe-area-inset-bottom));background:var(--dlg-bg);
+  border-radius:32px;padding:24px;transform:translateY(calc(100% + 40px));transition:transform .32s cubic-bezier(.22,1.12,.36,1);
+  max-height:84vh;overflow:auto}
+.dlg.show{transform:none}
+@media (min-width:840px) and (min-height:480px){
+  .dlg{left:50%;right:auto;width:420px;margin-left:-210px;bottom:auto;top:50%;border-radius:32px;
+    transform:translateY(-50%) scale(.86);opacity:0;transition:transform .3s cubic-bezier(.22,1.15,.36,1),opacity .2s ease}
+  .dlg.show{transform:translateY(-50%) scale(1);opacity:1}
+}
+.dlg .dt{font-size:18px;font-weight:500;color:var(--on);text-align:center;padding-bottom:12px}
+.dlg .ds{font-size:16px;color:var(--on-sec);text-align:center;line-height:1.55;white-space:pre-line;padding-bottom:12px}
+.dlg .ds.left{text-align:left}
+/* TextFieldDefaults (bg secondaryContainer, label onSecondaryContainer, border 2px primary, radius 16px, insideMargin 16px) */
+.field{width:100%;height:54px;margin-top:6px;border-radius:16px;border:2px solid transparent;background:var(--field);
+  color:var(--on);font:17px var(--font);padding:0 16px;outline:none;transition:border-color .2s}
+.field::placeholder{color:var(--field-label)}
+.field:focus{border-color:var(--primary)}
+.ferr{font-size:13px;color:var(--danger);margin:8px 4px 0;min-height:18px}
+.dlg .btns{padding:16px 0 0}
+
+/* 下拉弹出列表：ListPopup & DropdownDefaults (minWidth 200px, maxWidth 288px, cornerRadius 16px, first/last vertical padding 20px, middle 12px) */
+.pop{position:fixed;z-index:52;background:var(--popup);border-radius:16px;box-shadow:0 8px 32px rgba(0,0,0,.18);
+  min-width:200px;max-width:min(288px,80vw);max-height:56vh;overflow:auto;opacity:0;transform:scale(.85);transform-origin:top right;
+  transition:transform .24s cubic-bezier(.22,1.12,.36,1),opacity .18s ease}
+.pop.show{opacity:1;transform:none}
+.pop .opt{position:relative;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 20px;font-size:16px;font-weight:500;color:var(--on);cursor:pointer}
+.pop .opt:first-child{padding-top:20px}
+.pop .opt:last-child{padding-bottom:20px}
+.pop .opt:active,.pop .opt:hover{background:var(--press)}
+.pop .opt:focus-visible{outline:3px solid var(--primary);outline-offset:-3px}
+.pop .opt.sel{color:var(--primary)}
+.pop .opt svg{width:16px;height:16px;flex:none}
+
+/* Snackbar / Toast：SnackbarDefaults (16px radius, 12px padding, onSecondaryVariant bg, secondaryVariant text, 14px body2) */
+.toast{position:fixed;left:50%;bottom:calc(88px + env(safe-area-inset-bottom));z-index:60;transform:translate(-50%,10px);
+  background:var(--snackbar-bg);color:var(--snackbar-fg);font-size:14px;padding:12px 16px;border-radius:16px;
+  box-shadow:0 4px 14px rgba(0,0,0,.14);opacity:0;transition:.25s;pointer-events:none;max-width:86vw;text-align:center}
+.toast.show{opacity:1;transform:translate(-50%,0)}
+.page[hidden]{display:none}
+.fade{animation:fade .25s ease}
+@keyframes fade{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+
+/* 让 hidden 属性永远生效（否则 .banner / .item 的 display 会把它盖掉） */
+[hidden]{display:none!important}
+/* 进度对话框 */
+.prog{display:flex;align-items:center;gap:14px}
+.prog .ring{width:26px;height:26px;border-radius:50%;border:3px solid var(--primary-soft);border-top-color:var(--primary);animation:rot .9s linear infinite;flex:none}
+.prog .pt{font-size:18px;font-weight:600}
+.prog .ps{font-size:13px;color:var(--sum);margin-top:2px}
+.plog{margin-top:16px;max-height:34vh;overflow:auto;background:var(--field);border-radius:14px;padding:12px;font:12px/1.55 var(--mono);
+  white-space:pre-wrap;overflow-wrap:anywhere;color:var(--on)}
+.plog:empty{display:none}
+.mini.tap{cursor:pointer;transition:transform .2s cubic-bezier(.22,1.1,.36,1)}
+.mini.tap:active{transform:scale(.94)}
+.mini.tap{width:100%;border:0;text-align:left;color:var(--on);font:inherit}
+:focus-visible{outline:3px solid var(--primary);outline-offset:3px}
+button.mini{cursor:pointer}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto!important;animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}}
+</style>
+</head>
+<body>
+
+<div class="appbar" id="appbar"><div class="st" id="smallTitle">Agent2API</div></div>
+
+<!-- ═════════════ 主页 ═════════════ -->
+<section class="page fade" data-page="home">
+  <div class="ltitle">Agent2API<small id="mver"></small></div>
+
+  <div class="card" id="noKsu" hidden>
+    <div class="item static"><div class="tx"><div class="t">未连接到 KernelSU</div>
+      <div class="s">请在 KernelSU 管理器的模块列表里点开本模块进入管理页。也可以在终端运行：su -c sh /data/adb/modules/agent2api/agent2api-ctl status</div></div></div>
+  </div>
+
+  <div class="hero" id="hero" role="status" aria-live="polite" aria-atomic="true">
+    <div class="h1" id="heroT">读取中…</div>
+    <div class="h2" id="heroS1">&nbsp;</div>
+    <div class="h3" id="heroS2">&nbsp;</div>
+    <svg class="big" id="heroIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"></svg>
+  </div>
+  <button class="banner warn" id="staleBanner" type="button" hidden></button>
+
+  <div class="banner" id="restartBanner" hidden>
+    <div class="tx" id="restartText">设置已保存，重启网关后生效</div><button type="button" class="act" data-act="restart">立即重启</button>
+  </div>
+  <div class="banner warn" id="legacyBanner" hidden>
+    <div class="tx" id="legacyText">当前为兼容模式：插件子进程不可用；内核更新请使用 KernelSU 模块管理页或运行 agent2api-ctl update。</div><button type="button" class="act" data-goto="logs" data-tab="probe">查看原因</button>
+  </div>
+
+  <div class="grid2">
+    <button type="button" class="mini tap" id="plgCard" aria-label="插件信息"><div class="k">插件</div><div class="v"><span id="miniPlg">—</span><small id="miniPlgUnit"></small></div></button>
+    <div class="mini"><div class="k">已运行</div><div class="v" id="miniUp">—</div></div>
+  </div>
+
+  <div class="card">
+    <div class="btns solo">
+      <button type="button" class="btn pri" id="btnToggle" aria-label="启动网关">启动</button>
+      <button type="button" class="btn" id="btnRestart">重启</button>
+    </div>
+  </div>
+
+  <div class="stitle">访问地址</div>
+  <div class="card">
+    <div class="item" data-copy="localUrl">
+      <div class="tx"><div class="t">本机接口地址</div><div class="s mono" id="localUrl">—</div></div>
+      <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2.5"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg>
+    </div>
+    <div class="item" data-copy="lanUrl" id="lanItem" hidden>
+      <div class="tx"><div class="t">局域网接口地址</div><div class="s mono" id="lanUrl">—</div></div>
+      <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2.5"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg>
+    </div>
+    <div class="item" data-open="/">
+      <div class="tx"><div class="t">打开管理面板</div><div class="s">注册管理员、创建网关密钥、添加账号</div></div>
+      <svg class="chev" viewBox="0 0 9 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 1.5 7.5 8l-6 6.5"/></svg>
+    </div>
+    <div class="item" data-open="/m">
+      <div class="tx"><div class="t">打开手机版面板</div><div class="s">适合竖屏操作的精简界面</div></div>
+      <svg class="chev" viewBox="0 0 9 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 1.5 7.5 8l-6 6.5"/></svg>
+    </div>
+  </div>
+
+  <div class="stitle">运行信息</div>
+  <div class="card">
+    <div class="item static"><div class="tx"><div class="t">运行方式</div></div><div class="val" id="infoMode">—</div></div>
+    <div class="item static"><div class="tx"><div class="t">内核版本</div></div><div class="val" id="infoCore">—</div></div>
+    <div class="item static"><div class="tx"><div class="t">进程号</div></div><div class="val" id="infoPid">—</div></div>
+    <div class="item" id="guideItem">
+      <div class="tx"><div class="t">首次使用指引</div><div class="s">三步接入你的 AI 客户端</div></div>
+      <svg class="chev" viewBox="0 0 9 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 1.5 7.5 8l-6 6.5"/></svg>
+    </div>
+  </div>
+</section>
+
+<!-- ═════════════ 设置 ═════════════ -->
+<section class="page fade" data-page="settings" hidden>
+  <div class="ltitle">设置</div>
+  <div class="banner" id="restartBanner2" hidden>
+    <div class="tx" id="restartText2">设置已保存，重启网关后生效</div><button type="button" class="act" data-act="restart">立即重启</button>
+  </div>
+
+  <div class="stitle">网络</div>
+  <div class="card">
+    <div class="item" data-sw="lan"><div class="tx"><div class="t">允许局域网访问</div><div class="s">同一 Wi-Fi 下的其它设备也能使用本机网关</div></div><div class="sw" id="sw-lan"></div></div>
+    <div class="item" data-inp="port"><div class="tx"><div class="t">端口</div><div class="s">网关与管理面板共用</div></div><div class="val" id="v-port">—</div>
+      <svg class="chev" viewBox="0 0 9 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 1.5 7.5 8l-6 6.5"/></svg></div>
+    <div class="item" data-inp="dns"><div class="tx"><div class="t">域名解析服务器</div><div class="s" id="v-dns">—</div></div>
+      <svg class="chev" viewBox="0 0 9 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 1.5 7.5 8l-6 6.5"/></svg></div>
+    <div class="item" data-inp="proxy"><div class="tx"><div class="t">出网代理</div><div class="s" id="v-proxy">—</div></div>
+      <svg class="chev" viewBox="0 0 9 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 1.5 7.5 8l-6 6.5"/></svg></div>
+  </div>
+
+  <div class="stitle">运行</div>
+  <div class="card">
+    <div class="item" data-sw="autostart"><div class="tx"><div class="t">开机自启</div><div class="s">手机开机后自动在后台运行网关</div></div><div class="sw" id="sw-autostart"></div></div>
+    <div class="item" data-sw="awake"><div class="tx"><div class="t">保持唤醒</div><div class="s">息屏后也能及时响应请求、按时签到，但更耗电</div></div><div class="sw" id="sw-awake"></div></div>
+    <div class="item" data-sw="captcha"><div class="tx"><div class="t">登录人机验证</div><div class="s">登录管理面板时需要完成验证</div></div><div class="sw" id="sw-captcha"></div></div>
+  </div>
+
+  <div class="stitle">关于</div>
+  <div class="card">
+    <div class="item static"><div class="tx"><div class="t">模块版本</div></div><div class="val" id="aboutVer">—</div></div>
+    <div class="item" data-url="https://github.com/aimod-cc/Agent2API">
+      <div class="tx"><div class="t">内核项目主页</div><div class="s">aimod-cc/Agent2API · AGPL-3.0 开源协议</div></div>
+      <svg class="chev" viewBox="0 0 9 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 1.5 7.5 8l-6 6.5"/></svg></div>
+    <div class="item static"><div class="tx"><div class="t">数据目录</div><div class="s mono">/data/adb/agent2api</div></div></div>
+    <div class="item" id="uninstallItem">
+      <div class="tx"><div class="t">卸载说明</div><div class="s">卸载模块时默认保留账号与数据</div></div>
+      <svg class="chev" viewBox="0 0 9 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 1.5 7.5 8l-6 6.5"/></svg></div>
+  </div>
+</section>
+
+<!-- ═════════════ 更新 ═════════════ -->
+<section class="page fade" data-page="update" hidden>
+  <div class="ltitle">更新</div>
+
+  <div class="hero" id="updHero">
+    <div class="h2" style="margin-top:0">当前内核</div>
+    <div class="h1" id="updCur" style="margin-top:2px">—</div>
+    <div class="h3" id="updLatest" style="margin-top:8px">&nbsp;</div>
+    <div class="upd-source" id="updMeta" hidden></div>
+    <svg class="big" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
+  </div>
+  <div class="banner warn" id="dlWarn" hidden><div class="tx" id="dlWarnText"></div></div>
+  <div class="banner" id="updResult" role="status" aria-live="polite" aria-atomic="true" hidden><div class="tx" id="updResultText"></div></div>
+
+  <div class="card">
+    <div class="btns solo">
+      <button type="button" class="btn" id="btnCheck" disabled>检查更新</button>
+      <button type="button" class="btn pri" id="btnUpdate" disabled>安装更新</button>
+    </div>
+  </div>
+
+  <div class="stitle">更新方式</div>
+  <div class="card">
+    <div class="item" data-dd="channel"><div class="tx"><div class="t">更新通道</div><div class="s" id="s-channel">只接收正式版</div></div><div class="val" id="v-channel">—</div>
+      <svg class="updown" viewBox="0 0 12 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6 6 2.5 9.5 6M2.5 10 6 13.5 9.5 10"/></svg></div>
+    <div class="item" data-dd="autoupd"><div class="tx"><div class="t">自动更新</div><div class="s">每 6 小时检查一次，新版本起不来会自动回滚</div></div><div class="val" id="v-autoupd">—</div>
+      <svg class="updown" viewBox="0 0 12 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6 6 2.5 9.5 6M2.5 10 6 13.5 9.5 10"/></svg></div>
+    <div class="item" data-dd="autohour" id="hourItem"><div class="tx"><div class="t">自动安装时段</div><div class="s">只在这个时段内安装，避免打断使用</div></div><div class="val" id="v-autohour">—</div>
+      <svg class="updown" viewBox="0 0 12 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6 6 2.5 9.5 6M2.5 10 6 13.5 9.5 10"/></svg></div>
+    <div class="item" data-inp="mirror"><div class="tx"><div class="t">下载加速</div><div class="s" id="v-mirror">—</div></div>
+      <svg class="chev" viewBox="0 0 9 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 1.5 7.5 8l-6 6.5"/></svg></div>
+  </div>
+
+  <div class="stitle">版本管理</div>
+  <div class="card">
+    <div class="item" id="rollbackItem"><div class="tx"><div class="t danger" id="rollbackT">回滚到上一个版本</div><div class="s" id="rollbackS">暂无可回滚的版本</div></div>
+      <svg class="chev" viewBox="0 0 9 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 1.5 7.5 8l-6 6.5"/></svg></div>
+    <div class="item static" id="blockedItem" hidden><div class="tx"><div class="t">已跳过的版本</div><div class="s" id="blockedS"></div></div></div>
+    <div class="item static" id="dbItem" hidden><div class="tx"><div class="t">数据库备份</div><div class="s" id="dbS"></div></div></div>
+  </div>
+
+  <details class="card" id="updOutCard" hidden><summary class="item" style="min-height:44px">检查与安装详情</summary><pre class="out" id="updOut"></pre></details>
+  <div class="tip">模块会先查询 Agent2API 官网，安装前再独立核对 GitHub ARM64 资产的 SHA-256。内核仅通过 KernelSU 模块的「更新」页或 CLI（agent2api-ctl update）更新；上游管理面板不能更新内核，插件仍在其「插件」页更新。</div>
+</section>
+
+<!-- ═════════════ 日志 ═════════════ -->
+<section class="page fade" data-page="logs" hidden>
+  <div class="ltitle">日志</div>
+  <div class="chips" id="chips" role="tablist" aria-label="日志类别">
+    <button type="button" class="chip on" data-tab="gw" role="tab" aria-selected="true" aria-controls="logOut" tabindex="0">网关日志</button>
+    <button type="button" class="chip" data-tab="sup" role="tab" aria-selected="false" aria-controls="logOut" tabindex="-1">守护日志</button>
+    <button type="button" class="chip" data-tab="doctor" role="tab" aria-selected="false" aria-controls="logOut" tabindex="-1">环境自检</button>
+    <button type="button" class="chip" data-tab="probe" role="tab" aria-selected="false" aria-controls="logOut" tabindex="-1">隔离环境自检</button>
+  </div>
+  <div class="card"><pre class="out empty" id="logOut">选择上方的类别查看</pre></div>
+  <div class="card">
+    <div class="btns solo">
+      <button type="button" class="btn" id="btnLogCopy">复制</button>
+      <button type="button" class="btn pri" id="btnLogRefresh">刷新</button>
+    </div>
+  </div>
+</section>
+
+<!-- 底部导航 -->
+<nav class="nav" id="nav">
+  <button type="button" data-goto="home" class="on" aria-current="page">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 10.5 12 3.5l8.5 7V19a1.5 1.5 0 0 1-1.5 1.5h-4v-6h-6v6H5A1.5 1.5 0 0 1 3.5 19z"/></svg>主页</button>
+  <button type="button" data-goto="settings">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2.2"/><circle cx="9" cy="17" r="2.2"/></svg>设置</button>
+  <button type="button" data-goto="update">
+    <span class="dot" id="updDot"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5v8M8.5 12l3.5 3.5 3.5-3.5"/></svg></span>更新</button>
+  <button type="button" data-goto="logs">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 3.5h7l4.5 4.5v12.5H6.5z"/><path d="M13.5 3.5V8H18M9.5 12.5h5M9.5 16h5"/></svg>日志</button>
+</nav>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const CTL = 'sh /data/adb/modules/agent2api/agent2api-ctl';
+const $ = id => document.getElementById(id);
+const ksuPresent = typeof window.ksu !== 'undefined';
+// ksu.exec is synchronous and freezes the WebView; this UI requires the async spawn bridge.
+const hasKsu = ksuPresent && typeof window.ksu.spawn === 'function';
+const hasSpawn = hasKsu;
+let S = null, refreshing = false, page = 'home', logTab = 'gw', opActive = false;
+
+// 本地存储在部分 WebView / 预览环境里不可用：读写失败时只在内存里记
+const mem = {};
+const store = {
+  get(k) { try { const v = window.localStorage.getItem(k); return v == null ? mem[k] : v; } catch (e) { return mem[k]; } },
+  set(k, v) { mem[k] = v; try { window.localStorage.setItem(k, v); } catch (e) {} },
+};
+
+const ICONS = {
+  ok: '<circle cx="12" cy="12" r="9"/><path d="m8 12.5 2.8 2.8L16.5 9.5"/>',
+  stop: '<circle cx="12" cy="12" r="9"/><path d="M10 9v6M14 9v6"/>',
+  warn: '<circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5M12 16.5v.01"/>',
+  bad: '<circle cx="12" cy="12" r="9"/><path d="m9 9 6 6M15 9l-6 6"/>',
+  check: '<path d="m5 12.5 4.5 4.5L19 7.5"/>',
+};
+
+window.addEventListener('error', e => toast('页面出错：' + (e.message || '未知错误')));
+window.addEventListener('unhandledrejection', e => toast('页面出错：' + ((e.reason && e.reason.message) || e.reason || '未知错误')));
+
+/* ── 执行命令 ─────────────────────────────────────────────────
+   只用异步的 ksu.spawn。耗时操作在后台执行，页面只轮询任务进度。 */
+const frame = () => new Promise(r => requestAnimationFrame(() => setTimeout(r, 16)));
+let seq = 0;
+function spawnSh(cmd, timeout) {
+  return new Promise(resolve => {
+    const name = '__a2a_sp' + (++seq) + '_' + Date.now();
+    const out = [], err = []; let done = false, timer = null;
+    const fin = (errno, extra) => {
+      if (done) return; done = true; clearTimeout(timer);
+      setTimeout(() => { try { delete window[name]; } catch (e) {} }, 1000);
+      if (extra) err.push(extra);
+      resolve({ errno, stdout: out.join('\n'), stderr: err.join('\n') });
+    };
+    window[name] = {
+      stdout: { emit: (ev, d) => { if (ev === 'data') out.push(d); } },
+      stderr: { emit: (ev, d) => { if (ev === 'data') err.push(d); } },
+      emit: (ev, v) => { if (ev === 'exit') fin(+v); },
+    };
+    timer = setTimeout(() => fin(-2, '执行超时'), timeout);
+    try { ksu.spawn(cmd, '', '{}', name); } catch (e) { fin(-1, String(e)); }
+  });
+}
+
+async function sh(cmd, timeout = 30000) {
+  if (!hasKsu) return { errno: -3, stdout: '', stderr: ksuPresent ? '请更新 KernelSU 以启用异步 shell；同步桥接不会被调用。' : '未连接到 KernelSU' };
+  await frame();
+  return spawnSh(cmd, timeout);
+}
+
+const q = v => "'" + String(v).replace(/'/g, "'\\''") + "'";
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const lastLine = r => ((r.stderr || r.stdout || '').trim().split('\n').pop() || '未知错误').replace(/^❌\s*/, '');
+function toast(msg) {
+  try { if (hasKsu && ksu.toast) return ksu.toast(String(msg)); } catch (e) {}
+  const t = $('toast'); t.textContent = msg; t.classList.add('show');
+  clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), 2200);
+}
+function busy(btn, on, label) {
+  if (!btn) return;
+  if (on) { if (btn._h == null) btn._h = btn.innerHTML; btn.disabled = true; btn.innerHTML = '<span class="spin"></span>' + (label || ''); }
+  else { btn.disabled = false; if (btn._h != null) { btn.innerHTML = btn._h; btn._h = null; } }
+}
+function fmtUp(s) {
+  s = +s || 0; if (!s) return '—';
+  const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+  if (d) return d + '<small>天</small> ' + h + '<small>小时</small>';
+  if (h) return h + '<small>小时</small> ' + m + '<small>分</small>';
+  return Math.max(m, 1) + '<small>分钟</small>';
+}
+const verGt = (a, b) => {
+  const sp = v => { v = String(v).replace(/^v/i, '').split('+')[0]; const i = v.indexOf('-'); return [i < 0 ? v : v.slice(0, i), i < 0 ? '' : v.slice(i + 1)]; };
+  const [ca, pa] = sp(a), [cb, pb] = sp(b);
+  const x = ca.split('.'), y = cb.split('.');
+  for (let i = 0; i < Math.max(x.length, y.length); i++) { const u = parseInt(x[i]) || 0, w = parseInt(y[i]) || 0; if (u !== w) return u > w; }
+  if (pa === pb) return false; if (!pa) return true; if (!pb) return false;
+  const m = pa.split('.'), n = pb.split('.');
+  for (let i = 0; i < Math.max(m.length, n.length); i++) {
+    if (i >= m.length) return false; if (i >= n.length) return true;
+    const u = m[i], w = n[i], un = /^\d+$/.test(u), wn = /^\d+$/.test(w);
+    if (un && wn) { if (+u !== +w) return +u > +w; continue; }
+    if (un) return false; if (wn) return true; if (u !== w) return u > w;
+  }
+  return false;
+};
+const isPre = v => /-/.test(String(v || '').replace(/^v/i, ''));
+
+/* 「重启后生效」提示：记下保存时间与当时 PID；网关重启后（PID 变化或运行时长更短）自动消失 */
+function markRestart() {
+  store.set('a2a.pendingSince', String(Date.now()));
+  store.set('a2a.pendingPid', S && S.pid ? String(S.pid) : '');
+  syncRestartBanner();
+}
+function clearRestart() {
+  store.set('a2a.pendingSince', '');
+  store.set('a2a.pendingPid', '');
+  syncRestartBanner();
+}
+function syncRestartBanner() {
+  const since = +(store.get('a2a.pendingSince') || 0);
+  const sincePid = store.get('a2a.pendingPid') || '';
+  let localShow = !!since && !!S && S.running && S.healthy;
+  if (localShow && sincePid && S.pid && String(S.pid) !== sincePid) {
+    store.set('a2a.pendingSince', ''); store.set('a2a.pendingPid', ''); localShow = false;
+  }
+  if (localShow && (+S.uptime || 0) * 1000 < Date.now() - since - 3000) {
+    store.set('a2a.pendingSince', ''); store.set('a2a.pendingPid', ''); localShow = false;
+  }
+  if (S && !S.running && since) {
+    store.set('a2a.pendingSince', ''); store.set('a2a.pendingPid', '');
+  }
+  const listenerPending = !!(S && S.running && listenerState(S).pendingRestart === true);
+  const show = localShow || listenerPending;
+  const message = listenerPending ? '监听地址设置尚未应用；当前仍使用运行中地址' : '设置已保存，重启网关后生效';
+  $('restartText').textContent = message; $('restartText2').textContent = message;
+  $('restartBanner').hidden = !show; $('restartBanner2').hidden = !show;
+}
+
+/* ── 底部对话框 ────────────────────────────────────────────── */
+function sheet(html) {
+  const previousFocus = document.activeElement;
+  const hiddenSiblings = [...document.body.children]
+    .filter(el => !el.classList.contains('mask') && !el.classList.contains('dlg') && !el.classList.contains('pop') && !el.classList.contains('toast'))
+    .map(el => ({ el, inert: el.inert, ariaHidden: el.getAttribute('aria-hidden') }));
+  hiddenSiblings.forEach(({ el }) => { el.inert = true; el.setAttribute('aria-hidden', 'true'); });
+  const mask = document.createElement('div'); mask.className = 'mask'; mask.setAttribute('aria-hidden', 'true');
+  const d = document.createElement('div'); d.className = 'dlg'; d.setAttribute('role', 'dialog'); d.setAttribute('aria-modal', 'true'); d.setAttribute('tabindex', '-1'); d.innerHTML = html;
+  document.body.append(mask, d);
+  requestAnimationFrame(() => { mask.classList.add('show'); d.classList.add('show'); });
+  let closed = false;
+  return { mask, d, close() {
+    if (closed) return; closed = true;
+    mask.classList.remove('show'); d.classList.remove('show');
+    hiddenSiblings.forEach(({ el, inert, ariaHidden }) => {
+      el.inert = inert;
+      if (ariaHidden === null) el.removeAttribute('aria-hidden'); else el.setAttribute('aria-hidden', ariaHidden);
+    });
+    setTimeout(() => { mask.remove(); d.remove(); if (previousFocus && previousFocus.focus) previousFocus.focus(); }, 320);
+  } };
+}
+function dialog({ title, summary, left, input, buttons = [{ text: '取消' }, { text: '确定', pri: true }] }) {
+  return new Promise(resolve => {
+    const s = sheet('<div class="dt"></div>' + (summary ? '<div class="ds' + (left ? ' left' : '') + '"></div>' : '') +
+      (input ? '<input class="field" autocomplete="off" spellcheck="false"><div class="ferr"></div>' : '') + '<div class="btns"></div>');
+    const d = s.d;
+    const titleId = 'dialog-title-' + (++seq); d.querySelector('.dt').id = titleId; d.setAttribute('aria-labelledby', titleId);
+    d.querySelector('.dt').textContent = title;
+    if (summary) d.querySelector('.ds').textContent = summary;
+    let f = null;
+    if (input) {
+      f = d.querySelector('.field'); f.value = input.value || ''; f.placeholder = input.placeholder || '';
+      if (input.type === 'number') { f.inputMode = 'numeric'; f.pattern = '[0-9]*'; }
+      if (input.type === 'url') f.inputMode = 'url';
+      f.setAttribute('aria-label', input.label || title); f.setAttribute('aria-describedby', 'dialog-error-' + seq);
+      d.querySelector('.ferr').id = 'dialog-error-' + seq;
+      setTimeout(() => f.focus(), 300);
+    }
+    const close = v => { s.close(); resolve(v); };
+    buttons.forEach((b, i) => {
+      const el = document.createElement('button');
+      el.type = 'button';
+      el.className = 'btn' + (b.pri ? ' pri' : '') + (b.danger ? ' danger' : ''); el.textContent = b.text;
+      el.onclick = () => {
+        if (i > 0 && input && input.validate) {
+          const msg = input.validate(f.value.trim());
+          if (msg !== true) { d.querySelector('.ferr').textContent = msg; f.focus(); return; }
+        }
+        close({ index: i, value: f ? f.value.trim() : undefined });
+      };
+      d.querySelector('.btns').appendChild(el);
+    });
+    s.mask.onclick = () => close({ index: 0 });
+    const firstButton = d.querySelector('.btns .btn'); if (!f && firstButton) firstButton.focus();
+    d.addEventListener('keydown', e => {
+      if (e.key === 'Escape') { e.preventDefault(); close({ index: 0 }); return; }
+      if (e.key === 'Tab') { const els = [...d.querySelectorAll('button:not(:disabled),input:not(:disabled)')]; if (!els.length) { e.preventDefault(); d.focus(); return; } const first = els[0], last = els[els.length - 1]; if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); } else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); } }
+    });
+    if (f) f.addEventListener('keydown', e => { if (e.key === 'Enter') d.querySelectorAll('.btns .btn')[buttons.length - 1].click(); });
+  });
+}
+
+/* ── 下拉选择 ─────────────────────────────────────────────── */
+function dropdown(anchor, opts, current) {
+  return new Promise(resolve => {
+    const previousFocus = document.activeElement;
+    const mask = document.createElement('div'); mask.className = 'mask'; mask.style.background = 'transparent'; mask.setAttribute('aria-hidden', 'true');
+    const p = document.createElement('div'); p.className = 'pop'; p.setAttribute('role', 'listbox'); p.tabIndex = -1;
+    const optEls = [];
+    opts.forEach(([v, label]) => {
+      const o = document.createElement('div'); o.className = 'opt' + (v === current ? ' sel' : '');
+      o.setAttribute('role', 'option'); o.setAttribute('aria-selected', String(v === current)); o.tabIndex = -1;
+      const sp = document.createElement('span'); sp.textContent = label; o.appendChild(sp);
+      if (v === current) o.insertAdjacentHTML('beforeend', '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">' + ICONS.check + '</svg>');
+      o.onclick = () => close(v);
+      optEls.push(o);
+      p.appendChild(o);
+    });
+    let closed = false;
+    const onKey = e => {
+      if (!optEls.length) return;
+      const idx = optEls.indexOf(document.activeElement);
+      if (e.key === 'Escape' || e.key === 'Tab') { e.preventDefault(); close(null); }
+      else if (e.key === 'ArrowDown') { e.preventDefault(); optEls[(idx + 1 + optEls.length) % optEls.length].focus(); }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); optEls[(idx - 1 + optEls.length) % optEls.length].focus(); }
+      else if (e.key === 'Home') { e.preventDefault(); optEls[0].focus(); }
+      else if (e.key === 'End') { e.preventDefault(); optEls[optEls.length - 1].focus(); }
+      else if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); if (idx >= 0) optEls[idx].click(); }
+    };
+    const close = v => {
+      if (closed) return; closed = true;
+      p.removeEventListener('keydown', onKey);
+      anchor.setAttribute('aria-expanded', 'false');
+      p.classList.remove('show');
+      setTimeout(() => { p.remove(); mask.remove(); if (previousFocus && previousFocus.focus) previousFocus.focus(); }, 180);
+      resolve(v);
+    };
+    p.addEventListener('keydown', onKey);
+    mask.onclick = () => close(null);
+    anchor.setAttribute('aria-expanded', 'true');
+    document.body.append(mask, p);
+    const r = anchor.getBoundingClientRect(), ph = p.offsetHeight, vh = window.innerHeight;
+    p.style.right = Math.max(12, window.innerWidth - r.right + 16) + 'px';
+    let top = r.top + 8;
+    if (top + ph > vh - 90) { top = Math.max(12, r.bottom - ph - 8); p.style.transformOrigin = 'bottom right'; }
+    p.style.top = top + 'px';
+    const sel = p.querySelector('.sel') || optEls[0];
+    if (sel) { p.scrollTop = sel.offsetTop - 60; }
+    requestAnimationFrame(() => { p.classList.add('show'); if (sel) sel.focus(); });
+  });
+}
+
+/* ── 后台长任务（启动 / 停止 / 重启 / 更新 / 回滚 / 检查更新 / 自检） ─────────────
+   命令在手机后台独立运行，页面每秒取一次进度；关掉管理页任务也会继续，再打开时自动接上。 */
+const OP_TITLES = { start: '正在启动网关', stop: '正在停止网关', restart: '正在重启网关', update: '正在更新内核',
+  rollback: '正在回滚内核', 'check-update': '正在检查更新', doctor: '正在环境自检', 'probe-root': '正在检查隔离运行环境' };
+async function pollOp() {
+  const r = await sh(CTL + ' uiop poll 120', 12000);
+  const lines = (r.stdout || '').split('\n');
+  const st = (lines[0] || '').trim().match(/^(RUNNING|LOST|NONE|DONE ([0-9]+))$/);
+  if (r.errno !== 0 || !st) return { state: 'UNAVAILABLE', out: r.errno !== 0 ? lastLine(r) : '后台任务状态无效' };
+  return { state: st[2] == null ? st[1] : 'DONE', rc: st[2] == null ? null : +st[2], cmd: (lines[1] || '').trim(), secs: +lines[2] || 0, out: lines.slice(3).join('\n').trim() };
+}
+// opts: { title, live: 显示进度输出, quiet: 不弹进度框（自己处理输出）, onOutput(text) }
+async function runOp(args, opts = {}) {
+  if (opActive) { toast('还有操作在进行中，请稍候'); return null; }
+  opActive = true;
+  const name = args.split(' ')[0];
+  const title = opts.title || OP_TITLES[name] || '正在处理';
+  let ui = null;
+  if (!opts.quiet) {
+    ui = sheet('<div class="prog"><div class="ring"></div><div><div class="pt"></div><div class="ps">请稍候…</div></div></div><pre class="plog"></pre>');
+    ui.d.querySelector('.pt').textContent = title;
+    ui.d.addEventListener('keydown', e => { if (e.key === 'Tab') { e.preventDefault(); ui.d.focus(); } });
+    ui.d.focus();
+  }
+  try {
+    const st = await sh(CTL + ' uiop start ' + args, 20000);
+    if (st.errno === 3 || /^BUSY\b/.test(st.stdout)) {
+      return { rc: null, out: '已有后台任务在运行，本次操作未开始。请任务完成后重试。' };
+    }
+    if (st.errno !== 0 || st.stdout.trim() !== 'STARTED') {
+      // 没能启动：和 BUSY 一样按「未开始」（rc null）返回，由调用方把原因告诉用户
+      return { rc: null, out: (st.stdout + '\n' + st.stderr).trim() || '无法启动后台任务' };
+    }
+    const res = await followOp(ui, opts, name);
+    // 等清除完成再放开 opActive，免得紧接着的新任务和清除抢跑
+    if (res && res.rc !== -2 && res.rc !== null) await sh(CTL + ' uiop clear', 10000).catch(() => {});
+    return res;
+  } finally {
+    if (ui) ui.close();
+    opActive = false;
+    refresh();
+  }
+}
+async function followOp(ui, opts = {}, name) {
+  const t0 = Date.now();
+  let fails = 0;   // 连续读不到进度的次数：偶发失败每 2 秒重试一次，连续重试 5 次仍失败才放弃
+  for (;;) {
+    await new Promise(r => setTimeout(r, fails ? 2000 : 900));
+    const p = await pollOp();
+    if (p.state === 'UNAVAILABLE') {
+      if (++fails > 5) return { rc: -2, out: '无法读取后台任务：' + p.out + '。任务可能仍在运行。' };
+      if (ui) ui.d.querySelector('.ps').textContent = '暂时读不到进度，正在重试（' + fails + '/5）…';
+      continue;
+    }
+    fails = 0;
+    if (p.cmd && name && p.cmd.split(' ')[0] !== name) return { rc: -3, out: '后台任务已切换，无法确认本次结果。' };
+    if (ui) {
+      ui.d.querySelector('.ps').textContent = '已用 ' + p.secs + ' 秒' + (p.secs > 20 ? '，离开本页后任务也会继续' : '');
+      if (opts.live) { const pl = ui.d.querySelector('.plog'); pl.textContent = p.out; pl.scrollTop = pl.scrollHeight; }
+      if (p.cmd && !opts.title) ui.d.querySelector('.pt').textContent = OP_TITLES[p.cmd.split(' ')[0]] || '正在处理';
+    }
+    if (opts.onOutput) opts.onOutput(p.out);
+    if (p.state === 'DONE') return { rc: p.rc, out: p.out };
+    if (p.state === 'LOST') return { rc: -3, out: p.out || '后台任务意外退出' };
+    if (p.state === 'NONE') return { rc: -3, out: '没有找到后台任务' };
+    if (Date.now() - t0 > 20 * 60 * 1000) return { rc: -2, out: p.out + '\n（页面等待超时，任务可能仍在后台运行）' };
+  }
+}
+// rc null：任务没有启动（已有任务在运行，或调不起控制脚本），把原因告诉用户
+function opNotStarted(r) {
+  if (!r || r.rc !== null) return false;
+  toast(r.out || '操作没有开始，请稍后重试');
+  return true;
+}
+// rc -2（读不到进度、页面等待超时）和 -3（任务丢失或被替换）：页面没拿到结果，不等于失败
+function opUnconfirmed(name, r, resumed = false) {
+  if (!r || (r.rc !== -2 && r.rc !== -3)) return false;
+  const msg = (resumed ? '无法确认上次操作的结果' : '无法确认操作结果') + '，请稍后刷新状态或查看日志';
+  if (name === 'update' || name === 'check-update' || name === 'rollback') showOut(r.out, name !== 'check-update' || !resumed);   // 接续的检查结果和 finishCheck 一样不自动展开
+  if (name === 'update' || name === 'check-update') updateFeedback(msg, true); else toast(msg);
+  return true;
+}
+function finishOpResult(name, r, resumed = false) {
+  if (!r) return;
+  if (name === 'check-update') { finishCheck(r, resumed); return; }
+  if (opUnconfirmed(name, r, resumed)) return;
+  if (name === 'update') {
+    if (r.rc === null) { updateFeedback(r.out, true); return; }
+    showOut(r.out, r.rc !== 0);
+    updateFeedback(r.rc === 0 ? (resumed ? '上次更新操作已完成，请核对当前内核。' : '更新操作已完成，请核对当前内核。') : (resumed ? '上次未安装更新，请查看下方详情。' : '未安装更新，请查看下方详情。'), r.rc !== 0);
+    return;
+  }
+  if (name === 'rollback') {
+    showOut(r.out, r.rc !== 0);
+    toast(r.rc === 0 ? (resumed ? '上次已回滚' : '已回滚') : (resumed ? '上次回滚没有完成，请查看输出' : '回滚没有完成，请查看输出'));
+    return;
+  }
+  if (name === 'start' || name === 'restart') {
+    if (r.rc === 0) clearRestart();
+    toast(r.rc === 0 ? (resumed ? (name === 'start' ? '上次已启动' : '上次已重启') : (name === 'start' ? '已启动' : '已重启')) : (resumed ? '上次操作没有完成' : '操作没有完成'));
+    return;
+  }
+  if (name === 'stop') {
+    toast(r.rc === 0 ? (resumed ? '上次已停止' : '已停止') : (resumed ? '上次停止没有完成' : '停止没有完成'));
+    return;
+  }
+  toast(r.rc === 0 ? '操作已完成' : '操作没有完成');
+}
+// 页面打开或回到前台时，如果上次的后台任务还在跑或刚结束，接着显示它的进度或结果
+let resuming = false;
+async function resumeOp() {
+  if (opActive || resuming) return;
+  resuming = true;   // 同一时间只查一次，免得两次接续重复报告同一个结果
+  let p;
+  try { p = await pollOp(); } finally { resuming = false; }
+  if (opActive || (p.state !== 'RUNNING' && p.state !== 'DONE' && p.state !== 'LOST')) return;
+  const name = p.cmd.split(' ')[0];
+  if (p.state !== 'RUNNING') {
+    opActive = true;   // 清除完成前占住，免得新任务的启动和清除抢跑
+    try {
+      finishOpResult(name, { rc: p.state === 'DONE' ? p.rc : -3, out: p.out }, true);
+      await sh(CTL + ' uiop clear', 10000).catch(() => {});
+    } finally { opActive = false; }
+    return;
+  }
+  opActive = true;
+  const ui = sheet('<div class="prog"><div class="ring"></div><div><div class="pt"></div><div class="ps">请稍候…</div></div></div><pre class="plog"></pre>');
+  ui.d.querySelector('.pt').textContent = OP_TITLES[name] || '正在处理';
+  ui.d.addEventListener('keydown', e => { if (e.key === 'Tab') { e.preventDefault(); ui.d.focus(); } });
+  ui.d.focus();
+  try {
+    const r = await followOp(ui, { live: /^(update|rollback)$/.test(name) }, name);
+    finishOpResult(name, r, true);
+    if (r && r.rc !== -2 && r.rc !== null) await sh(CTL + ' uiop clear', 10000).catch(() => {});
+  } finally { ui.close(); opActive = false; refresh(); }
+}
+
+/* ── 状态读取与渲染 ───────────────────────────────────────── */
+let statusUpdatedAt = 0;
+function listenerState(s) {
+  const state = s || {};
+  const has = key => Object.prototype.hasOwnProperty.call(state, key) && state[key] != null && state[key] !== '';
+  const formatHost = value => {
+    const raw = String(value || '127.0.0.1');
+    return raw.includes(':') && !raw.startsWith('[') ? '[' + raw + ']' : raw;
+  };
+  const apiHost = has('live_url_host') ? state.live_url_host : (has('url_host') ? state.url_host : '127.0.0.1');
+  const panelHost = has('live_url_host') ? state.live_url_host : (has('probe_host') ? state.probe_host : '127.0.0.1');
+  const apiPort = has('live_port') ? state.live_port : (has('port') ? state.port : 3065);
+  const panelPort = has('live_panel_port') ? state.live_panel_port : (has('panel_port') ? state.panel_port : apiPort);
+  return {
+    apiHost: formatHost(apiHost), panelHost: formatHost(panelHost), apiPort, panelPort,
+    lan: has('live_lan') ? !!state.live_lan : !!state.lan,
+    pendingRestart: has('pending_restart') ? !!state.pending_restart : null
+  };
+}
+let refreshQueued = null;
+async function refresh() {
+  // 读取进行中时：不并行再读，也不交回可能过时的这次结果；最多排队一次新的读取，调用方等的就是它
+  if (refreshing) {
+    const again = () => { refreshQueued = null; return refresh(); };
+    if (!refreshQueued) refreshQueued = refreshing.then(again, again);
+    return refreshQueued;
+  }
+  refreshing = (async () => {
+    try {
+      const r = await sh(CTL + ' status-json', 8000);
+      let next = null;
+      try { next = JSON.parse(r.stdout.trim().split('\n').pop()); } catch (e) {}
+      if (r.errno === 0 && next) { S = next; statusUpdatedAt = Date.now(); }
+      else if (!S) S = null;
+      render();
+    } finally { refreshing = null; }
+  })();
+  return refreshing;
+}
+
+function modeText(s) {
+  if (!s.running) return '未运行';
+  if (s.mode === 'chroot') return '隔离运行环境';
+  if (s.mode === 'legacy') return '兼容模式';
+  return '启动中…';
+}
+
+function render() {
+  if (!S) {
+    $('staleBanner').hidden = false;
+    $('staleBanner').textContent = ksuPresent && !hasKsu ? '此版本 KernelSU 缺少异步命令支持。点此重试，或升级 KernelSU。' : '状态读取失败，点此重试。';
+    $('heroT').textContent = ksuPresent ? (hasKsu ? '读取状态失败' : '需要更新 KernelSU') : '未连接';
+    $('heroS1').textContent = ksuPresent ? (hasKsu ? '请稍后重试，或查看日志页的环境自检' : '为避免页面卡死，未调用同步命令接口；请更新 KernelSU 管理器') : '请从 KernelSU 管理器进入本页面';
+    $('heroS2').textContent = '';
+    $('hero').className = 'hero bad'; $('heroIcon').innerHTML = ICONS.bad;
+    return;
+  }
+  const s = S;
+  const listener = listenerState(s);
+  const stale = !statusUpdatedAt || Date.now() - statusUpdatedAt > 15000;
+  $('staleBanner').hidden = !stale;
+  $('staleBanner').textContent = stale ? '状态暂时无法刷新，显示的信息可能已过期。点此重试。' : '';
+  $('mver').textContent = s.module_version || '';
+  $('aboutVer').textContent = s.module_version || '—';
+
+  // 状态卡
+  let cls = '', icon = ICONS.stop, t = '已停止', s1 = '内核 v' + s.core_version, s2 = '点击下方「启动」运行网关';
+  if (s.updating) { cls = 'warn'; icon = ICONS.warn; t = '正在更新内核'; s2 = '完成后会自动重启网关'; }
+  else if (s.running && s.healthy) { cls = 'ok'; icon = ICONS.ok; t = '运行中'; s1 += ' · ' + modeText(s); s2 = '接口 http://' + listener.apiHost + ':' + listener.apiPort + '/v1'; }
+  else if (s.running && s.state === 'crashloop') { cls = 'bad'; icon = ICONS.bad; t = '启动失败'; s2 = '正在自动重试，可到日志页查看原因'; }
+  else if (s.running) { cls = 'warn'; icon = ICONS.warn; t = '正在启动'; s2 = '稍等片刻…'; }
+  $('hero').className = 'hero ' + cls; $('heroIcon').innerHTML = icon;
+  $('heroT').textContent = t; $('heroS1').textContent = s1; $('heroS2').textContent = s2;
+
+  $('miniPlg').textContent = s.plugins ? String(s.plugins) : '未安装';
+  $('miniPlgUnit').textContent = s.plugins ? '个' : '';
+  $('miniUp').innerHTML = s.running && s.healthy ? fmtUp(s.uptime) : '<small>' + (s.running ? '启动中' : '未运行') + '</small>';
+  $('legacyBanner').hidden = !(s.running && s.healthy && s.mode === 'legacy');
+  syncRestartBanner();
+
+  $('btnToggle').textContent = s.running ? '停止' : '启动';
+  $('btnToggle').setAttribute('aria-label', s.running ? '停止网关' : '启动网关');
+  $('btnToggle').className = 'btn ' + (s.running ? 'danger' : 'pri');
+  $('btnRestart').disabled = !s.running;
+  $('btnRestart').setAttribute('aria-disabled', String(!s.running));
+
+  $('localUrl').textContent = 'http://' + listener.apiHost + ':' + listener.apiPort + '/v1';
+  const lanOn = !!(listener.lan && s.lan_ip);
+  $('lanItem').hidden = !lanOn;
+  if (lanOn) { const raw = String(s.lan_ip); const host = raw.includes(':') && !raw.startsWith('[') ? '[' + raw + ']' : raw; $('lanUrl').textContent = 'http://' + host + ':' + listener.apiPort + '/v1'; }
+  $('infoMode').textContent = modeText(s);
+  $('infoCore').textContent = 'v' + s.core_version + (isPre(s.core_version) ? '（预发布）' : '');
+  $('infoPid').textContent = s.running && s.pid ? s.pid : '—';
+
+  // 设置
+  [['lan', !!s.lan], ['autostart', !!s.autostart], ['awake', !!s.keep_awake], ['captcha', s.captcha !== '0']].forEach(([k, on]) => {
+    $('sw-' + k).classList.toggle('on', on);
+    const row = $('sw-' + k).closest('[data-sw]'); if (row) row.setAttribute('aria-checked', String(on));
+  });
+  $('v-port').textContent = s.port;
+  $('v-dns').textContent = s.dns || '未设置';
+  const proxy = String(s.http_proxy || '');   // 控制脚本给出的脱敏说明，不是代理地址：原样显示，不当网址解析
+  const proxySet = typeof s.http_proxy_set === 'boolean' ? s.http_proxy_set : !!proxy;
+  $('v-proxy').textContent = proxySet ? (proxy || '已配置（凭据和地址已隐藏）') : '未设置（直连）';
+  $('v-mirror').textContent = s.mirror || '未设置（直连 GitHub）';
+
+  // 更新：显示当前通道的查询结果，不把旧正式版误报为当前内核。
+  const pre = s.channel === 'beta';
+  $('v-channel').textContent = pre ? '包含预发布版' : '仅正式版';
+  $('s-channel').textContent = pre ? '同时接收预发布版，取版本号最高的' : '只接收正式版';
+  $('v-autoupd').textContent = ({ '1': '自动安装', '2': '仅提醒', '0': '关闭' })[s.auto_update] || '仅提醒';
+  $('v-autohour').textContent = hourLabel(+s.auto_update_hour || 0);
+  const hourDis = String(s.auto_update) !== '1';
+  $('hourItem').classList.toggle('disabled', hourDis);
+  $('hourItem').setAttribute('aria-disabled', String(hourDis));
+  $('hourItem').tabIndex = hourDis ? -1 : 0;
+  const known = !!s.core_version && s.core_version !== 'unknown';
+  const newer = !!(s.latest && known && verGt(s.latest, s.core_version));
+  const blocked = newer && s.latest.replace(/^v/, '') === s.blocked;
+  $('updCur').innerHTML = known ? 'v' + esc(s.core_version.replace(/^v/, '')) + (isPre(s.core_version)
+    ? '<span class="badge pre"' + (newer ? ' style="background:rgba(255,255,255,.22);color:#fff"' : '') + '>预发布</span>' : '') : '未识别';
+  let lt = '尚未检查当前通道';
+  if (s.latest) {
+    if (newer) lt = (blocked ? '已跳过 ' : '发现新版本 ') + s.latest + (s.latest_pre ? '（预发布版）' : '');
+    else if (!known) lt = '通道最新：' + s.latest;
+    else if (!pre && isPre(s.core_version)) lt = '正式通道最新 ' + s.latest + ' · 不降级';
+    else lt = '当前通道没有更高版本';
+  }
+  $('updLatest').textContent = lt;
+  const source = ({ 'official-feed': 'Agent2API 官网', 'github-api': 'GitHub API' })[s.latest_source] || '';
+  $('updMeta').textContent = [source, s.latest_checked ? '上次成功检查 ' + s.latest_checked : ''].filter(Boolean).join(' · ');
+  $('updMeta').hidden = !s.latest || !$('updMeta').textContent;
+  $('updHero').className = 'hero ' + (newer && !blocked ? 'ok' : '');
+  $('updDot').classList.toggle('show', newer && !blocked);
+  const canCheck = s.dl_mode === 'curl';
+  $('btnCheck').disabled = !canCheck || checkActive || !!s.updating;
+  $('btnUpdate').disabled = !canCheck || checkActive || !!s.updating || !newer || blocked;
+  $('btnUpdate').textContent = newer && !blocked ? '更新到 ' + s.latest : '安装更新';
+  $('dlWarn').hidden = canCheck;
+  $('dlWarnText').textContent = canCheck ? '' : '本机缺少 /system/bin/curl，模块管理页和 CLI 均无法安全检查或安装内核更新。请在 KernelSU 管理器中安装完整模块 ZIP。';
+  const rbDis = !s.has_previous || !!s.updating;
+  $('rollbackItem').classList.toggle('disabled', rbDis);
+  $('rollbackItem').setAttribute('aria-disabled', String(rbDis));
+  $('rollbackItem').tabIndex = rbDis ? -1 : 0;
+  $('rollbackT').textContent = s.has_previous && s.previous_version ? '回滚到 v' + s.previous_version : '回滚到上一个版本';
+  $('rollbackS').textContent = s.has_previous ? '换回上一个正常运行过的内核' : '暂无可回滚的版本';
+  $('blockedItem').hidden = !s.blocked;
+  $('blockedS').textContent = s.blocked ? 'v' + s.blocked + ' 曾启动失败并被回滚，自动更新会跳过它' : '';
+  $('dbItem').hidden = !s.db_backup;
+  $('dbS').textContent = s.db_backup ? s.db_backup + ' 备份（当前内核首次启动前）' : '';
+}
+const hourLabel = h => String(h).padStart(2, '0') + ':00 ~ ' + String((h + 3) % 24).padStart(2, '0') + ':00';
+
+/* ── 设置项定义 ───────────────────────────────────────────── */
+const SW = {
+  lan: { key: 'AGENT2API_HOST', get: s => !!s.lan, on: '0.0.0.0', off: '127.0.0.1', restart: true,
+    confirmOn: { title: '允许局域网访问？', summary: '开启后，同一局域网内的设备都能访问本机网关。\n请先在管理面板注册管理员，否则别人可能抢先注册。' } },
+  autostart: { key: 'A2A_AUTOSTART', get: s => !!s.autostart, on: '1', off: '0' },
+  awake: { key: 'A2A_KEEP_AWAKE', get: s => !!s.keep_awake, on: '1', off: '0', restart: true },
+  captcha: { key: 'AGENT2API_CAPTCHA_ENABLED', get: s => s.captcha !== '0', on: '1', off: '0', restart: true },
+};
+const INP = {
+  port: { key: 'AGENT2API_PROXY_PORT', title: '端口', summary: '网关与管理面板共用的端口', type: 'number', get: s => s.port, restart: true,
+    normalize: v => String(+v),   // 校验通过后去掉前导 0：03065 → 3065
+    validate: v => (/^\d+$/.test(v) && +v >= 1 && +v <= 65535) || '请输入 1~65535 之间的数字' },
+  dns: { key: 'A2A_DNS', title: '域名解析服务器', summary: '只给网关使用，不影响系统。最多 3 个，用空格分隔；留空则使用内置默认 223.5.5.5 119.29.29.29', get: s => s.dns, restart: true,
+    normalize: v => v.split(/[\s,，]+/).filter(Boolean).slice(0, 3).join(' '),
+    validate: v => {
+      const a = v.split(/[\s,，]+/).filter(Boolean);
+      const isIp = x => {
+        if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(x)) return x.split('.').every(o => +o <= 255);
+        if (!x.includes(':') || !/^[0-9a-fA-F:]+$/.test(x)) return false;
+        try { return !!new URL('http://[' + x + ']/').hostname; } catch { return false; }
+      };
+      return (a.length <= 3 && a.every(isIp)) || '最多填写 3 个有效 IP 地址';
+    } },
+  proxy: { key: 'A2A_HTTP_PROXY', title: '出网代理', summary: '网关访问外网时使用的代理，检查更新也会走它。留空表示直连', type: 'url', placeholder: 'http://127.0.0.1:7890', restart: true,
+    // 状态里只有脱敏说明，不能回填（保存会用说明覆盖真实代理）：输入框留空，输入新地址即替换；已设置时留空保存要先确认清除
+    secret: { isSet: s => typeof s.http_proxy_set === 'boolean' ? s.http_proxy_set : !!s.http_proxy, placeholder: '已设置代理，输入新地址即可替换',
+      clearTitle: '清除出网代理？', clearSummary: '清除后网关直接访问外网，检查更新也不再走代理。' },
+    validate: v => !v || /^(https?|socks5h?):\/\/\S+$/.test(v) || '格式：http(s):// 或 socks5(h)://地址:端口' },
+  mirror: { key: 'A2A_UPDATE_MIRROR', title: '下载加速', summary: '只用于下载内核，不影响检查更新或 GitHub SHA-256 校验。留空表示直连。', type: 'url', placeholder: 'https://example.com/', get: s => s.mirror,
+    validate: v => !v || /^https:\/\/[^\s?#@]+\/$/.test(v) || '需以 https:// 开头、以 / 结尾，且不能含 ?/#/@' },
+};
+const DD = {
+  channel: { key: 'A2A_UPDATE_CHANNEL', get: s => s.channel || 'stable', opts: [['stable', '仅正式版'], ['beta', '包含预发布版']],
+    confirm: v => v === 'beta' && { title: '接收预发布版？', summary: '预发布版功能更新、但可能不稳定。\n开着自动安装时，预发布版也会被自动装上；新版本起不来会自动回滚（连同数据库）。' },
+    after: () => doCheck(true) },
+  autoupd: { key: 'A2A_AUTO_UPDATE', get: s => String(s.auto_update || '2'), opts: [['1', '自动安装'], ['2', '仅提醒'], ['0', '关闭']] },
+  autohour: { key: 'A2A_AUTO_UPDATE_HOUR', get: s => String(+s.auto_update_hour || 0), opts: Array.from({ length: 24 }, (_, h) => [String(h), hourLabel(h)]) },
+};
+
+async function setKey(key, val, restart) {
+  const r = await sh(CTL + ' set ' + key + ' ' + q(val), 15000);
+  if (r.errno !== 0) { toast('保存失败：' + lastLine(r)); return false; }
+  const live = restart && S && S.running;
+  if (live) markRestart();
+  toast(live ? '已保存，重启网关后生效' : '已保存');
+  await refresh();
+  return true;
+}
+
+document.querySelectorAll('[data-sw]').forEach(el => el.onclick = async () => {
+  if (!S || el._busy) return;
+  const c = SW[el.dataset.sw], cur = c.get(S), next = !cur;
+  if (next && c.confirmOn) {
+    const r = await dialog({ title: c.confirmOn.title, summary: c.confirmOn.summary, buttons: [{ text: '取消' }, { text: '开启', pri: true }] });
+    if (r.index !== 1) return;
+  }
+  el._busy = true;
+  const sw = el.querySelector('.sw'); sw.classList.toggle('on', next); el.setAttribute('aria-checked', String(next));
+  let ok;
+  if (el.dataset.sw === 'lan') {
+    const r = await runOp('lan ' + (next ? 'on' : 'off'), { title: next ? '正在开启局域网访问' : '正在关闭局域网访问' });
+    ok = !!r && r.rc === 0;
+    if (r && !ok && !opUnconfirmed('lan', r)) toast(lastLine({ stdout: r.out }));   // 进度框已关闭：把控制脚本给出的失败原因告诉用户
+  } else ok = await setKey(c.key, next ? c.on : c.off, c.restart);
+  if (!ok) { sw.classList.toggle('on', cur); el.setAttribute('aria-checked', String(cur)); }
+  el._busy = false;
+});
+document.querySelectorAll('[data-inp]').forEach(el => el.onclick = async () => {
+  if (!S) return;
+  const c = INP[el.dataset.inp], sec = c.secret, isSet = !!(sec && sec.isSet(S));
+  const r = await dialog({ title: c.title, summary: c.summary,
+    input: { value: sec ? '' : c.get(S) || '', placeholder: isSet ? sec.placeholder : c.placeholder, type: c.type, validate: c.validate },
+    buttons: [{ text: '取消' }, { text: '保存', pri: true }] });
+  if (r.index !== 1) return;
+  let v = r.value; if (c.normalize) v = c.normalize(v);
+  if (sec) {   // 不回显的设置：留空时，原来没设置就是没有改动，已设置就是清除（先确认）
+    if (!v && !isSet) return toast('没有改动');
+    if (!v) {
+      const cf = await dialog({ title: sec.clearTitle, summary: sec.clearSummary, buttons: [{ text: '取消' }, { text: '清除', danger: true }] });
+      if (cf.index !== 1) return;
+    }
+  } else if (v === String(c.get(S) || '')) return toast('没有改动');
+  await setKey(c.key, v, c.restart);
+});
+document.querySelectorAll('[data-dd]').forEach(el => el.onclick = async () => {
+  if (!S || el.classList.contains('disabled')) return;
+  const c = DD[el.dataset.dd], cur = c.get(S);
+  const v = await dropdown(el, c.opts, cur);
+  if (v == null || v === cur) return;
+  const cf = c.confirm && c.confirm(v);
+  if (cf) { const r = await dialog({ title: cf.title, summary: cf.summary, buttons: [{ text: '取消' }, { text: '确定', pri: true }] }); if (r.index !== 1) return; }
+  if (await setKey(c.key, v, c.restart) && c.after) c.after();
+});
+
+/* ── 主页操作 ─────────────────────────────────────────────── */
+async function doRestart() {
+  const r = await runOp('restart');
+  if (!r || opNotStarted(r) || opUnconfirmed('restart', r)) return;
+  if (r.rc === 0) { clearRestart(); toast('已重启'); }
+  else { toast('重启没有成功，正在打开日志'); go('logs', 'gw'); }
+}
+$('btnToggle').onclick = async () => {
+  if (!S) return;
+  const stopping = S.running;
+  if (stopping) {
+    const r = await dialog({ title: '停止网关？', summary: '停止后，依赖本机网关的客户端会无法使用。', buttons: [{ text: '取消' }, { text: '停止', danger: true }] });
+    if (r.index !== 1) return;
+  }
+  const r = await runOp(stopping ? 'stop' : 'start');
+  if (!r || opNotStarted(r) || opUnconfirmed(stopping ? 'stop' : 'start', r)) return;
+  if (r.rc === 0) { if (!stopping) clearRestart(); toast(stopping ? '已停止' : '已启动'); }
+  else { toast(stopping ? '停止没有成功' : '启动没有成功，正在打开日志'); if (!stopping) go('logs', 'gw'); }
+};
+$('btnRestart').onclick = () => doRestart();
+document.querySelectorAll('[data-act="restart"]').forEach(b => b.onclick = () => doRestart());
+
+async function copyText(text) {
+  let ok = false;
+  try {
+    const t = document.createElement('textarea'); t.value = text; t.setAttribute('readonly', '');
+    t.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0'; document.body.appendChild(t);
+    t.select(); t.setSelectionRange(0, text.length); ok = document.execCommand('copy'); t.remove();
+  } catch (e) {}
+  if (!ok && navigator.clipboard && navigator.clipboard.writeText) {
+    try { await Promise.race([navigator.clipboard.writeText(text), new Promise((_, j) => setTimeout(() => j(new Error('timeout')), 1500))]); ok = true; } catch (e) {}
+  }
+  return ok;
+}
+async function openUrl(url) {
+  toast('正在打开浏览器…');
+  let r = await sh('am start -a android.intent.action.VIEW -d ' + q(url) + ' 2>&1', 15000);
+  if (r.errno !== 0 || /Error|Exception/.test(r.stdout)) r = await sh('am start --user 0 -a android.intent.action.VIEW -d ' + q(url) + ' 2>&1', 15000);
+  if (r.errno !== 0 || /Error|Exception/.test(r.stdout)) {
+    const ok = await copyText(url);
+    dialog({ title: '没能打开浏览器', summary: (ok ? '地址已复制，请手动粘贴到浏览器：\n' : '请手动在浏览器打开：\n') + url, buttons: [{ text: '知道了', pri: true }] });
+  }
+}
+document.querySelectorAll('[data-open]').forEach(el => el.onclick = () => {
+  const listener = listenerState(S);
+  openUrl('http://' + listener.panelHost + ':' + listener.panelPort + el.dataset.open);
+});
+document.querySelectorAll('[data-url]').forEach(el => el.onclick = () => openUrl(el.dataset.url));
+document.querySelectorAll('[data-copy]').forEach(el => el.onclick = async () => {
+  const sel = window.getSelection && window.getSelection();
+  if (sel && sel.type === 'Range' && sel.toString().trim()) return;
+  toast(await copyText($(el.dataset.copy).textContent) ? '已复制' : '复制失败，请长按地址手动复制');
+});
+function makeInteractive(el, role = 'button') {
+  el.setAttribute('role', role);
+  if (!el.hasAttribute('tabindex')) el.tabIndex = el.classList.contains('disabled') ? -1 : 0;
+  el.addEventListener('keydown', e => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      if (el.getAttribute('aria-disabled') !== 'true' && !el.classList.contains('disabled')) el.click();
+    }
+  });
+}
+document.querySelectorAll('[data-open],[data-copy],[data-url],[data-inp],#guideItem,#uninstallItem,#rollbackItem').forEach(el => makeInteractive(el, 'button'));
+document.querySelectorAll('[data-sw]').forEach(el => { makeInteractive(el, 'switch'); el.setAttribute('aria-checked', 'false'); });
+document.querySelectorAll('[data-dd]').forEach(el => { makeInteractive(el, 'button'); el.setAttribute('aria-haspopup', 'listbox'); el.setAttribute('aria-expanded', 'false'); });
+$('plgCard').onclick = () => dialog({ title: '插件', left: true,
+  summary: S && S.plugins ? '已安装 ' + S.plugins + ' 个插件。安装、更新和启停都在管理面板的「插件」页里操作。'
+    : '还没有安装插件。网关启动后会按面板里的设置自动安装官方插件（需要能访问 GitHub），也可以在管理面板的「插件」页手动安装。\n刚启动时显示「未安装」是正常的，稍等几分钟再看。',
+  buttons: [{ text: '关闭' }, { text: '打开管理面板', pri: true }] }).then(r => { if (r.index === 1) document.querySelector('[data-open="/"]').click(); });
+$('guideItem').onclick = () => {
+  const listener = listenerState(S);
+  return dialog({ title: '首次使用指引', left: true,
+    summary: '① 点「打开管理面板」，注册管理员账号（越早越好，注册前本机任何应用都能打开注册页）。\n② 在面板的「网关 Key」页创建一个密钥。建好密钥前，接口会拒绝所有请求，这是正常的。\n③ 添加提供商和账号（官方插件会自动安装）。\n④ 在 AI 客户端里，接口地址填 http://' + listener.apiHost + ':' + listener.apiPort + '/v1，密钥填刚才创建的那个。',
+    buttons: [{ text: '知道了', pri: true }] });
+};
+$('uninstallItem').onclick = () => dialog({ title: '卸载说明', left: true,
+  summary: '在 KernelSU 管理器里删除本模块即可，网关会立刻停止。\n账号、网关密钥、插件和请求记录都保存在 /data/adb/agent2api，默认会保留，重装后原样恢复。\n如果想连数据一起删除，请在卸载前用终端执行：\nsu -c touch /data/adb/agent2api/.purge-on-uninstall',
+  buttons: [{ text: '知道了', pri: true }] });
+
+/* ── 更新页操作 ───────────────────────────────────────────── */
+let checkActive = false;
+function showOut(text, open = false) {
+  $('updOutCard').hidden = false; $('updOutCard').open = open;
+  $('updOut').textContent = text || '（没有输出）';
+}
+function updateFeedback(text, warn = false) {
+  const el = $('updResult'); el.hidden = false; el.classList.toggle('warn', warn);
+  $('updResultText').textContent = text;
+}
+function finishCheck(r, resumed = false) {
+  if (!r) return;
+  const prefix = resumed ? '上次' : '';
+  if (r.rc === null) { updateFeedback(r.out, true); return; }
+  if (opUnconfirmed('check-update', r, resumed)) return;
+  showOut(r.out, r.rc !== 0 && !resumed);
+  if (r.rc !== 0) {
+    const why = (r.out.trim().split('\n').pop() || '未取得检查结果').replace(/^❌\s*/, '');
+    updateFeedback(prefix + '检查未完成：' + why + (S && S.latest ? '。版本卡保留上次成功结果。' : ''), true);
+  } else updateFeedback(prefix + '检查完成。已更新当前通道的版本信息。');
+}
+async function doCheck(silent) {
+  if (checkActive || !S || S.dl_mode !== 'curl') return;
+  if (opActive) { updateFeedback('还有操作在进行中，本次检查未开始。', true); return; }
+  checkActive = true;
+  busy($('btnCheck'), true, '检查中'); $('btnUpdate').disabled = true;
+  updateFeedback('正在查询 Agent2API 官网，必要时切换到 GitHub API…');
+  try {
+    const r = await runOp('check-update', { quiet: true });
+    if (!r) { updateFeedback('检查未开始，请稍后重试。', true); return; }
+    await refresh();   // 读取进行中时会排队一次新的读取并等它完成
+    finishCheck(r);
+    if (!silent && r.rc === 0) toast('检查完成');
+  } finally { checkActive = false; busy($('btnCheck'), false); if (S) render(); }
+}
+$('btnCheck').onclick = () => doCheck(false);
+$('btnUpdate').onclick = async () => {
+  if (!S || $('btnUpdate').disabled) return;
+  const target = S.latest;
+  const r = await dialog({ title: '更新到 ' + target + '？',
+    summary: (S.latest_pre ? '这是预发布版，可能不稳定。\n' : '') +
+      '会先向 GitHub 核对该 ARM64 包的 SHA-256，下载校验通过后才切换。网关会短暂重启；如果启动失败，会尝试自动回滚（连同数据库）。',
+    buttons: [{ text: '取消' }, { text: '更新', pri: true }] });
+  if (r.index !== 1 || !S || S.latest !== target || $('btnUpdate').disabled) return;
+  const res = await runOp('update ' + q(target), { live: true });
+  if (!res) return;
+  if (res.rc === null) { updateFeedback(res.out, true); return; }
+  if (opUnconfirmed('update', res)) return;
+  showOut(res.out, res.rc !== 0);
+  updateFeedback(res.rc === 0 ? '更新操作已完成，请核对当前内核。' : '未安装更新，请查看下方详情。', res.rc !== 0);
+};
+$('rollbackItem').onclick = async () => {
+  if (!S || !S.has_previous || S.updating) return;
+  const r = await dialog({ title: '回滚内核？', summary: '换回 v' + S.previous_version + '，当前版本 v' + S.core_version + ' 之后会被自动更新跳过。',
+    buttons: [{ text: '取消' }, { text: '回滚', danger: true }] });
+  if (r.index !== 1) return;
+  let res = await runOp('rollback', { live: true });
+  if (!res || opNotStarted(res)) return;
+  if (res.rc === 2) {
+    const r2 = await dialog({ title: '需要同时恢复数据库', summary: '当前数据库已被新版本升级，旧版本打不开它。\n继续回滚会恢复到更新前的数据库备份，之后新增的账号、密钥和请求记录会丢失。',
+      buttons: [{ text: '取消' }, { text: '仍然回滚', danger: true }] });
+    if (r2.index !== 1) return;
+    res = await runOp('rollback --with-db', { live: true });
+    if (!res || opNotStarted(res)) return;
+  }
+  if (opUnconfirmed('rollback', res)) return;
+  showOut(res.out);
+  toast(res.rc === 0 ? '已回滚' : '回滚没有完成，请查看输出');
+};
+
+/* ── 日志页 ───────────────────────────────────────────────── */
+let logGen = 0;
+const logOps = {};   // 自检 / 隔离检查页签正在跑的那次任务：再次点开同一页签时接着等它，不再启动第二次
+async function loadLog() {
+  const gen = ++logGen, tab = logTab, out = $('logOut'), btn = $('btnLogRefresh');
+  const isOp = tab === 'doctor' || tab === 'probe';
+  out.className = 'out empty'; out.textContent = isOp ? '正在检查，大约需要十几秒…' : '加载中…';
+  busy(btn, true, '');
+  let text = '';
+  if (isOp) {
+    let job = logOps[tab];
+    if (job) { job.gen = gen; if (job.out) { out.className = 'out'; out.textContent = job.out; } }
+    else {
+      job = logOps[tab] = { gen, out: '' };
+      job.run = runOp(tab === 'doctor' ? 'doctor' : 'probe-root', { quiet: true,
+        onOutput: o => { job.out = o; if (job.gen === logGen && o) { out.className = 'out'; out.textContent = o; } } })
+        .finally(() => { delete logOps[tab]; });
+    }
+    const r = await job.run;
+    text = r ? r.out : '还有操作在进行中，请稍后再试';
+  } else {
+    const r = await sh(CTL + (logTab === 'gw' ? ' log 300' : ' supervisor-log 200'), 20000);
+    text = (r.stdout + (r.stderr ? '\n' + r.stderr : '')).trim();
+  }
+  if (gen !== logGen) return;
+  busy(btn, false);
+  out.className = 'out' + (text ? '' : ' empty');
+  out.textContent = text || '（暂无内容）';
+  if (!isOp) out.scrollTop = out.scrollHeight;
+}
+function setLogTab(t) {
+  logTab = t;
+  document.querySelectorAll('.chip').forEach(c => {
+    const on = c.dataset.tab === t;
+    c.classList.toggle('on', on);
+    c.setAttribute('aria-selected', String(on));
+    c.tabIndex = on ? 0 : -1;
+    if (on) c.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  });
+  loadLog();
+}
+document.querySelectorAll('.chip').forEach(c => c.onclick = () => setLogTab(c.dataset.tab));
+$('chips').addEventListener('keydown', e => {
+  const tabs = [...document.querySelectorAll('#chips .chip')];
+  const idx = tabs.indexOf(document.activeElement);
+  if (idx < 0 || !tabs.length) return;
+  let next = -1;
+  if (e.key === 'ArrowRight') next = (idx + 1) % tabs.length;
+  else if (e.key === 'ArrowLeft') next = (idx - 1 + tabs.length) % tabs.length;
+  else if (e.key === 'Home') next = 0;
+  else if (e.key === 'End') next = tabs.length - 1;
+  if (next >= 0) { e.preventDefault(); tabs[next].focus(); setLogTab(tabs[next].dataset.tab); }
+});
+$('btnLogRefresh').onclick = loadLog;
+$('btnLogCopy').onclick = async () => toast(await copyText($('logOut').textContent) ? '已复制' : '复制失败，请长按文字手动复制');
+
+/* ── 页面切换与顶栏 ───────────────────────────────────────── */
+const TITLES = { home: 'Agent2API', settings: '设置', update: '更新', logs: '日志' };
+function go(p, tab) {
+  page = p;
+  document.querySelectorAll('.page').forEach(e => {
+    const show = e.dataset.page === p; e.hidden = !show;
+    if (show) { e.classList.remove('fade'); void e.offsetWidth; e.classList.add('fade'); }
+  });
+  document.querySelectorAll('.nav button').forEach(b => {
+    const on = b.dataset.goto === p;
+    b.classList.toggle('on', on);
+    if (on) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
+  });
+  $('smallTitle').textContent = TITLES[p];
+  window.scrollTo(0, 0); onScroll();
+  if (p === 'logs') { if (tab) setLogTab(tab); else if ($('logOut').classList.contains('empty')) loadLog(); }
+}
+document.querySelectorAll('[data-goto]').forEach(b => b.addEventListener('click', () => go(b.dataset.goto, b.dataset.tab)));
+$('staleBanner').onclick = () => refresh();
+function onScroll() { const c = window.scrollY > 30; $('appbar').classList.toggle('collapsed', c); document.querySelectorAll('.page:not([hidden]) .ltitle').forEach(el => el.classList.toggle('faded', c)); }
+window.addEventListener('scroll', onScroll, { passive: true });
+
+/* ── 启动 ─────────────────────────────────────────────────── */
+if (!hasKsu) {
+  $('noKsu').hidden = false;
+  if (ksuPresent) {
+    $('noKsu').querySelector('.t').textContent = 'KernelSU 版本需要更新';
+    $('noKsu').querySelector('.s').textContent = '当前环境没有异步 shell 接口。为避免同步命令冻结界面，请更新 KernelSU 管理器；本页面不会调用同步 exec。';
+  }
+}
+refresh().then(() => resumeOp());
+// 定时刷新状态：正在跟进后台任务，或上一次读取还没结束时，跳过这一轮
+const tick = () => { if (!opActive && !refreshing) refresh(); };
+let timer = setInterval(tick, 5000);
+document.addEventListener('visibilitychange', () => {
+  clearInterval(timer);
+  if (document.hidden) return;
+  // 回到页面：读一次最新状态（读取进行中时排队等新的一次），再接上可能仍在后台运行的任务
+  if (!opActive) refresh().then(() => resumeOp());
+  timer = setInterval(tick, 5000);
+});
+</script>
+</body>
+</html>
