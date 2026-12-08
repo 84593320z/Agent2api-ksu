@@ -8,16 +8,85 @@ DATA=/data/adb/agent2api
 # mkdir("/") 返回 EINVAL（不是 EEXIST），于是任何绝对路径都会报 "can't create directory '/'"。
 # 这里只对确实不存在的那几级调用普通 mkdir（busybox 不行再试系统 toybox）。
 mkd() {
-  for _mp in "$@"; do
-    _mq=${_mp%/}; _ml=""
-    while [ -n "$_mq" ] && [ ! -d "$_mq" ]; do _ml="$_mq $_ml"; _mn=${_mq%/*}; [ "$_mn" = "$_mq" ] && break; _mq=$_mn; done
-    for _mx in $_ml; do
-      mkdir "$_mx" 2>/dev/null || /system/bin/mkdir "$_mx" 2>/dev/null || [ -d "$_mx" ] \
-        || { echo "无法创建目录：$_mx" >&2; return 1; }
-    done
-  done
-  return 0
+  [ ! -L "$1" ] || return 1
+  [ ! -d "$1" ] || return 0
+  [ ! -e "$1" ] || return 1
+  case "$1" in */*) [ -d "${1%/*}/" ] || mkd "${1%/*}" || return 1 ;; esac
+  mkdir -m 0700 "$1" 2>/dev/null || /system/bin/mkdir -m 0700 "$1" 2>/dev/null || [ -d "$1" ] || return 1
+  [ -d "$1" ] && [ ! -L "$1" ]
 }
+
+# 仅供安装提示：不执行旧/新 ctl，不探测端口，也不向 PID 发信号。取不到完整证据就不提示。
+installed_supervisor_pid() (
+  record=$DATA/run/supervisor.pid
+  [ ! -L "$DATA" ] && [ ! -L "$DATA/run" ] && [ ! -L "$record" ] && [ -f "$record" ] || exit 1
+  [ "$(wc -c < "$record")" -le 69 ] || exit 1  # PID(10) START(20) BOOT(36), 两个空格和 LF
+  IFS=' ' read -r pid start boot extra < "$record" || exit 1
+  case "$pid" in ''|0*|1|*[!0-9]*) exit 1 ;; esac
+  [ "${#pid}" -le 10 ] && [ -z "$extra" ] || exit 1
+  line=$pid
+  if [ -n "$start$boot" ]; then
+    case "$start" in ''|*[!0-9]*) exit 1 ;; esac
+    IFS= read -r current_boot < /proc/sys/kernel/random/boot_id &&
+      [ -n "$boot" ] && [ "$boot" = "$current_boot" ] || exit 1
+    line="$pid $start $boot"
+  fi
+  # 固定这一次 /proc 目录查找；即使 PID 被复用，不跨两次路径查找拼接证据。
+  cd "/proc/$pid" || exit 1
+  # 安装目录可能是 modules_update；只认正式模块里旧守护进程的精确可执行文件和 argv。
+  ctl=/data/adb/modules/agent2api/agent2api-ctl
+  matched=0
+  for shell in sh /system/bin/sh /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox /data/adb/magisk/busybox; do
+    case "$shell" in */busybox) bin=$shell; set -- "$shell" sh ;; *) bin=/system/bin/sh; set -- "$shell" ;; esac
+    # Android 的 ash/mksh 支持 -ef：核对 inode，不把可伪造的 argv[0] 当作程序身份。
+    # shellcheck disable=SC3013
+    [ "$bin" -ef exe ] || continue
+    if printf '%s\0' "$@" "$ctl" _supervise | cmp -s - cmdline; then matched=1; break; fi
+  done
+  [ "$matched" = 1 ] && IFS= read -r info < stat || exit 1
+  case "$info" in "$pid ("*') '*) ;; *) exit 1 ;; esac
+  # comm 可包含空格和右括号。去掉最后的 ') ' 后，pgrp/sid/starttime 分别为第 3/4/20 项。
+  set -f; IFS=' '
+  # shellcheck disable=SC2086
+  set -- ${info##*) }
+  [ "$#" -ge 20 ] && [ "$3:$4" = "$pid:$pid" ] || exit 1
+  case "$1" in R|S|D) ;; *) exit 1 ;; esac
+  case "${20}" in ''|*[!0-9]*) exit 1 ;; esac
+  [ -z "$start" ] || [ "$start" = "${20}" ] || exit 1
+  # 精确回读也排除多行、截断、NUL、非标准空白和已被替换成另一代的记录。
+  printf '%s\n' "$line" | cmp -s - "$record" || exit 1
+  printf '%s\n' "$pid"
+)
+
+# 安装时不能 source ctl / 配置，也不能先运行包内程序。用管理器提供的工具按
+# ctl 的 core_tree_sha 格式核对内核封印；不写入/修复封印。临时文件不在 core 树内。
+verify_bundled_core() (
+  umask 077
+  cd "$MODPATH/core" || exit 1
+  expected=$(cat .core-sha256) || exit 1
+  case "$expected" in ''|*[!0-9a-f]*) exit 1 ;; esac
+  [ "${#expected}" -eq 64 ] || exit 1
+  scratch=$(mktemp -d ../.a2a-hash.XXXXXX) || exit 1
+  trap 'rm -rf "$scratch"' 0
+  trap 'exit 1' HUP INT TERM
+  hash_file() {
+    row=$(sha256sum < "$1") || return 1
+    printf '%s\n' "${row%% *}"
+  }
+  server=$(hash_file agent2api-server) || exit 1
+  version=absent
+  if [ -f VERSION ]; then version=$(hash_file VERSION) || exit 1; fi
+  # 排序的是完整的「哈希  ./相对路径」行（包括两个空格），不是路径。
+  # 不依赖 BusyBox find 的 -exec ... {} +。用 NUL 分隔路径（含空格也不拆分）；
+  # 分步检查枚举、子命令哈希和排序的退出码，不把不完整的清单当作成功。
+  (cd ui && find . -type f -print0) > "$scratch/paths" || exit 1
+  [ -s "$scratch/paths" ] || exit 1
+  (cd ui && xargs -0 sha256sum) < "$scratch/paths" > "$scratch/files" || exit 1
+  printf 'server %s\nversion %s\n' "$server" "$version" > "$scratch/manifest" || exit 1
+  LC_ALL=C sort "$scratch/files" >> "$scratch/manifest" || exit 1
+  actual=$(hash_file "$scratch/manifest") || exit 1
+  [ "$actual" = "$expected" ]
+)
 
 ui_print "*********************************************"
 ui_print "  Agent2API 网关 · Root 模块版"
@@ -31,24 +100,33 @@ FREE=$(df -Pk /data 2>/dev/null | awk 'END{print $4+0}')
 if [ "${FREE:-0}" -gt 0 ] && [ "$FREE" -lt 204800 ]; then
   abort "! /data 空闲不足 200 MB（当前 $((FREE / 1024)) MB）：内核快照、数据库备份和更新都需要空间"
 fi
-if [ -f /data/adb/agent2api/run/supervisor.pid ] && kill -0 "$(cat /data/adb/agent2api/run/supervisor.pid)" 2>/dev/null; then
-  ui_print "- 检测到网关正在运行：它会继续用旧版本，重启手机后切换到新模块"
+if live_pid=$(installed_supervisor_pid 2>/dev/null); then
+  ui_print "- 检测到现有 Agent2API 守护进程（PID $live_pid）；本次安装不会重启它。"
 fi
 
-ui_print "- 设置权限"
-set_perm_recursive "$MODPATH" 0 0 0755 0644
-set_perm_recursive "$MODPATH/runtime/lib" 0 0 0755 0755
-set_perm "$MODPATH/core/agent2api-server" 0 0 0755
-for f in agent2api-ctl service.sh action.sh uninstall.sh libexec/launch.sh; do
-  [ -f "$MODPATH/$f" ] && set_perm "$MODPATH/$f" 0 0 0755
+ui_print "- 核对模块入口和内核内容"
+[ -d "$MODPATH" ] && [ ! -L "$MODPATH" ] || abort "! 无效模块目录"
+BAD=$(find "$MODPATH" ! -type f ! -type d -print) || abort "! 无法检查安装包"
+[ -z "$BAD" ] || abort "! 安装包中存在链接或特殊文件"
+for f in module.prop agent2api-ctl service.sh action.sh uninstall.sh libexec/launch.sh \
+         libexec/db-snapshot.sh libexec/db-transaction.sh libexec/release-json.awk \
+         defaults/agent2api.env webroot/index.html runtime/lib/ld-linux-aarch64.so.1 \
+         core/.core-sha256 core/agent2api-server core/ui/index.html; do
+  [ ! -L "$MODPATH/$f" ] && [ -f "$MODPATH/$f" ] && [ -s "$MODPATH/$f" ] || abort "! 缺少非空普通文件：$f"
 done
-[ -s "$MODPATH/module.prop" ] || abort "! 缺少 module.prop，安装包可能已损坏"
-[ -s "$MODPATH/core/.core-sha256" ] || abort "! 缺少内核完整性校验文件，安装中止"
+verify_bundled_core || abort "! 内核内容校验失败，未加载内核，安装中止"
+
+ui_print "- 设置权限"
+set_perm_recursive "$MODPATH" 0 0 0755 0644 || abort "! 无法设置模块权限"
+set_perm_recursive "$MODPATH/runtime/lib" 0 0 0755 0755 || abort "! 无法设置运行库权限"
+for f in "$MODPATH/core/agent2api-server" "$MODPATH/agent2api-ctl" "$MODPATH/service.sh" \
+         "$MODPATH/action.sh" "$MODPATH/uninstall.sh" "$MODPATH"/libexec/*.sh; do
+  set_perm "$f" 0 0 0755 && [ -x "$f" ] || abort "! 无法设置可执行权限：$f"
+done
 
 ui_print "- 检查 glibc 运行时能否在本机加载内核"
-OUT=$("$MODPATH/runtime/lib/ld-linux-aarch64.so.1" --library-path "$MODPATH/runtime/lib" \
-      --list "$MODPATH/core/agent2api-server" 2>&1)
-if [ $? -ne 0 ] || echo "$OUT" | grep -q "not found"; then
+if ! OUT=$("$MODPATH/runtime/lib/ld-linux-aarch64.so.1" --library-path "$MODPATH/runtime/lib" \
+           --list "$MODPATH/core/agent2api-server" 2>&1) || printf '%s\n' "$OUT" | grep -q "not found"; then
   ui_print "$OUT"
   abort "! glibc 运行时无法加载内核，安装中止"
 fi
@@ -75,29 +153,40 @@ else
 fi
 
 ui_print "- 准备数据目录 $DATA"
-for d in "$DATA" "$DATA/home" "$DATA/logs" "$DATA/run" "$DATA/tmp" "$DATA/etc" "$DATA/core"; do
-  mkd "$d" || abort "! 无法创建 $d"
+mkd "$DATA" || abort "! 无法创建 $DATA"
+chmod 0700 "$DATA" || abort "! 无法保护数据目录 $DATA"
+for d in home logs run tmp etc core; do
+  mkd "$DATA/$d" || abort "! 无法创建 $DATA/$d"
 done
-chmod 0700 "$DATA"
-rm -f "$DATA/run/stop"
-if [ ! -f "$DATA/agent2api.env" ]; then
-  cat > "$DATA/agent2api.env" <<'EOF'
+CFG="$DATA/agent2api.env"
+if [ -e "$CFG" ] || [ -L "$CFG" ]; then
+  [ -f "$CFG" ] && [ ! -L "$CFG" ] || abort "! 用户配置不是普通文件：$CFG"
+  chmod 0600 "$CFG" || abort "! 无法保护已有用户配置"
+  ui_print "  保留已有配置与数据（账号、网关 Key、插件、请求记录不受影响）"
+  ui_print "  若模块自带内核比当前使用的新，下次启动时自动切换"
+else
+  # 先私下写完再发布；ln 不会覆盖并发创建的用户配置。
+  (
+    umask 077
+    tmp_cfg=$(mktemp "$DATA/.agent2api.env.XXXXXX") || exit 1
+    trap 'rm -f "$tmp_cfg"' 0
+    trap 'exit 1' HUP INT TERM
+    cat > "$tmp_cfg" <<'EOF' || exit 1
 # Agent2API 用户配置：这里的同名项覆盖 /data/adb/modules/agent2api/defaults/agent2api.env
 # 可配置项及说明见那个文件。推荐在模块管理页里修改，或用 agent2api-ctl set KEY VALUE。
 EOF
-  chmod 0600 "$DATA/agent2api.env"
+    chmod 0600 "$tmp_cfg" && ln "$tmp_cfg" "$CFG" && [ -f "$CFG" ] && [ ! -L "$CFG" ]
+  ) || abort "! 无法创建或保护用户配置：$CFG"
   ui_print "  已生成用户配置（首次安装）"
-else
-  ui_print "  保留已有配置与数据（账号、网关 Key、插件、请求记录不受影响）"
-  ui_print "  若模块自带内核比当前使用的新，下次启动时自动切换"
 fi
+rm -f "$DATA/run/stop" || abort "! 无法清除停用标记"
 
 ui_print ""
-ui_print "✅ 安装完成，重启后自动在后台运行。"
-ui_print "   面板  http://127.0.0.1:3065/   （手机版 /m）"
-ui_print "   API   http://127.0.0.1:3065/v1"
+ui_print "✅ 安装完成。重启后新模块生效。"
+ui_print "   只有启用开机自启时才会尝试启动网关；未启用时，可在模块 WebUI 手动启动。"
+ui_print "   网关启动后，在模块 WebUI 查看面板和 API 地址；两者的端口可以不同。"
 ui_print ""
 ui_print "   首次使用：打开面板注册管理员 →「网关 Key」页建一把 Key"
-ui_print "   → 客户端 base_url 填上面的 API 地址。"
+ui_print "   → 客户端 base_url 填实际的 API 地址（以 /v1 结尾）。"
 ui_print "   管理及内核更新：在 KernelSU 管理器里点开本模块，进入模块 WebUI。"
 ui_print "   本模块不修改 /system、不挂载任何系统分区、不改 SELinux 策略。"

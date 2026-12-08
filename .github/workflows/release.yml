@@ -1,47 +1,73 @@
-name: Release KSU Module
+name: Verify and package KSU module
 
 on:
+  pull_request:
   push:
-    tags:
-      - 'v*'
+    branches: ['**'] # includes fix/module-recovery-and-webui
+    tags: ['v*']
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   build:
+    if: github.event_name != 'push' || !github.event.deleted
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Verify shell syntax and core integrity
-        run: |
-          sh -n module/agent2api-ctl
-          sh -n module/libexec/launch.sh
-          sh -n module/customize.sh
-          sh -n module/service.sh
-          sh -n module/action.sh
-          sh -n module/uninstall.sh
-          node -e '
-            const fs = require("fs");
-            const html = fs.readFileSync("module/webroot/index.html", "utf8");
-            const m = html.match(/<script>([\s\S]*)<\/script>/);
-            new Function(m[1]);
-          '
-
-      - name: Package module ZIP
-        run: |
-          VER=$(grep '^version=' module/module.prop | cut -d= -f2)
-          ZIP_NAME="agent2api-ksu-v${VER}.zip"
-          (cd module && zip -r9 "../${ZIP_NAME}" .)
-          sha256sum "${ZIP_NAME}" > "${ZIP_NAME}.sha256"
-          echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
-
-      - name: Upload Release Asset
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          files: |
-            ${{ env.ZIP_NAME }}
-            ${{ env.ZIP_NAME }}.sha256
+          persist-credentials: false
+
+      - name: Run Python tests
+        run: python3 -m unittest discover -s tests -p 'test_*.py'
+
+      - name: Run Node tests when present
+        run: |
+          shopt -s nullglob globstar
+          tests=(tests/*.{js,mjs,cjs} tests/*/**/*.test.{js,mjs,cjs})
+          if ((${#tests[@]})); then node --test "${tests[@]}"; else echo 'No Node test files'; fi
+
+      - name: Smoke-test the module WebUI in headless Chrome
+        run: node scripts/webui-smoke.mjs --required
+
+      - name: Verify source, build ZIP and verify packaged bytes
+        run: |
+          args=()
+          if [[ $GITHUB_REF_TYPE == tag ]]; then args=(--tag "$GITHUB_REF_NAME"); fi
+          python3 scripts/verify-module.py --build "$RUNNER_TEMP/module-dist" "${args[@]}"
+
+      - name: Upload verified ZIP and SHA-256
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: verified-module
+          path: ${{ runner.temp }}/module-dist/
+          if-no-files-found: error
+          compression-level: 0
+          # Inherit the repository's normal artifact retention policy.
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      # Consume only this run's verified artifact; do not check out or execute tag code here.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: verified-module
+          path: dist
+      - name: Publish existing, version-matched tag
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          zip="agent2api-ksu-${GITHUB_REF_NAME}.zip"
+          sha256sum -- "$zip" | cmp - "$zip.sha256"
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$GITHUB_REF_NAME" --generate-notes "$zip" "$zip.sha256"

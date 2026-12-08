@@ -1,0 +1,446 @@
+"""Exercise the actual shell functions, not the Android entry point.
+
+No device, real procfs/signal, gateway, network or user DB is used. Import the
+merged controller's paths, functions and exact DB helper source statements, not
+its bootstrap or dispatcher. Process evidence lives in a synthetic proc tree.
+Rollback uses sealed inert cores and private, byte-checked v2 DB images; only
+capacity, clock and durability barriers are simulated.
+"""
+import os
+import re
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+MOD = ROOT / 'module'
+SOURCE = (MOD / 'agent2api-ctl').read_text()
+FUNCTIONS = SOURCE[SOURCE.index('\nDATA=/data/adb/agent2api'):SOURCE.index('\ncase "$1" in\n  start)')]
+FUNCTIONS = re.sub(r'(?<![\w/])/(proc|sys|system/bin|data)/', lambda m: {
+    'proc': '$P/', 'sys': '$D/sys/', 'system/bin': '$D/system/bin/', 'data': '$D/mock-data/'
+}[m[1]], FUNCTIONS)
+PRE = r'''
+umask 077
+# MODDIR is supplied before the ctl's two real dot commands. No payload or
+# launcher in the checkout is ever executed or written to by the fixture.
+SELF=$MODDIR/agent2api-ctl; LIB=$D/inert/lib; LD=$LIB/ld-linux-aarch64.so.1; BUNDLED=$D/inert/core
+A2A_BB=; AGENT2API_HOST=127.0.0.2; AGENT2API_PROXY_PORT=3065; A2A_DB_BACKUP_MAX_MB=1024
+B=abcdef01-2345-6789-abcd-0123456789ab
+trace() { printf '%s\n' "$*" >> "$D/trace"; }
+nope() { trace "FORBIDDEN $*"; exit 91; }
+kill() { trace "signal $*"; }
+sleep() { echo $(( $(cat "$D/clock") + 1000 )) > "$D/clock"; }
+wait() { nope wait; }
+sh() { nope sh; }; setsid() { nope setsid; }; run_detached() { nope detach; }
+escape_cgroup() { nope escape; }; launch_gateway() { nope launch; }; sync_core() { nope sync; }
+write_etc() { nope etc; }; backup_db_for() { nope backup; }; notify() { nope notify; }
+curl() { nope curl; }; wget() { nope wget; }; http_get() { nope http; }; asset_digest() { nope asset; }
+preflight() { :; }; dl_mode() { echo curl; }; bin_version() { cat "${1%/*}/VERSION" 2>/dev/null || echo unknown; }
+free_kb() { echo 9000000; }; db_barrier() { :; }; db_sqlite() { nope sqlite; }
+load_env() { :; }; mono_ms() { cat "$D/clock"; }; now() { echo 1700000000; }
+sup_log() { trace "log $*"; }; update_desc() { :; }; desc_stopped() { :; }; desc_running() { :; }
+wake_unlock() { :; }; wake_lock() { :; }; addr_line() { :; }
+proc() { # pid birth pgid sid state comm parent
+  mkdir -p "$P/$1/fd"
+  printf '%s (%s) %s %s %s %s 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 %s\n' "$1" "${6:-worker}" "${5:-S}" "${7:-1}" "$3" "$4" "$2" > "$P/$1/stat"
+  : > "$P/$1/cmdline"
+}
+rec() { printf '%s %s %s\n' "$2" "$3" "${4:-$B}" > "$1"; }
+must() { "$@" || { trace "ASSERT $*"; exit 80; }; }
+must_not() { if "$@"; then trace "ASSERT NOT $*"; exit 81; fi; }
+# Deterministic lock interleavings without running a second ctl process.
+lock_take() {
+  case "$1" in lifecycle) [ ! -d "$D/held-core" ] || nope inverted ;; esac
+  mkdir "$D/held-$1" 2>/dev/null || return 1; trace "+$1"
+}
+lock_drop() { rmdir "$D/held-$1" || nope "drop $1"; trace "-$1"; }
+# Real v2 images, with different byte families on either side of rollback.
+# The predecessor's binary digest, not a VERSION label, pairs it with PREV.
+rollback_images() {
+  local dir version
+  for dir in "$PREV" "$ACTIVE"; do
+    if [ "$dir" = "$PREV" ]; then version=1.0.0; else version=2.0.0; fi
+    must mkdir -p "$dir/ui"; echo "$version" > "$dir/VERSION"
+    echo "inert core $version" > "$dir/agent2api-server"; must chmod 0700 "$dir/agent2api-server"
+    echo "fixture UI $version" > "$dir/ui/index.html"; must core_dir_seal "$dir"
+  done
+  source_sha=$(db_hash "$ACTIVE/agent2api-server"); prior_sha=$(db_hash "$PREV/agent2api-server")
+  must db_digest "$source_sha"; must db_digest "$prior_sha"; must_not test "$source_sha" = "$prior_sha"
+  echo saved-main > "$DBF"; echo saved-wal > "$DBF-wal"
+  # Seal in the real private scratch location before publishing the fixture
+  # slot. Never depend on a helper permitting writes to an already public slot.
+  must mkdir "$DBB.tmp"; must db_copy_family "$DBB.tmp" "$source_sha" "$prior_sha"
+  must mv "$DBB.tmp" "$DBB"; image_sha=$(db_image_id "$DBB" "$source_sha"); must db_digest "$image_sha"
+  echo live-main > "$DBF"; echo live-wal > "$DBF-wal"; echo live-shm > "$DBF-shm"
+}
+assert_intent() (
+  must_not db_exists "$PENDF"; must_not db_exists "$STAGE/core/.db-restore-for"
+  must db_read_phase; must test "$j_phase:$j_src:$j_old" = "intent:$STAGE/core:-"
+  must test "$j_from:$j_tree:$j_image" = "$source_sha:$(db_text "$PREV/.core-sha256"):$image_sha"
+)
+assert_displaced_untouched() {
+  must test "$(cat "$DBF")/$(cat "$DBF-wal")/$(cat "$DBF-shm")" = live-main/live-wal/live-shm
+  must core_dir_valid "$ACTIVE" "$source_sha"; must_not db_exists "$HOMED/.db-restore"
+  set -- "$HOMED"/.db-replaced.*; must_not db_exists "$1"
+}
+mkdir -p "$P/sys/kernel/random" "$RUND" "$LOGD" "$HOMED" "$PREV/ui" "$ACTIVE" "$TMPD" "$LIB"
+printf '%s\n' "$B" > "$P/sys/kernel/random/boot_id"
+: > "$PREV/agent2api-server"; chmod +x "$PREV/agent2api-server"
+: > "$D/trace"; echo 0 > "$D/clock"
+proc 1 2 1 1 S init 0
+proc $$ 20 $$ $$ S sh 1
+ln -s "$$" "$P/self"
+'''
+
+
+class Lifecycle(unittest.TestCase):
+    def shell(self, body, rc=0):
+        with tempfile.TemporaryDirectory() as d:
+            env = dict(D=d, P=str(Path(d) / 'proc'), MODDIR=str(MOD), PATH=os.defpath,
+                       LC_ALL='C', TMPDIR=d, HOME=d)
+            trace_path = Path(d) / 'trace'
+            trace_path.touch()  # surface source-time errors rather than masking them with FileNotFoundError
+            r = subprocess.run(['/bin/sh'], cwd=d, input=FUNCTIONS + '\n' + PRE + '\n' + body,
+                               text=True, capture_output=True, env=env, timeout=30)
+            trace = trace_path.read_text().splitlines()
+            self.assertFalse(any(x.startswith(('ASSERT', 'FORBIDDEN')) for x in trace), (trace, r.stderr))
+            self.assertEqual(r.returncode, rc, (trace, r.stdout, r.stderr))
+            return trace, r.stdout
+
+    def test_fail_closed_command_gates(self):
+        # Every sentinel must survive: no rm STOPF, reseal, staging cleanup,
+        # pending publication, DB preflight/restore, detached process or signal.
+        cases = {
+            'orphan': 'proc 411 9 402 402; echo 411 > "$PIDF"',
+            'reused': 'proc 411 10 411 411; rec "$SUPF" 411 9',
+            'unreadable-stat': 'mkdir -p "$P/411"; echo 411 > "$SUPF"',
+            'session-member': 'echo 402 > "$SUPF"; proc 413 9 888 402',
+            'dirty-no-anchors': 'echo running > "$STATEF"',
+            'unrecorded-gw': 'proc 411 9 411 411 S agent2api-serve',
+            'anonymous-db-holder': ': > "$DBF-wal"; proc 413 9 413 413; ln -s "$DBF-wal" "$P/413/fd/7"',
+            'legacy-stopped-but-launch-evidence': 'echo stopped > "$STATEF"; : > "$LIVEF"',
+            'unrecorded-ticker': '''proc 499 9 499 499 S sh; printf '%s\\0' sh "$SELF" _ticker 401 > "$P/499/cmdline"''',
+            'bad-pidfile': 'printf "%s\\n" "-1" > "$PIDF"',
+        }
+        for label, setup in cases.items():
+            for cmd in ['cmd_start', 'cmd_update v2.0.0 --force', 'cmd_rollback --with-db', 'cmd_supervise']:
+                with self.subTest(case=label, command=cmd):
+                    guards = r'''
+                    core_dir_valid() { nope seal; }; db_backup_preflight() { nope preflight-db; }
+                    db_snapshot_for() { nope snapshot; }; db_restore_budget() { nope restore-budget; }
+                    db_begin_restore() { nope publish; }; finish_pending_transaction() { nope consume; }; restore_db() { nope restore; }
+                    mkdirs() { nope initialize; }; prepare_staging_area() { nope stage; }; clear_staging_area() { nope clear; }
+                    apply_pending() { nope apply; }; start_detached() { nope detach; }
+                    echo keep > "$FORCEL"; mkdir "$STAGE"; echo keep > "$STAGE/evidence"
+                    '''
+                    t, _ = self.shell(guards + setup + '\n(' + cmd + '''); rc=$?
+                        must test "$rc" = 1; must test "$(cat "$FORCEL")" = keep
+                        must test "$(cat "$STAGE/evidence")" = keep
+                        must_not test -e "$PENDF"; must_not test -e "$PENDDB"; must_not test -e "$BLOCKF"
+                    ''')
+                    self.assertFalse(any(x.startswith('signal') for x in t))
+                    if cmd.startswith(('cmd_update', 'cmd_rollback')):
+                        self.assertEqual([x for x in t if x[0] in '+-'][:3], ['+update', '+lifecycle', '+core'])
+
+    def test_legacy_exact_roles_not_substrings(self):
+        self.shell(r'''
+        proc 401 9 401 401 S sh; echo 401 > "$SUPF"
+        mkdir -p "$D/system/bin"; : > "$D/system/bin/sh"; ln -s "$D/system/bin/sh" "$P/401/exe"
+        printf '%s\0' sh "$SELF" _supervise > "$P/401/cmdline"
+        must test "$(sup_pid)" = 401; must_not observe_lifecycle
+        printf '%s\0' sh -c "printf '%s' '$SELF _supervise'" > "$P/401/cmdline"
+        must_not sup_pid; must_not quiescent
+        proc 404 19 401 401; echo 404 > "$PIDF"; ln -s "$ACTIVE/agent2api-server" "$P/404/exe"
+        printf '%s\0' "$ACTIVE/agent2api-server" > "$P/404/cmdline"
+        must test "$(owned_ref "$PIDF")" = '404 19'
+        rm "$P/404/exe"; ln -s "$LD" "$P/404/exe"
+        printf '%s\0' "$LD" --library-path "$LIB" "$ACTIVE/agent2api-server" > "$P/404/cmdline"
+        must test "$(gw_pid)" = 404
+        printf '%s\0' unrelated "$ACTIVE/agent2api-server" > "$P/404/cmdline"; must_not gw_pid
+        ''')
+
+    def test_busybox_legacy_start_is_read_only_even_when_healthy(self):
+        self.shell(r'''
+        proc 401 9 401 401 S busybox; proc 402 7 401 401; proc 403 11 403 403 S busybox
+        A2A_BB=$D/inert/busybox; : > "$A2A_BB"  # inode evidence only, not an executable
+        ln -s "$A2A_BB" "$P/401/exe"; printf '%s\0' "$A2A_BB" sh "$SELF" _supervise > "$P/401/cmdline"
+        ln -s "$A2A_BB" "$P/403/exe"; printf '%s\0' "$A2A_BB" sh "$SELF" _ticker 401 > "$P/403/cmdline"
+        ln -s "$ACTIVE/agent2api-server" "$P/402/exe"; printf '%s\0' "$ACTIVE/agent2api-server" > "$P/402/cmdline"
+        echo 401 > "$SUPF"; echo 402 > "$PIDF"; echo 403 > "$TICKF"
+        mkdir -p "$D/system/bin" "$P/402/net"; printf '#!/bin/sh\nprintf 200\n' > "$D/system/bin/curl"; chmod 0700 "$D/system/bin/curl"
+        echo '0: 0200007F:0BF9 00000000:0000 0A 0 0 0 0 0 37' > "$P/402/net/tcp"; ln -s 'socket:[37]' "$P/402/fd/7"
+        must test "$(tick_pid)" = 403; must cmd_start   # real argv/session/socket checks; fake HTTP transport
+        must test "$(cat "$SUPF")/$(cat "$PIDF")/$(cat "$TICKF")" = 401/402/403
+        must_not observe_lifecycle; must_not cmd_restart; must_not grep -q '^signal' "$D/trace"
+        rm "$P/402/fd/7"; must_not health 3 '' '402 7'   # a 200 from another process isn't readiness
+        # Changing only the executable or the ticker's parent argument revokes ownership.
+        rm "$P/401/exe"; ln -s "$LD" "$P/401/exe"; must_not sup_pid
+        printf '%s\0' "$A2A_BB" sh "$SELF" _ticker 499 > "$P/403/cmdline"; must_not tick_pid
+        ''')
+
+    def test_quiescence_excludes_only_verified_supervisor_not_its_session(self):
+        self.shell(r'''
+        printf '%s\0' sh "$SELF" _supervise > "$P/$$/cmdline"
+        must admit_supervisor; must supervisor_offline_take 0; lock_drop core
+        proc 403 11 403 403 S sh; rec "$TICKF" 403 11
+        printf '%s\0' sh "$SELF" _ticker "$SUP_REF" > "$P/403/cmdline"
+        must supervisor_offline_take 0; lock_drop core
+        proc 409 8 718 $$ S helper $$; must_not supervisor_offline_take 0; must_not test -d "$D/held-core"
+        rm -r "$P/409"; printf '%s\0' sh "$SELF" _ticker '404 11' > "$P/403/cmdline"
+        must_not supervisor_offline_take 0; must_not test -d "$D/held-core"
+        rm -r "$P/403"; rec "$SUPF" $$ 999; must_not quiescent "$$"; must_not grep -q '^signal' "$D/trace"
+        ''')
+
+    def test_partial_proc_evidence_is_not_no_writer(self):
+        self.shell(r'''
+        echo fixture > "$DBF"; proc 413 10 413 413
+        echo unrelated > "$D/other"; ln -s "$D/other" "$P/413/fd/4"; must quiescent
+        # Simulate denied lookups by removing the specific observation (chmod
+        # 000 is NOT a reliable denial when the Linux runner is root).
+        rm -r "$P/413/fd"; must_not quiescent; must mkdir "$P/413/fd"
+        ln -s "$D/unobservable" "$P/413/fd/5"; must_not quiescent; rm "$P/413/fd/5"
+        proc 413 10 413 413 S sh; rm "$P/413/cmdline"; must_not quiescent
+        : > "$P/413/cmdline"; must quiescent; rm "$P/413/stat"; must_not quiescent
+        rm -r "$P/413"; must quiescent; rm "$P/sys/kernel/random/boot_id"; must_not admit_supervisor
+        must_not db_exists "$SUPF"; must_not grep -q '^signal' "$D/trace"
+        ''')
+
+    def test_malformed_records_previous_boot_and_zombies(self):
+        self.shell(r'''
+        proc 401 9 401 401
+        for text in 'not-a-pid' '401 9' '401 9 a' '401 9 ------------------------------------' '0401' '1' '0' '-401'; do
+          echo "$text" > "$SUPF"; must_not owned_ref "$SUPF"; must_not quiescent
+        done
+        printf '401\nother\n' > "$SUPF"; must_not read_pid_record "$SUPF"
+        printf '401' > "$SUPF"; must_not read_pid_record "$SUPF"
+        rm "$SUPF"; ln -s "$D/missing" "$SUPF"; must_not quiescent; rm "$SUPF"
+        rec "$SUPF" 401 9 00000000-0000-0000-0000-000000000001
+        must_not owned_ref "$SUPF"; must quiescent
+        rec "$SUPF" 401 9; proc 401 9 401 401 Z
+        must_not sup_pid; must quiescent
+        ''')
+
+    def test_stop_rechecks_just_before_each_signal(self):
+        t, _ = self.shell(r'''
+        proc 401 9 401 401; rec "$SUPF" 401 9
+        proc 402 10 401 401; rec "$PIDF" 402 10
+        proc 403 11 403 403; rec "$TICKF" 403 11
+        kill() { trace "signal $*"; case "$1:$2" in
+          -TERM:403) proc 401 999 401 401 ;; # sup reused before its TERM
+          -TERM:402) proc 402 777 402 402 ;; # GW reused during graceful wait
+          -KILL:403) proc 403 11 403 403 Z ;;
+        esac; }
+        sleep() { echo $(( $(cat "$D/clock") + 40000 )) > "$D/clock"; }
+        must_not cmd_stop; must test -f "$SUPF"; must test -f "$PIDF"; must test -f "$TICKF"
+        ''')
+        self.assertEqual([x for x in t if x.startswith('signal')], ['signal -TERM 403', 'signal -TERM 402', 'signal -KILL 403'])
+
+    def test_stop_reaps_then_cleans_not_before(self):
+        self.shell(r'''
+        proc 401 9 401 401; rec "$SUPF" 401 9; proc 402 7 401 401; rec "$PIDF" 402 7
+        proc 409 11 409 401
+        kill() { trace "signal $*"; case "$2" in
+          401) proc 401 9 401 401 Z ;; 402) proc 402 7 401 401 Z ;; *) nope stranger ;;
+        esac; }
+        sleep() { must test -f "$SUPF"; must test -f "$PIDF"; trace drain; rm -rf "$P/409"; echo 100 > "$D/clock"; }
+        must cmd_stop; must grep -qx drain "$D/trace"; must test "$(cat "$STATEF")" = stopped
+        must_not test -e "$SUPF"; must_not test -e "$PIDF"; must cmd_stop
+        ''')
+
+    def test_real_lock_ownership_with_synthetic_contender(self):
+        locks = FUNCTIONS[FUNCTIONS.index('lock_take() {'):FUNCTIONS.index('lock_busy() {')]
+        self.shell(locks + r'''
+        must lifecycle_core_take 0; must lock_busy lifecycle; must lock_busy core
+        proc 901 29 901 901; rm "$P/self"; ln -s 901 "$P/self"
+        must_not lock_take lifecycle 0; must_not lock_take core 0
+        lock_drop lifecycle; must lock_busy lifecycle
+        rm "$P/self"; ln -s "$$" "$P/self"; lock_drop core
+        rm "$P/self"; ln -s 901 "$P/self"; must lock_take core 0; lock_drop core
+        must_not lock_take lifecycle 0
+        rm "$P/self"; ln -s "$$" "$P/self"; lock_drop lifecycle; must_not lock_busy lifecycle
+        ''')
+
+    def test_handoff_parent_holds_only_lifecycle(self):
+        self.shell(r'''
+        start_detached() {
+          must test -d "$D/held-lifecycle"; must_not test -d "$D/held-core"
+          # A competing external observer cannot acquire lifecycle. The real
+          # child admission can acquire core and publish while the parent waits.
+          must_not observe_before_stage; must admit_supervisor
+          must test "$(owned_ref "$SUPF")" = "$$ 20"
+          proc 420 7 $$ $$; rec "$PIDF" 420 7
+        }
+        health() { return 0; }
+        must cmd_start; must test "$(gw_pid)" = 420; must_not test -d "$D/held-lifecycle"
+        # Direct duplicate or delayed startup must not overwrite the generation.
+        must_not admit_supervisor; must test "$(cat "$SUPF")" = "$$ 20 $B"
+        must cmd_start
+        ''')
+
+    def test_supervisor_gate_drain_before_relaunch(self):
+        self.shell(r'''
+        must admit_supervisor; GW=420; _gw_id=7; proc 420 7 $$ $$; rec "$PIDF" 420 7
+        proc 421 10 888 $$; wait() { proc 420 7 $$ $$ Z; }
+        must_not reap_gateway; must test -f "$PIDF"; must_not supervisor_offline_take 0
+        rm -rf "$P/421"; GW=420; _gw_id=7; must reap_gateway; must_not test -e "$PIDF"
+        must supervisor_offline_take 0; lock_drop core
+        ''')
+
+    def test_registered_child_requires_correct_generation(self):
+        self.shell(r'''
+        must admit_supervisor; proc 420 7 $$ $$ S child $$; rm "$P/self"; ln -s 420 "$P/self"
+        launch_gateway() { trace launched; }; sleep() { touch "$STOPF"; }
+        rec "$PIDF" 420 6; must_not registered_gateway sha; must_not grep -qx launched "$D/trace"
+        rm "$STOPF"; rec "$PIDF" 420 7; must registered_gateway sha; must grep -qx launched "$D/trace"
+        launch_gateway() { return 37; }; (registered_gateway sha); must test "$?" = 37
+        proc 420 7 $$ 999 S child $$; launch_gateway() { nope wrong-session; }; must_not registered_gateway sha
+        proc 420 7 $$ $$ S child 999; must_not registered_gateway sha
+        ''')
+
+    def test_deadline_and_same_pid_new_birth(self):
+        self.shell(r'''
+        proc 401 9 401 401; rec "$SUPF" 401 9; proc 402 7 401 401; rec "$PIDF" 402 7
+        health() { return 0; }; wait_healthy 2 '402 7' '401 9'; must test "$?" = 75
+        proc 402 8 401 401; rec "$PIDF" 402 8; must wait_healthy 2 '402 7' '401 9'
+        health() { proc 402 99 402 402; }; wait_healthy 1 '' '401 9'; must test "$?" = 75
+        proc 401 77 401 401; wait_healthy 2 '' '401 9'; must test "$?" = 1
+        ''')
+
+    def test_candidate_timeout_does_not_mean_gone(self):
+        t, _ = self.shell(r'''
+        proc 402 7 401 401; wait_candidate_health 402 2 7; must test "$?" = 2
+        kill() { trace "signal $*"; proc 402 88 402 402; }; must stop_candidate 402 7
+        must_not signal_ref TERM '402 7'
+        ''')
+        self.assertEqual([x for x in t if x.startswith('signal')], ['signal -TERM 402'])
+
+    def test_lan_pending_is_not_reverted(self):
+        for mode in ['on', 'off']:
+            t, out = self.shell(r'''
+            must admit_supervisor
+            cmd_set() { trace "set $*"; }; sleep() { echo 999999 > "$D/clock"; }
+            cmd_lan ''' + mode, 75)
+            self.assertIn('PENDING:', out)
+            self.assertEqual(sum(x.startswith('signal -USR1') for x in t), 1)
+            self.assertEqual(sum(x.startswith('set ') for x in t), 1)
+
+    def test_exact_loopback_and_ticker_fallback(self):
+        self.shell(r'''
+        must test "$(probe_host)" = 127.0.0.2; must test "$(probe_host 0.0.0.0)" = 127.0.0.1
+        must test "$(probe_host ::)" = ::1
+        SUP_REF='401 9'; run_detached() { must test "$#" = 5; must test "$1:$2:$3:$4:$5" = "setsid:sh:$SELF:_ticker:401 9"; }
+        must start_ticker
+        proc 401 9 401 401; rec "$SUPF" 401 9
+        sleep() { proc 401 33 401 401; }; auto_update_tick() { nope foreign-ticker; }
+        must cmd_ticker '401 9'; must test "$(cat "$TICKF")" = "$$ 20 $B"
+        ''')
+
+    def test_offline_rollback_holds_both_locks_through_restore(self):
+        self.shell(r'''
+        rollback_images
+        # Observe the real journal and live bytes at the I/O barrier, including
+        # the barrier *after* restore but before the intent changes to DONE.
+        db_barrier() {
+          must test -d "$D/held-lifecycle"; must test -d "$D/held-core"; must test -d "$D/held-update"
+          if [ -f "$PENDDB" ] && [ "$(cat "$DBF")" = saved-main ] && [ ! -e "$DBF-shm" ] &&
+             (db_read_phase && [ "$j_phase" = intent ]); then assert_intent || exit 82; trace restored; fi
+        }
+        (cmd_rollback --with-db); must test "$?" = 0; must grep -qx restored "$D/trace"
+        must core_dir_valid "$ACTIVE" "$prior_sha"; must test "$(cat "$DBF")/$(cat "$DBF-wal")" = saved-main/saved-wal
+        must_not db_exists "$DBF-shm"; must db_backup_valid "$source_sha"
+        set -- "$HOMED"/.db-replaced.*; must test "$#" = 1
+        must test "$(cat "$1/agent2api.db")/$(cat "$1/agent2api.db-wal")/$(cat "$1/agent2api.db-shm")" = live-main/live-wal/live-shm
+        must_not db_exists "$PENDF"; must_not db_exists "$PENDDB"; must_not db_exists "$STAGE/core"
+        for lock in lifecycle core update; do must_not test -d "$D/held-$lock"; done
+        ''')
+
+    def test_damaged_snapshot_cannot_stage_or_signal(self):
+        self.shell(r'''
+        rollback_images; proc 401 9 401 401; rec "$SUPF" 401 9
+        proc 402 7 401 401; rec "$PIDF" 402 7; echo damaged > "$DBB/agent2api.db-wal"
+        must_not db_backup_valid "$source_sha"; (cmd_rollback --with-db); must test "$?" = 1
+        must assert_displaced_untouched; must_not db_exists "$PENDDB"; must_not db_exists "$PENDF"
+        must_not db_exists "$BLOCKF"; must_not db_exists "$STAGE"; must_not grep -q '^signal' "$D/trace"
+        ''')
+
+    def test_writer_after_v2_publication_prevents_offline_consumption(self):
+        self.shell(r'''
+        rollback_images
+        db_barrier() {
+          if [ -f "$PENDDB" ] && [ ! -d "$P/499" ]; then
+            must assert_intent; proc 499 12 499 499; must ln -s "$DBF-wal" "$P/499/fd/6"
+          fi
+        }
+        finish_pending_transaction() { nope offline-consume; }; restore_db() { nope restore; }
+        (cmd_rollback --with-db); must test "$?" = 1; must assert_intent; must assert_displaced_untouched
+        must db_backup_valid "$source_sha"; must core_dir_valid "$STAGE/core" "$prior_sha"
+        for lock in lifecycle core update; do must_not test -d "$D/held-$lock"; done
+        must_not grep -q '^signal' "$D/trace"
+        ''')
+
+    def test_interrupted_stop_preserves_session_without_pidfiles(self):
+        self.shell(r'''
+        proc 401 9 401 401; rec "$SUPF" 401 9; proc 412 10 412 401
+        kill() { trace "signal $*"; must test "$2" = 401; proc 401 9 401 401 Z
+          # Simulate an old module removing its records before the session drains.
+          rm -f "$SUPF" "$PIDF"; echo stopped > "$STATEF"; }
+        sleep() { echo 9999 > "$D/clock"; }
+        must_not cmd_stop; must test -f "$RUND/draining.sid"; must_not quiescent
+        must_not cmd_start; must test -f "$STOPF"; must_not test -e "$SUPF"
+        rm -rf "$P/412"; must cmd_stop; must_not test -e "$RUND/draining.sid"
+        ''')
+
+    def test_supervisor_rechecks_before_pending_db_work(self):
+        self.shell(r'''
+        rollback_images; must mkdir "$STAGE"; must install_core_dir "$PREV" "$STAGE/core"
+        must db_begin_restore "$source_sha" "$STAGE/core"; must assert_intent; intent=$(cat "$PENDDB")
+        # The first admission scan is clean. This is a consumable v2 intent:
+        # ONLY the writer appearing between admission and core can block it.
+        escape_cgroup() { proc 420 7 420 420; ln -s "$DBF" "$P/420/fd/5"; }
+        start_ticker() { :; }; sup_nap() { touch "$STOPF"; }; apply_pending() { nope apply; }
+        finish_pending_transaction() { nope consume; }; restore_db() { nope restore; }
+        (cmd_supervise); must test "$?" = 1; must assert_intent; must test "$(cat "$PENDDB")" = "$intent"
+        must assert_displaced_untouched; must test -s "$SUPF"; must_not db_exists "$PIDF"
+        ''')
+
+    def test_slow_restart_ready_after_old_deadline(self):
+        self.shell(r'''
+        proc 401 9 401 401; rec "$SUPF" 401 9; proc 402 7 401 401; rec "$PIDF" 402 7
+        sleep() { echo $(( $(cat "$D/clock") + 55000 )) > "$D/clock"
+          proc 402 8 401 401; rec "$PIDF" 402 8; }
+        health() { [ "$(cat "$D/clock")" -ge 110000 ]; }
+        must cmd_restart; must test "$(cat "$D/clock")" = 110000
+        ''')
+
+    def test_online_rollback_reports_pending_not_a_local_restore(self):
+        self.shell(r'''
+        proc 401 9 401 401; rec "$SUPF" 401 9; proc 402 7 401 401; rec "$PIDF" 402 7
+        rollback_images; finish_pending_transaction() { nope online-consume; }; restore_db() { nope online-restore; }
+        sleep() { echo 999999 > "$D/clock"; }
+        (cmd_rollback --with-db); must test "$?" = 75; must assert_intent; must assert_displaced_untouched
+        must core_dir_valid "$STAGE/core" "$prior_sha"; must db_backup_valid "$source_sha"
+        must grep -qx 'signal -TERM 402' "$D/trace"; must grep -qx 'signal -USR1 401' "$D/trace"
+        must_not test -d "$D/held-update"; must_not test -d "$D/held-lifecycle"; must_not test -d "$D/held-core"
+        ''')
+
+    def test_update_rechecks_after_download(self):
+        self.shell(r'''
+        # Stub only release metadata/download/extraction and the loader; the
+        # stage, checksums and sealed target are real and local to the fixture.
+        release_tag_valid() { [ "$1" = v2.0.0 ]; }; ASSET=a.tgz
+        echo inert-archive > "$D/archive"; asset_digest() { sha_of "$D/archive"; }; http_get() { cp "$D/archive" "$2"; }
+        db_backup_preflight() { trace preflight-db; }; ld_check() { :; }
+        tar() { mkdir "$STAGE/x/ui" && echo ui > "$STAGE/x/ui/index.html" && echo inert > "$STAGE/x/agent2api-server"; }
+        bin_version() {
+          if [ "$1" = "$STAGE/core/agent2api-server" ]; then proc 411 77 410 410; rec "$PIDF" 411 77; echo 2.0.0
+          else echo 1.0.0; fi
+        }
+        (cmd_update v2.0.0 --force); must test "$?" = 1
+        must test "$(grep -cx preflight-db "$D/trace")" = 1; must test -d "$STAGE/core"
+        must_not test -e "$PENDF"; must_not test -e "$PENDDB"; must_not test -d "$D/held-update"
+        ''')
+
+
+if __name__ == '__main__':
+    unittest.main()
