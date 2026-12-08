@@ -1,0 +1,382 @@
+// Offline behavioral tests. Execute the actual inline WebUI; no shell, browser, server or device.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+
+const html = readFileSync(new URL('../module/webroot/index.html', import.meta.url), 'utf8');
+const [, source] = html.match(/<script>([\s\S]*?)<\/script>/);
+const body = html.split('<body>')[1].split('<script>')[0];
+const tick = () => new Promise(resolve => setImmediate(resolve));
+const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
+
+// Small DOM double indexed from the shipped markup (not a second hand-written list of controls).
+function dom() {
+  const downloads = [], clipboard = [], htmlWrites = [], handlers = new Map();
+  function matches(el, s) {
+    if (s.startsWith('#')) return el.id === s.slice(1);
+    if (s.startsWith('.')) return el.classList.contains(s.slice(1));
+    if (s.startsWith('[')) { const [, k, v] = s.match(/^\[([\w-]+)(?:="([^"]*)")?\]$/); return v == null ? el.hasAttribute(k) : el.getAttribute(k) === v; }
+    return el.tagName === s.toUpperCase();
+  }
+  class Element {
+    constructor(tag) {
+      this.tagName = tag.toUpperCase(); if (tag === 'a') this.download = ''; this.children = []; this.attrs = {}; this.dataset = {}; this.style = {}; this.events = {};
+      this.className = this._text = this.value = ''; this.disabled = this.hidden = this.checked = false;
+      this.scrollTop = 0; this.scrollHeight = this.clientHeight = 100;
+      this.classList = { contains: c => this.className.split(/\s+/).includes(c), toggle: (c, on) => {
+        const set = new Set(this.className.split(/\s+/).filter(Boolean)); if (on ?? !set.has(c)) set.add(c); else set.delete(c); this.className = [...set].join(' ');
+      }, add: c => this.classList.toggle(c,true), remove: c => this.classList.toggle(c,false) };
+    }
+    setAttribute(k, v) { this.attrs[k] = String(v); if (k.startsWith('data-')) this.dataset[k.slice(5)] = v;
+      if (k === 'class') this.className = v; if (k === 'id' || k === 'value') this[k] = v;
+      if (['hidden','disabled','checked'].includes(k)) this[k] = true; if (k === 'tabindex') this.tabIndex = +v;
+    }
+    getAttribute(k) { return Object.hasOwn(this.attrs,k) ? this.attrs[k] : null; }
+    hasAttribute(k) { return k in this.attrs; } removeAttribute(k) { delete this.attrs[k]; }
+    appendChild(el) { this.children.push(el); el.parent = this; return el; } append(...els) { els.forEach(el => this.appendChild(el)); }
+    remove() { if (this.parent) this.parent.children = this.parent.children.filter(el => el !== this); }
+    set textContent(t) { this._text = String(t); this.children = []; } get textContent() { return this._text + this.children.map(el => el.textContent).join(''); }
+    set innerHTML(t) { htmlWrites.push(String(t)); this.children = []; this._text = ''; parse(String(t), this); } get innerHTML() { return this.textContent; }
+    closest(s) { for (let e = this; e; e = e.parent) if (matches(e,s)) return e; return null; }
+    *descendants() { for (const el of this.children) { yield el; yield* el.descendants(); } }
+    querySelectorAll(query) { const selectors = query.split(','); return [...this.descendants()].filter(el => selectors.some(selector => {
+      const [a,b] = selector.split(' '); if (b) return matches(el,b) && !!el.parent?.closest(a); return matches(el,a);
+    })); }
+    querySelector(s) { return this.querySelectorAll(s)[0] || null; }
+    addEventListener(t, cb) { (this.events[t] ||= []).push(cb); } removeEventListener() {}
+    focus() { doc.activeElement = this; } select() {} setSelectionRange() {} scrollIntoView() {}
+    click() { if (this.disabled) return; if (this.tagName === 'A' && this.download) downloads.push({ name:this.download, href:this.href }); return this.onclick?.(); }
+  }
+  function parse(markup, root) { const stack = [root];
+    for (const [token] of markup.matchAll(/<!--[\s\S]*?-->|<[^>]+>|[^<]+/g)) {
+      if (token.startsWith('<!--')) continue;
+      if (token.startsWith('</')) { if (stack.length > 1) stack.pop(); continue; }
+      if (token[0] !== '<') { stack.at(-1)._text += token; continue; }
+      const [,tag,attrs] = token.match(/^<([\w-]+)([\s\S]*?)\/?\s*>$/); const el = new Element(tag);
+      for (const [,k,v] of attrs.matchAll(/([\w-]+)(?:="([^"]*)")?/g)) el.setAttribute(k,v ?? '');
+      stack.at(-1).appendChild(el); if (!token.endsWith('/>') && !['input','br','hr'].includes(tag)) stack.push(el);
+    }
+  }
+  const root = new Element('body'); parse(body,root);
+  const events = new EventTarget();
+  const doc = { body:root, hidden:false, activeElement:root, createElement:tag => new Element(tag),
+    getElementById:id => root.querySelector('#'+id), querySelectorAll:q => root.querySelectorAll(q), querySelector:q => root.querySelector(q),
+    addEventListener:(t,cb) => { events.addEventListener(t,cb); handlers.set(t,() => events.dispatchEvent(new Event(t))); },
+    removeEventListener:(t,cb) => events.removeEventListener(t,cb), execCommand:name => { assert.equal(name,'copy'); clipboard.push(root.querySelector('textarea').value); return true; } };
+  return { doc, handlers, clipboard, downloads, htmlWrites };
+}
+
+const running = () => ({ running:true, healthy:true, updating:false, state:'running', mode:'chroot', supervisor_pid:'11', pid:'22', uptime:99,
+  core_version:'1.0.0', module_version:'vTest', plugins:0, latest:'v1.1.0', latest_pre:false, latest_source:'github-api', latest_checked:'12:34',
+  has_previous:true, previous_version:'0.9.0', blocked:'', db_backup:'2026-02-01 12:00:00', dl_mode:'curl', channel:'stable', auto_update:'1', auto_update_hour:'4',
+  lan:false, url_host:'127.0.0.1', port:'3100', panel_port:'3101', live_listener_known:true, live_url_host:'127.0.0.1', live_port:'3100',
+  live_panel_port:'3101', live_lan:false, pending_restart:false, lan_ip:'192.0.2.20', keep_awake:false, autostart:true, captcha:'1', dns:'', http_proxy_set:false, http_proxy:'', mirror:'' });
+const stopped = () => ({ ...running(), running:false, healthy:false, state:'stopped', pid:'', supervisor_pid:'', live_listener_known:false });
+const failed = { errno:1, stderr:'fixture read error', stdout:'' };
+function fixture({ status = running(), bridge = 'async', protocol = 'v2', actualDialogs = false } = {}) {
+  const ui = dom(), {doc} = ui; Object.assign(ui, { status, bridge, protocol, cmds:[], ops:[], messages:[], dialogs:[], answers:[], samples:[], blobs:[], clock:1000000 });
+  let n = 0, nonce = 0, slot; const timers = new Map(), events = new EventTarget();
+  function taskReply(words) {
+    if (ui.protocol !== 'v2') return {errno:1, stdout:'用法：uiop start|poll|clear'};
+    const [verb,id,base,...args] = words;
+    if (verb === 'submit') {
+      assert.equal(base, slot?.id || '-'); assert.match(id,/^[0-9a-f]{32}$/);
+      const cmd = args.join(' '); ui.ops.push(cmd);
+      slot = {id, cmd, labels:[ui.status.core_version, ui.status.previous_version, ui.status.db_backup].join(' '), result:ui.onOp?.(cmd) ?? {rc:0,out:'fixture output'}};
+      return {stdout:'V2 STARTED ' + id};
+    }
+    if (verb === 'rollback-plan') {
+      assert.ok(id === slot.id && slot.cmd === 'rollback' && slot.cleared);
+      return Promise.resolve(slot.result).then(({rc}) => rc === 2 ? {stdout:`V2 ROLLBACK-PLAN ${id} ${'a'.repeat(64)} ${slot.labels}`} : {errno:1});
+    }
+    if (verb === 'clear-if') { assert.equal(id,slot.id); slot.cleared = true; return {stdout:'V2 CLEARED ' + id}; }
+    assert.equal(verb,'status');
+    if (!id && (!slot || slot.cleared)) return {stdout:'V2 NONE ' + (slot?.id || '-')};
+    if (id && id !== slot?.id) return {stdout:'V2 STALE ' + id};
+    const {cmd,result} = slot; return Promise.resolve(result).then(({rc,out}) => ({stdout:`V2 DONE ${slot.id} ${rc}\n${cmd}\n1\n${out}`}));
+  }
+  class Clock extends Date { constructor(...args) { super(...(args.length ? args : [ui.clock])); } static now() { return ui.clock; } }
+  class LocalURL extends URL { static createObjectURL(blob) { ui.blobs.push(blob); return 'blob:local-test'; } static revokeObjectURL() {} }
+  const w = { document:doc, navigator:{}, Date:Clock, URL:LocalURL, Blob, ui,
+    setTimeout:(cb,ms) => { timers.set(++n,{cb,ms}); return n; }, clearTimeout:id => timers.delete(id), setInterval:() => ++n, clearInterval() {},
+    crypto:{getRandomValues:bytes => bytes.fill(++nonce)}, requestAnimationFrame:cb => cb(),
+    addEventListener:(...a) => events.addEventListener(...a), removeEventListener:(...a) => events.removeEventListener(...a),
+    dispatchEvent:e => events.dispatchEvent(e), scrollTo() {}, getSelection:() => null };
+  if (bridge !== 'none') w.ksu = { exec() { throw Error('sync bridge forbidden'); }, toast:t => ui.messages.push(t) };
+  if (bridge === 'async') w.ksu.spawn = (cmd,_a,_o,handle) => {
+    ui.cmds.push(cmd); let result;
+    if (cmd.endsWith(' status-json')) result = ui.samples.length ? ui.samples.shift() : ui.status;
+    else if (cmd.includes(' uiop ')) { const words = cmd.split(' uiop ')[1].split(' '); result = ui.onWire?.(words) ?? taskReply(words); }
+    else result = ui.onCommand?.(cmd) || { errno:1, stderr:'unexpected fixture command' };
+    Promise.resolve(result).then(r => {
+      if (!r || !('stdout' in r || 'errno' in r || 'stderr' in r)) r = { stdout:JSON.stringify(r) };
+      const h = w[handle]; if (r.stdout) h.stdout.emit('data',r.stdout); if (r.stderr) h.stderr.emit('data',r.stderr); h.emit('exit',r.errno ?? 0);
+    });
+  };
+  w.window = w; const context = vm.createContext(w); ui.run = js => vm.runInContext(js,context,{timeout:1000}); ui.window = w;
+  ui.run(source);  // including actual startup, click binding, status-json decode and DOM rendering
+  // Supply user decisions; leave the actual task, status and result/DOM handlers connected.
+  ui.answer = async args => { ui.dialogs.push(args); return await ui.answers.shift() ?? {index:0}; };
+  if (!actualDialogs) ui.run(`dialog = args => ui.answer(args); dropdown = async () => (await ui.answer({dropdown:true})).value;`);
+  ui.advance = ms => { for (const [k,t] of [...timers]) if (t.ms === ms) { timers.delete(k); t.cb(); } };
+  ui.id = id => { const el = doc.getElementById(id); assert.ok(el,id); return el; };
+  ui.row = selector => { const el = doc.querySelector(selector); assert.ok(el,selector); return el; };
+  ui.fire = sel => ui.row(sel).onclick(); // deliberately invoke even disabled rows/buttons; CSS isn't authorization
+  ui.refresh = () => ui.run('refresh()'); ui.result = () => ui.id('updResultText').textContent;
+  return ui;
+}
+const yes = {index:1};
+const writes = ['#btnToggle','#btnRestart','[data-act="restart"]','#btnCheck','#btnUpdate','#rollbackItem','[data-sw="lan"]','[data-sw="awake"]','[data-sw="autostart"]','[data-sw="captcha"]','[data-inp="port"]','[data-inp="dns"]','[data-inp="mirror"]','[data-inp="proxy"]','[data-dd="channel"]','[data-dd="autoupd"]','[data-dd="autohour"]'];
+async function assertClosed(ui) {
+  const before = [ui.cmds.length, ui.ops.length, ui.dialogs.length, ui.clipboard.length];
+  for (const selector of [...writes,'[data-copy="localUrl"]','[data-copy="lanUrl"]','[data-open="/"]','[data-open="/m"]']) {
+    const el = ui.row(selector); await el.onclick(); assert.ok(el.disabled || el.getAttribute('aria-disabled') === 'true', selector);
+  }
+  for (const btn of ui.doc.querySelectorAll('[data-act="restart"]')) { await btn.onclick(); assert.ok(btn.disabled); }
+  assert.deepEqual([ui.cmds.length,ui.ops.length,ui.dialogs.length,ui.clipboard.length],before);
+}
+
+test('HTML defaults and cold async read: no enabled writes, copy or open', async () => {
+  const raw = dom(); for (const sel of [...writes,'[data-copy="localUrl"]','[data-open="/"]']) {
+    const el = raw.doc.querySelector(sel); assert.ok(el.disabled || el.getAttribute('aria-disabled') === 'true',sel);
+  }
+  const first = deferred(), ui = fixture({status:first.promise}); await assertClosed(ui);
+  first.resolve(running()); await tick(); assert.equal(ui.id('btnToggle').disabled,false);
+});
+
+test('ordinary browser and sync-only manager are preview, not a gateway', async () => {
+  for (const bridge of ['none','sync']) {
+    const ui = fixture({bridge}); await tick(); await assertClosed(ui); await ui.fire('#staleBanner');
+    assert.deepEqual(ui.cmds,[]); assert.equal(ui.id('btnLogRefresh').disabled,true);
+    assert.match(ui.id('statusWhy').textContent,bridge === 'none' ? /浏览器预览/ : /异步/);
+    await ui.fire('#plgCard'); assert.match(ui.dialogs.at(-1).summary,/未取得插件数量/); assert.equal(ui.dialogs.at(-1).buttons.length,1);
+    await ui.fire('#guideItem'); assert.match(ui.dialogs.at(-1).summary,/④/); assert.doesNotMatch(ui.dialogs.at(-1).summary,/http:\/\//);
+  }
+});
+
+test('stale even before repaint; failed refresh inside TTL, invalid JSON and inconsistent processes revoke controls', async () => {
+  const ui = fixture(); await tick(); ui.clock += 16000;
+  assert.equal(ui.id('btnRestart').disabled,false); await assertClosed(ui); // age check inside handler
+  assert.equal(ui.id('lanItem').hidden,true); assert.equal(ui.id('localUrl').textContent,'—');
+  assert.equal(ui.id('btnLogRefresh').disabled,false); await ui.fire('#staleBanner'); assert.equal(ui.id('btnRestart').disabled,false);
+  for (const bad of [failed,{stdout:'{"running":'}, { ...running(), healthy:'true' }, { ...stopped(),pid:'22' }, { ...stopped(),healthy:true }]) {
+    ui.samples.push(bad); assert.equal(await ui.refresh(),null); await assertClosed(ui);
+    assert.equal(ui.id('statusNotice').hidden,false); assert.equal(ui.id('updCur').textContent,'—'); await ui.refresh();
+  }
+  delete ui.window.ksu.spawn; await assertClosed(ui); assert.match(ui.id('statusWhy').textContent,/异步/);
+});
+
+test('click preflights after confirmation; blocked target, changed process or background cannot dispatch', async () => {
+  const ui = fixture(); await tick(); ui.answers.push(yes); ui.samples.push({...running(),blocked:'1.1.0'}); await ui.fire('#btnUpdate');
+  assert.deepEqual(ui.ops,[]); assert.equal(ui.id('btnUpdate').disabled,true); assert.equal(ui.id('blockedItem').hidden,false);
+  for (const el of [ui.id('btnRestart'),...ui.doc.querySelectorAll('[data-act="restart"]')]) {
+    await ui.refresh(); ui.samples.push({...running(),pid:'23'}); await el.onclick(); assert.deepEqual(ui.ops,[]);
+  }
+  await ui.refresh(); const answer = deferred(); ui.answers.push(answer.promise); const click = ui.fire('[data-sw="lan"]');
+  ui.doc.hidden = true; ui.handlers.get('visibilitychange')(); ui.doc.hidden = false; ui.handlers.get('visibilitychange')(); await tick();
+  answer.resolve(yes); await click; assert.deepEqual(ui.ops,[]);
+});
+
+test('validation in settings handlers, single intent and failed readback cannot claim a saved setting', async () => {
+  const ui = fixture(); await tick(); ui.answers.push({index:1,value:'3200'}); ui.samples.push(running(),failed);
+  ui.onCommand = cmd => { assert.match(cmd,/ set AGENT2API_PROXY_PORT '3200'$/); return {errno:0}; };
+  await ui.fire('[data-inp="port"]'); assert.match(ui.messages.at(-1),/无法确认/); assert.equal(ui.id('btnToggle').disabled,true);
+  assert.equal(ui.cmds.filter(c => c.includes(' set ')).length,1);
+  await ui.refresh(); const gate = deferred(); ui.samples.push(gate.promise); const first = ui.fire('#btnRestart'); await ui.fire('#btnRestart');
+  assert.deepEqual(ui.ops,[]); gate.resolve(running()); await first; assert.deepEqual(ui.ops,['restart']);
+});
+
+test('separate live API / panel and requested LAN, unknown record never advertises LAN', async () => {
+  const ui = fixture(); await tick();
+  const drift = {...running(),lan:false,live_lan:true,live_port:'4100',live_panel_port:'4101',pending_restart:true};
+  ui.status = drift; await ui.refresh(); assert.equal(ui.id('restartBanner2').hidden,false);
+  assert.match(ui.id('lanState').textContent,/实际监听：允许局域网；请求设置：仅本机/);
+  assert.equal(ui.id('v-port').textContent,'3100'); assert.equal(ui.id('panelUrl').textContent,'http://127.0.0.1:4101/');
+  await ui.fire('[data-copy="localUrl"]'); assert.equal(ui.clipboard.at(-1),'http://127.0.0.1:4100/v1');
+  ui.onCommand = () => ({errno:0}); await ui.fire('[data-open="/m"]'); assert.match(ui.cmds.at(-1),/127\.0\.0\.1:4101\/m'/);
+  await ui.fire('[data-copy="lanUrl"]'); assert.equal(ui.clipboard.at(-1),'http://192.0.2.20:4100/v1');
+  for (const snap of [{...drift,live_listener_known:false}, {...drift,live_url_host:'not-an-ip/path'}, {...drift,live_port:'0'}, {...drift,healthy:false}]) {
+    ui.status = snap; await ui.refresh(); const n = ui.cmds.length; await ui.fire('[data-open="/"]'); await ui.fire('[data-copy="lanUrl"]'); assert.equal(ui.cmds.length,n);
+  }
+  ui.status = {...running(),lan:true,live_lan:true}; delete ui.status.live_listener_known; await ui.refresh();
+  assert.match(ui.id('lanState').textContent,/实际监听：未知.*请求设置：允许/); assert.equal(ui.id('lanItem').hidden,true);
+  assert.equal(ui.id('panelUrl').textContent,'当前不可用'); // health of API cannot vouch for a separate panel port
+  ui.status = {...running(), live_url_host:'[::1]',url_host:'[::1]'}; await ui.refresh(); assert.equal(ui.id('localUrl').textContent,'http://[::1]:3100/v1');
+});
+
+test('terminal nonzero: actual switched version, offline health and block are all visible; no retry', async () => {
+  const ui = fixture(); await tick(); ui.answers.push(yes);
+  ui.onOp = () => { ui.status = {...stopped(),core_version:'1.1.0',blocked:'1.0.0'}; return {rc:1,out:'fixture log says nothing about commit'}; };
+  await ui.fire('#btnUpdate'); const msg = ui.result(); assert.match(msg,/返回 1/); assert.match(msg,/实际内核：v1\.1\.0/);
+  assert.match(msg,/服务已停止/); assert.match(msg,/自动更新跳过：v1\.0\.0/); assert.doesNotMatch(msg,/未安装更新/);
+  // Assert the canonical V2 command actually submitted, not the former runOp(q(tag)) call boundary.
+  assert.deepEqual(ui.ops,['update v1.1.0']); assert.equal(ui.id('btnUpdate').disabled,true);
+});
+
+test('terminal readback failure, pending progress and lost record are distinct, including resumed results', async () => {
+  const ui = fixture(); await tick(); ui.onOp = () => { ui.samples.push(failed); return {rc:0,out:'success-looking text'}; };
+  await ui.fire('#btnCheck'); assert.match(ui.result(),/返回 0.*复核失败/s); assert.equal(ui.id('btnCheck').disabled,true);
+  ui.samples.push({...running(),updating:true,healthy:false}); await ui.run(`finishOpResult('update',{rc:1,out:'x'},true)`);
+  assert.match(ui.result(),/仍在进行/); assert.match(ui.result(),/健康检查未通过/);
+  await ui.run(`finishOpResult('rollback',{rc:-2,out:'timeout'},true)`); assert.match(ui.result(),/可能在后台运行/);
+  await ui.run(`finishOpResult('rollback',{rc:-3,out:'lost'},true)`); assert.match(ui.result(),/结果未知/); assert.deepEqual(ui.ops,['check-update']);
+});
+
+test('rollback requires a second, still-current DB confirmation; never auto-resubmits a resumed result', async () => {
+  for (const decision of ['cancel','changed','confirm']) {
+    const ui = fixture(); await tick(); ui.onOp = cmd => ({rc:cmd === 'rollback' ? 2 : 1,out:'no parseable hint'});
+    ui.answers.push(yes, decision === 'cancel' ? {index:0} : yes);
+    if (decision === 'changed') ui.samples.push(running(),running(),{...running(),db_backup:'another backup'});
+    await ui.fire('#rollbackItem'); assert.match(ui.dialogs.at(-1).summary,/密钥.*丢失/); assert.match(ui.dialogs.at(-1).summary,/2026-02-01/);
+    assert.deepEqual(ui.ops, decision === 'confirm' ? ['rollback',`rollback --with-db-if ${'01'.repeat(16)} ${'a'.repeat(64)}`] : ['rollback']);
+    const count = ui.dialogs.length; await ui.run(`finishOpResult('rollback',{rc:2,out:'x'},true)`); assert.equal(ui.dialogs.length,count);
+  }
+});
+
+test('log filters AND locally, redact or preserve whole original on copy and export, never jump a reader to bottom', async () => {
+  const ui = fixture(); await tick(); ui.samples.push(failed); await ui.refresh();
+  const raw = 'INFO [a.*] public\nWARN [a.*] token=sample-value <log-fixture>\nERROR other\n';
+  ui.onCommand = cmd => { assert.match(cmd,/ log 300$/); return {stdout:raw}; };
+  const n = ui.cmds.length; await ui.fire('#btnLogRefresh'); const out = ui.id('logOut'); out.scrollHeight = 900; out.clientHeight = 100; out.scrollTop = 41;
+  ui.id('logQuery').value = '[A.*]'; ui.id('logQuery').oninput(); ui.id('logLevel').value = 'warn'; ui.id('logLevel').onchange();
+  assert.match(out.textContent,/^WARN.*\[已隐藏\].*<log-fixture>$/); assert.match(ui.id('logState').textContent,/1 \/ 3 行/);
+  await ui.fire('#btnLogCopy'); assert.match(ui.clipboard.at(-1),/^INFO/);
+  assert.equal(ui.clipboard.at(-1),raw.replace(/token=\S+/, 'token=[已隐藏]'));
+  ui.id('logQuery').value = 'no such line'; ui.id('logQuery').oninput(); assert.match(out.textContent,/没有匹配/);
+  await ui.fire('#btnLogExport'); assert.equal(await ui.blobs.at(-1).text(),ui.clipboard.at(-1));
+  ui.id('logRedact').checked = false; ui.id('logRedact').onchange(); await ui.fire('#btnLogCopy'); await ui.fire('#btnLogExport');
+  assert.equal(ui.clipboard.at(-1),raw); assert.equal(await ui.blobs.at(-1).text(),raw); assert.match(ui.downloads.at(-1).name,/-raw\.txt$/);
+  assert.equal(out.scrollTop,41); assert.equal(ui.cmds.length,n+1); assert.ok(ui.htmlWrites.every(t => !t.includes('log-fixture')));
+  ui.onCommand = () => failed; await ui.fire('#btnLogRefresh'); assert.match(ui.id('logState').textContent,/读取失败/);
+  assert.equal(ui.id('btnLogCopy').disabled,true); const copied = ui.clipboard.length; await ui.fire('#btnLogCopy'); assert.equal(ui.clipboard.length,copied);
+});
+
+test('late log response stays with its tab; switching/revisiting diagnostic does not run it', async () => {
+  const ui = fixture(); await tick(); const delay = deferred();
+  ui.onCommand = cmd => cmd.endsWith(' log 300') ? delay.promise : {stdout:'supervisor only'};
+  const pending = ui.fire('#btnLogRefresh'); await ui.run(`setLogTab('sup')`); delay.resolve({stdout:'gateway only'}); await pending;
+  assert.equal(ui.id('logOut').textContent,'supervisor only');
+  for (const tab of ['doctor','probe','doctor']) await ui.run(`setLogTab('${tab}')`); assert.deepEqual(ui.ops,[]);
+  await ui.fire('#btnLogRefresh'); assert.deepEqual(ui.ops,['doctor']); assert.match(ui.id('logState').textContent,/返回 0/);
+});
+
+test('a failed read invalidates an open confirmation even if a later snapshot looks identical', async () => {
+  const ui = fixture(); await tick(); const answer = deferred(); ui.answers.push(answer.promise);
+  const click = ui.fire('#btnToggle'); ui.samples.push(failed); await ui.refresh(); await ui.refresh();
+  answer.resolve(yes); await click; assert.deepEqual(ui.ops,[]);
+});
+
+test('terminal readback queues behind a pre-existing read; reports explicit pending, not a guessed failure', async () => {
+  const ui = fixture(); await tick(); const earlier = deferred(); ui.samples.push(earlier.promise,{...stopped(),core_version:'0.9.0',transaction_pending:true});
+  const first = ui.refresh(); const receipt = ui.run(`finishOpResult('rollback',{rc:1,out:'human text only'},true)`);
+  earlier.resolve(running()); await first; await receipt; assert.match(ui.result(),/实际内核：v0\.9\.0/); assert.match(ui.result(),/待处理的内核或数据库事务/);
+  assert.equal(ui.id('btnUpdate').disabled,true); assert.equal(ui.id('rollbackItem').getAttribute('aria-disabled'),'true'); assert.deepEqual(ui.ops,[]);
+});
+
+test('keyboard activation follows the same gate; a progress sheet has a name and indeterminate time', async () => {
+  const ui = fixture(); await tick(); const row = ui.row('[data-inp="port"]'), ev = {key:'Enter',preventDefault(){}};
+  row.events.keydown[0](ev); await tick(); assert.equal(ui.dialogs.at(-1).title,'API 端口');
+  ui.samples.push(failed); await ui.refresh(); const count = ui.dialogs.length; row.events.keydown[0](ev); assert.equal(ui.dialogs.length,count); assert.equal(row.tabIndex,-1);
+  const sheet = ui.run(`sheet('<div class="prog"><div class="ring"></div><div class="pt"></div><div class="ps"></div></div><pre class="plog"></pre>')`);
+  assert.equal(sheet.d.getAttribute('aria-labelledby'),sheet.d.querySelector('.pt').id); assert.equal(sheet.d.querySelector('.ps').getAttribute('role'),'timer');
+  assert.ok(sheet.d.classList.contains('progress-sheet')); sheet.close();
+});
+
+test('old or unreadable task protocol: real status/logs remain readable, every mutation stays closed', async () => {
+  const ui = fixture({protocol:'v1'}); await tick();
+  assert.match(ui.id('heroT').textContent,/健康检查通过/); assert.match(ui.id('statusWhy').textContent,/V2.*仅供读取/);
+  const before = ui.cmds.length;
+  for (const selector of writes) { const el = ui.row(selector); assert.equal(el.getAttribute('aria-disabled'),'true',selector); await el.onclick(); }
+  await ui.run(`setLogTab('doctor')`); assert.equal(ui.id('btnLogRefresh').disabled,true); await ui.fire('#btnLogRefresh');
+  assert.equal(ui.cmds.length,before); assert.deepEqual(ui.ops,[]); assert.deepEqual(ui.dialogs,[]);
+  ui.onCommand = () => ({stdout:'offline supervisor sample'}); await ui.run(`setLogTab('sup')`);
+  assert.equal(ui.id('logOut').textContent,'offline supervisor sample');
+  assert.ok(ui.cmds.every(c => / (status-json|uiop status|supervisor-log 200)$/.test(c)));
+  ui.protocol = 'v2'; await ui.fire('#staleBanner'); assert.equal(ui.id('btnRestart').disabled,false);
+  ui.protocol = 'v1'; ui.answers.push({index:1,value:'3200'}); await ui.fire('[data-inp="port"]');
+  assert.equal(ui.cmds.some(c => c.includes(' set ')),false); assert.match(ui.id('statusWhy').textContent,/仅供读取/);
+});
+
+test('start, restart and LAN rc 75: acknowledge exactly one submit, separate later health and actual from desired', async () => {
+  for (const [cmd,selector] of [['start','#btnToggle'],['restart','#btnRestart'],['lan on','[data-sw="lan"]']]) {
+    const ui = fixture({status:cmd === 'start' ? stopped() : running()}); await tick(); ui.answers.push(yes);
+    ui.onOp = () => { ui.status = {...running(), healthy:cmd === 'restart', lan:true, live_listener_known:false,
+      live_lan:null, live_port:null, live_panel_port:null, live_url_host:null, pending_restart:null}; return {rc:75,out:'output is not a health receipt'}; };
+    await ui.fire(selector); assert.deepEqual(ui.ops,[cmd]); const receipt = ui.id('opReceipt'); assert.equal(receipt.hidden,false);
+    assert.match(receipt.textContent,/返回 75.*已受理.*健康状态尚未确认.*不会自动重试/s);
+    assert.match(receipt.textContent,cmd === 'restart' ? /随后复核：.*健康检查通过/ : /随后复核：.*健康检查未通过/);
+    if (cmd === 'lan on') assert.match(receipt.textContent,/实际监听：未知.*请求设置：允许/);
+    assert.equal(ui.id('lanItem').hidden,true); assert.equal(ui.id('panelUrl').textContent,'当前不可用');
+    await ui.fire('#staleBanner'); assert.deepEqual(ui.ops,[cmd]);
+  }
+});
+
+test('nullable LAN is not a failed device read or an unchecked/off claim; contradictory known live data disables controls', async () => {
+  const ui = fixture({status:{...running(),lan:null,live_listener_known:false,live_lan:null,pending_restart:null}}); await tick();
+  assert.match(ui.id('snapshotStamp').textContent,/本次状态读取/); assert.equal(ui.id('snapshotStamp').hidden,false);
+  const lan = ui.row('[data-sw="lan"]'); assert.equal(lan.getAttribute('aria-checked'),'mixed'); assert.equal(lan.getAttribute('aria-disabled'),'true');
+  assert.match(ui.id('lanState').textContent,/实际监听：未知.*请求设置：未知/); assert.equal(ui.id('btnRestart').disabled,false);
+  ui.status = {...running(),live_port:'4444',pending_restart:false}; await ui.refresh(); await assertClosed(ui);
+  assert.match(ui.id('statusWhy').textContent,/记录不一致/); assert.equal(ui.id('statusNotice').hidden,false);
+  ui.status = running(); await ui.refresh(); assert.equal(ui.id('statusNotice').hidden,true); assert.equal(ui.id('btnRestart').disabled,false);
+  assert.equal(lan.getAttribute('aria-disabled'),'false'); assert.equal(lan.tabIndex,0); assert.ok(!lan.classList.contains('disabled'));
+});
+
+test('DB consent is bound to the exact rc 2 generation, not identical labels on a newer rollback', async () => {
+  const ui = fixture(); await tick(); const answer = deferred(); ui.answers.push(yes,answer.promise);
+  ui.onOp = () => ({rc:2,out:'needs a separate decision'});
+  const click = ui.fire('#rollbackItem'); await tick(); assert.equal(ui.dialogs.length,2);
+  const other = 'e'.repeat(32); ui.onWire = ([verb,id]) => verb === 'status' && !id ? {stdout:'V2 NONE '+other} : undefined;
+  answer.resolve(yes); await click; assert.deepEqual(ui.ops,['rollback']);
+  assert.match(ui.result(),/回滚任务已变化.*未提交数据库恢复/); assert.equal(ui.cmds.filter(c => c.includes(' uiop submit ')).length,1);
+});
+
+test('DB consent does not revive after an observed intervening version/backup pair returns to the original labels', async () => {
+  const ui = fixture(); await tick(); const answer = deferred(); ui.answers.push(yes,answer.promise);
+  ui.onOp = () => ({rc:2,out:'needs a separate decision'});
+  const click = ui.fire('#rollbackItem'); await tick(); assert.equal(ui.dialogs.length,2);
+  ui.samples.push({...running(),previous_version:'0.8.0'}); await ui.refresh(); await ui.refresh();
+  answer.resolve(yes); await click; assert.deepEqual(ui.ops,['rollback']);
+});
+
+test('log sharing reports only a supported download request or a confirmed clipboard write', async () => {
+  const ui = fixture(); await tick(); const raw = 'INFO public\n{"Cookie":"sid=log-credential"}\n';
+  ui.onCommand = () => ({stdout:raw}); await ui.fire('#btnLogRefresh'); const before = ui.cmds.length;
+  ui.doc.execCommand = () => false;
+  Object.defineProperty(ui.window.navigator,'clipboard',{configurable:true,get(){ throw Error('denied'); }});
+  await ui.fire('#btnLogCopy'); assert.match(ui.messages.at(-1),/未能确认复制/); assert.equal(ui.doc.querySelector('textarea'),null);
+  const copies = [];
+  Object.defineProperty(ui.window.navigator,'clipboard',{value:{writeText:async t => { copies.push(t); }}});
+  await ui.fire('#btnLogCopy'); assert.match(ui.messages.at(-1),/已复制/); assert.doesNotMatch(copies[0],/log-credential/);
+  const create = ui.doc.createElement; ui.doc.createElement = tag => { const el = create(tag); if (tag === 'a') delete el.download; return el; };
+  await ui.fire('#btnLogExport'); assert.match(ui.messages.at(-1),/不支持导出/); assert.equal(ui.downloads.length,0); assert.equal(ui.blobs.length,0);
+  ui.doc.createElement = create; await ui.fire('#btnLogExport'); assert.match(ui.messages.at(-1),/已请求导出/);
+  assert.equal(ui.downloads[0].name,'agent2api-gw-redacted.txt'); assert.equal(await ui.blobs[0].text(),copies[0]); assert.equal(ui.cmds.length,before);
+});
+
+test('even a valid task head is not permission to dispatch after the verified status expired', async () => {
+  const ui = fixture(); await tick(); const pending = deferred(); ui.onWire = ([verb]) => verb === 'status' ? pending.promise : undefined;
+  const click = ui.fire('#btnRestart'); await tick(); ui.clock += 16000; pending.resolve({stdout:'V2 NONE -'}); await click;
+  assert.deepEqual(ui.ops,[]); assert.match(ui.messages.at(-1),/未开始/); assert.equal(ui.id('btnRestart').disabled,true);
+});
+
+test('restore reads the version pair again after the task head; a non-WebUI switch need not change the generation', async () => {
+  const ui = fixture(); await tick(); const answer = deferred(); ui.answers.push(yes,answer.promise);
+  ui.onOp = () => ({rc:2,out:'needs a separate decision'});
+  const click = ui.fire('#rollbackItem'); await tick(); assert.equal(ui.dialogs.length,2);
+  ui.onWire = ([verb,id]) => { if (verb === 'status' && !id) ui.status = {...running(),core_version:'1.2.0'}; };
+  answer.resolve(yes); await click; assert.deepEqual(ui.ops,['rollback']); assert.match(ui.result(),/未提交数据库恢复/);
+  assert.equal(ui.cmds.filter(c => c.includes(' uiop submit ')).length,1);
+});
+
+test('actual restore sheet keeps keyboard focus when old sheets finish closing; Escape does not restore the DB', async () => {
+  const ui = fixture({actualDialogs:true}); await tick(); ui.onOp = () => ({rc:2,out:'compatibility unknown'});
+  const modal = () => ui.doc.querySelectorAll('.dlg').filter(d => d.getAttribute('aria-modal') === 'true').at(-1);
+  const click = ui.fire('#rollbackItem'), first = modal(); assert.equal(first.getAttribute('role'),'dialog');
+  first.querySelectorAll('.btn')[1].click(); await tick(); const second = modal();
+  assert.match(second.querySelector('.dt').textContent,/恢复数据库/); assert.match(second.querySelector('.ds').textContent,/密钥.*丢失/);
+  const cancel = second.querySelector('.btn'); assert.equal(ui.doc.activeElement,cancel); ui.advance(320);
+  assert.equal(ui.doc.activeElement,cancel); second.events.keydown[0]({key:'Escape',preventDefault(){}}); await click;
+  assert.deepEqual(ui.ops,['rollback']); assert.equal(modal(),undefined);
+});

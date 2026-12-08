@@ -1,6 +1,6 @@
 id=agent2api
 name=agent2api
-version=1.7
-versionCode=827700001
+version=1.7.1
+versionCode=827700002
 author=Agent2API KSU port · core by aimod-cc
-description=Agent2API 网关 arm64 · 模块 v1.7 · Core 3.6.1-beta.1
+description=Agent2API 网关 arm64 · 模块 v1.7.1 · Core 3.6.1-beta.1

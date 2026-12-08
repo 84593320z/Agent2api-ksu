@@ -260,11 +260,31 @@ pre.out.empty{color:var(--sum);font-family:var(--font);font-size:14px;text-align
 .plog{margin-top:16px;max-height:34vh;overflow:auto;background:var(--field);border-radius:14px;padding:12px;font:12px/1.55 var(--mono);
   white-space:pre-wrap;overflow-wrap:anywhere;color:var(--on)}
 .plog:empty{display:none}
+/* Scroll the focused dialog, not the polling output node: new progress cannot pull the reader to the end. */
+.progress-sheet .plog{max-height:none;overflow:visible}.progress-sheet .prog{position:sticky;top:0;background:var(--dlg-bg);padding-block:4px}
 .mini.tap{cursor:pointer;transition:transform .2s cubic-bezier(.22,1.1,.36,1)}
 .mini.tap:active{transform:scale(.94)}
 .mini.tap{width:100%;border:0;text-align:left;color:var(--on);font:inherit}
 :focus-visible{outline:3px solid var(--primary);outline-offset:3px}
 button.mini{cursor:pointer}
+/* Text remains legible on both neutral and tinted surfaces. Don't use opacity for navigation labels. */
+:root{--primary:#175bc3;--on-primary-soft:#154f9e;--stitle:#515d76;--field-label:#595959;--danger:#aa3024;--warn:#883e00;--ok:#146630}
+@media (prefers-color-scheme:dark){:root{--primary:#214fa9;--on-primary-soft:#b8d4ff;--stitle:#b3bdd3;--sum:#bdbdbd;--actions:#aaa;--field-label:#c4c4c4;--danger:#ffafa3;--warn:#ffbf7d;--ok:#84dfa3}.hero.bad{background:#802c26}}
+.nav button{opacity:1;color:var(--sum)}.nav button.on,.pop .opt.sel{color:var(--on-primary-soft)}
+:focus-visible,.pop .opt:focus-visible{outline-color:var(--on-primary-soft);outline-offset:-3px}
+.btn.pri:focus-visible,.chip.on:focus-visible{outline-color:white}
+.item.disabled,.btn:disabled,.act:disabled{opacity:.65;cursor:default}
+.banner .act{min-height:44px;white-space:normal}.banner .tx,.prog>div{min-width:0}
+.hero .h1,.hero .h2,.hero .h3,.prog,.item .t{overflow-wrap:anywhere}.hero .big{pointer-events:none}
+#updResultText,#opReceipt{white-space:pre-line}.dlg .dt,.dlg .ds,#opReceipt{overflow-wrap:anywhere}
+.grid2{grid-template-columns:repeat(2,minmax(0,1fr))}.item[aria-checked="mixed"] .sw::after{content:'−';text-align:center;line-height:20px;transform:translateX(10px)}
+.logtools{padding:16px;display:grid;grid-template-columns:minmax(0,2fr) minmax(7em,1fr);gap:10px;color:var(--on-sec)}
+.logtools .field{margin:4px 0 0;width:100%;min-width:0;height:44px}.logtools label{min-width:0}
+.logtools .wide{grid-column:1/-1}.logtools input[type=checkbox]{width:18px;height:18px;vertical-align:middle}
+.logstate{font-size:14px;color:var(--sum);padding:0 16px 12px}.chip{min-height:44px}.chips{scrollbar-width:thin}
+.btns{flex-wrap:wrap}.btn{min-width:0}.plog,pre.out{overscroll-behavior:contain;scrollbar-gutter:stable}
+@media (max-width:380px){.banner{align-items:flex-start;flex-wrap:wrap}.btns{gap:6px}.btn{padding:10px}.logtools{grid-template-columns:minmax(0,1fr)}.mini{padding:12px}.dlg{padding:18px}}
+@media (min-width:840px){.page,#statusNotice,.appbar .st{max-width:760px;margin-inline:auto}}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto!important;animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}}
 </style>
 </head>
@@ -272,13 +292,16 @@ button.mini{cursor:pointer}
 
 <div class="appbar" id="appbar"><div class="st" id="smallTitle">Agent2API</div></div>
 
+<div class="tip" id="snapshotStamp"></div>
+<div class="banner warn" id="statusNotice"><div class="tx" id="statusWhy" role="status">正在读取设备状态；操作暂不可用。</div><button class="act" id="staleBanner" type="button">重试读取</button></div>
+<div class="tip" id="opReceipt" role="status" hidden></div>
 <!-- ═════════════ 主页 ═════════════ -->
 <section class="page fade" data-page="home">
   <div class="ltitle">Agent2API<small id="mver"></small></div>
 
   <div class="card" id="noKsu" hidden>
-    <div class="item static"><div class="tx"><div class="t">未连接到 KernelSU</div>
-      <div class="s">请在 KernelSU 管理器的模块列表里点开本模块进入管理页。也可以在终端运行：su -c sh /data/adb/modules/agent2api/agent2api-ctl status</div></div></div>
+    <div class="item static"><div class="tx"><div class="t">模块管理页和网关面板是两个入口</div>
+      <div class="s">启停与更新：在支持异步命令的 KernelSU 管理器里打开本模块。使用网关：如果服务已在运行，可用普通浏览器访问已核实的面板地址，无需保持本页打开。</div></div></div>
   </div>
 
   <div class="hero" id="hero" role="status" aria-live="polite" aria-atomic="true">
@@ -287,10 +310,9 @@ button.mini{cursor:pointer}
     <div class="h3" id="heroS2">&nbsp;</div>
     <svg class="big" id="heroIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"></svg>
   </div>
-  <button class="banner warn" id="staleBanner" type="button" hidden></button>
 
   <div class="banner" id="restartBanner" hidden>
-    <div class="tx" id="restartText">设置已保存，重启网关后生效</div><button type="button" class="act" data-act="restart">立即重启</button>
+    <div class="tx" id="restartText">设置已保存，重启网关后生效</div><button type="button" class="act" data-act="restart" disabled>立即重启</button>
   </div>
   <div class="banner warn" id="legacyBanner" hidden>
     <div class="tx" id="legacyText">当前为兼容模式：插件子进程不可用；内核更新请使用 KernelSU 模块管理页或运行 agent2api-ctl update。</div><button type="button" class="act" data-goto="logs" data-tab="probe">查看原因</button>
@@ -303,26 +325,27 @@ button.mini{cursor:pointer}
 
   <div class="card">
     <div class="btns solo">
-      <button type="button" class="btn pri" id="btnToggle" aria-label="启动网关">启动</button>
-      <button type="button" class="btn" id="btnRestart">重启</button>
+      <button type="button" class="btn pri" id="btnToggle" disabled>等待读取</button>
+      <button type="button" class="btn" id="btnRestart" disabled>重启</button>
     </div>
   </div>
 
-  <div class="stitle">访问地址</div>
+  <div class="stitle">网关与浏览器面板</div>
+  <div class="tip" id="endpointNote">模块页只管理服务，不是网关。服务健康后在浏览器打开面板，AI 客户端使用 API 地址。</div>
   <div class="card">
-    <div class="item" data-copy="localUrl">
+    <div class="item disabled" aria-disabled="true" tabindex="-1" data-copy="localUrl">
       <div class="tx"><div class="t">本机接口地址</div><div class="s mono" id="localUrl">—</div></div>
       <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2.5"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg>
     </div>
-    <div class="item" data-copy="lanUrl" id="lanItem" hidden>
+    <div class="item disabled" aria-disabled="true" tabindex="-1" data-copy="lanUrl" id="lanItem" hidden>
       <div class="tx"><div class="t">局域网接口地址</div><div class="s mono" id="lanUrl">—</div></div>
       <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2.5"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg>
     </div>
-    <div class="item" data-open="/">
-      <div class="tx"><div class="t">打开管理面板</div><div class="s">注册管理员、创建网关密钥、添加账号</div></div>
+    <div class="item disabled" aria-disabled="true" tabindex="-1" data-open="/">
+      <div class="tx"><div class="t">打开管理面板</div><div class="s mono" id="panelUrl">等待读取面板地址</div></div>
       <svg class="chev" viewBox="0 0 9 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 1.5 7.5 8l-6 6.5"/></svg>
     </div>
-    <div class="item" data-open="/m">
+    <div class="item disabled" aria-disabled="true" tabindex="-1" data-open="/m">
       <div class="tx"><div class="t">打开手机版面板</div><div class="s">适合竖屏操作的精简界面</div></div>
       <svg class="chev" viewBox="0 0 9 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 1.5 7.5 8l-6 6.5"/></svg>
     </div>
@@ -334,7 +357,7 @@ button.mini{cursor:pointer}
     <div class="item static"><div class="tx"><div class="t">内核版本</div></div><div class="val" id="infoCore">—</div></div>
     <div class="item static"><div class="tx"><div class="t">进程号</div></div><div class="val" id="infoPid">—</div></div>
     <div class="item" id="guideItem">
-      <div class="tx"><div class="t">首次使用指引</div><div class="s">三步接入你的 AI 客户端</div></div>
+      <div class="tx"><div class="t">首次使用指引</div><div class="s">四步完成本机注册、创建密钥、添加账号和客户端接入</div></div>
       <svg class="chev" viewBox="0 0 9 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 1.5 7.5 8l-6 6.5"/></svg>
     </div>
   </div>
@@ -344,25 +367,25 @@ button.mini{cursor:pointer}
 <section class="page fade" data-page="settings" hidden>
   <div class="ltitle">设置</div>
   <div class="banner" id="restartBanner2" hidden>
-    <div class="tx" id="restartText2">设置已保存，重启网关后生效</div><button type="button" class="act" data-act="restart">立即重启</button>
+    <div class="tx" id="restartText2">设置已保存，重启网关后生效</div><button type="button" class="act" data-act="restart" disabled>立即重启</button>
   </div>
 
   <div class="stitle">网络</div>
   <div class="card">
-    <div class="item" data-sw="lan"><div class="tx"><div class="t">允许局域网访问</div><div class="s">同一 Wi-Fi 下的其它设备也能使用本机网关</div></div><div class="sw" id="sw-lan"></div></div>
-    <div class="item" data-inp="port"><div class="tx"><div class="t">端口</div><div class="s">网关与管理面板共用</div></div><div class="val" id="v-port">—</div>
+    <div class="item disabled" aria-disabled="true" tabindex="-1" data-sw="lan"><div class="tx"><div class="t">允许局域网访问（请求设置）</div><div class="s" id="lanState">实际监听：未知；请求设置：未知</div></div><div class="sw" id="sw-lan"></div></div>
+    <div class="item disabled" aria-disabled="true" tabindex="-1" data-inp="port"><div class="tx"><div class="t">API 端口（请求设置）</div><div class="s" id="portState">面板可使用独立端口</div></div><div class="val" id="v-port">—</div>
       <svg class="chev" viewBox="0 0 9 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 1.5 7.5 8l-6 6.5"/></svg></div>
-    <div class="item" data-inp="dns"><div class="tx"><div class="t">域名解析服务器</div><div class="s" id="v-dns">—</div></div>
+    <div class="item disabled" aria-disabled="true" tabindex="-1" data-inp="dns"><div class="tx"><div class="t">域名解析服务器</div><div class="s" id="v-dns">—</div></div>
       <svg class="chev" viewBox="0 0 9 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 1.5 7.5 8l-6 6.5"/></svg></div>
-    <div class="item" data-inp="proxy"><div class="tx"><div class="t">出网代理</div><div class="s" id="v-proxy">—</div></div>
+    <div class="item disabled" aria-disabled="true" tabindex="-1" data-inp="proxy"><div class="tx"><div class="t">出网代理</div><div class="s" id="v-proxy">—</div></div>
       <svg class="chev" viewBox="0 0 9 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 1.5 7.5 8l-6 6.5"/></svg></div>
   </div>
 
   <div class="stitle">运行</div>
   <div class="card">
-    <div class="item" data-sw="autostart"><div class="tx"><div class="t">开机自启</div><div class="s">手机开机后自动在后台运行网关</div></div><div class="sw" id="sw-autostart"></div></div>
-    <div class="item" data-sw="awake"><div class="tx"><div class="t">保持唤醒</div><div class="s">息屏后也能及时响应请求、按时签到，但更耗电</div></div><div class="sw" id="sw-awake"></div></div>
-    <div class="item" data-sw="captcha"><div class="tx"><div class="t">登录人机验证</div><div class="s">登录管理面板时需要完成验证</div></div><div class="sw" id="sw-captcha"></div></div>
+    <div class="item disabled" aria-disabled="true" tabindex="-1" data-sw="autostart"><div class="tx"><div class="t">开机自启</div><div class="s">手机开机后自动在后台运行网关</div></div><div class="sw" id="sw-autostart"></div></div>
+    <div class="item disabled" aria-disabled="true" tabindex="-1" data-sw="awake"><div class="tx"><div class="t">保持唤醒</div><div class="s">息屏后也能及时响应请求、按时签到，但更耗电</div></div><div class="sw" id="sw-awake"></div></div>
+    <div class="item disabled" aria-disabled="true" tabindex="-1" data-sw="captcha"><div class="tx"><div class="t">登录人机验证</div><div class="s">登录管理面板时需要完成验证</div></div><div class="sw" id="sw-captcha"></div></div>
   </div>
 
   <div class="stitle">关于</div>
@@ -401,19 +424,19 @@ button.mini{cursor:pointer}
 
   <div class="stitle">更新方式</div>
   <div class="card">
-    <div class="item" data-dd="channel"><div class="tx"><div class="t">更新通道</div><div class="s" id="s-channel">只接收正式版</div></div><div class="val" id="v-channel">—</div>
+    <div class="item disabled" aria-disabled="true" tabindex="-1" data-dd="channel"><div class="tx"><div class="t">更新通道</div><div class="s" id="s-channel">只接收正式版</div></div><div class="val" id="v-channel">—</div>
       <svg class="updown" viewBox="0 0 12 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6 6 2.5 9.5 6M2.5 10 6 13.5 9.5 10"/></svg></div>
-    <div class="item" data-dd="autoupd"><div class="tx"><div class="t">自动更新</div><div class="s">每 6 小时检查一次，新版本起不来会自动回滚</div></div><div class="val" id="v-autoupd">—</div>
+    <div class="item disabled" aria-disabled="true" tabindex="-1" data-dd="autoupd"><div class="tx"><div class="t">自动更新</div><div class="s">每 6 小时检查一次，新版本起不来会自动回滚</div></div><div class="val" id="v-autoupd">—</div>
       <svg class="updown" viewBox="0 0 12 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6 6 2.5 9.5 6M2.5 10 6 13.5 9.5 10"/></svg></div>
-    <div class="item" data-dd="autohour" id="hourItem"><div class="tx"><div class="t">自动安装时段</div><div class="s">只在这个时段内安装，避免打断使用</div></div><div class="val" id="v-autohour">—</div>
+    <div class="item disabled" aria-disabled="true" tabindex="-1" data-dd="autohour" id="hourItem"><div class="tx"><div class="t">自动安装时段</div><div class="s">只在这个时段内安装，避免打断使用</div></div><div class="val" id="v-autohour">—</div>
       <svg class="updown" viewBox="0 0 12 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6 6 2.5 9.5 6M2.5 10 6 13.5 9.5 10"/></svg></div>
-    <div class="item" data-inp="mirror"><div class="tx"><div class="t">下载加速</div><div class="s" id="v-mirror">—</div></div>
+    <div class="item disabled" aria-disabled="true" tabindex="-1" data-inp="mirror"><div class="tx"><div class="t">下载加速</div><div class="s" id="v-mirror">—</div></div>
       <svg class="chev" viewBox="0 0 9 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 1.5 7.5 8l-6 6.5"/></svg></div>
   </div>
 
   <div class="stitle">版本管理</div>
   <div class="card">
-    <div class="item" id="rollbackItem"><div class="tx"><div class="t danger" id="rollbackT">回滚到上一个版本</div><div class="s" id="rollbackS">暂无可回滚的版本</div></div>
+    <div class="item disabled" id="rollbackItem" aria-disabled="true" tabindex="-1"><div class="tx"><div class="t danger" id="rollbackT">回滚到上一个版本</div><div class="s" id="rollbackS">等待读取版本快照</div></div>
       <svg class="chev" viewBox="0 0 9 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 1.5 7.5 8l-6 6.5"/></svg></div>
     <div class="item static" id="blockedItem" hidden><div class="tx"><div class="t">已跳过的版本</div><div class="s" id="blockedS"></div></div></div>
     <div class="item static" id="dbItem" hidden><div class="tx"><div class="t">数据库备份</div><div class="s" id="dbS"></div></div></div>
@@ -432,13 +455,23 @@ button.mini{cursor:pointer}
     <button type="button" class="chip" data-tab="doctor" role="tab" aria-selected="false" aria-controls="logOut" tabindex="-1">环境自检</button>
     <button type="button" class="chip" data-tab="probe" role="tab" aria-selected="false" aria-controls="logOut" tabindex="-1">隔离环境自检</button>
   </div>
-  <div class="card"><pre class="out empty" id="logOut">选择上方的类别查看</pre></div>
+  <div class="card">
+    <div class="logtools">
+      <label>包含文字<input class="field" id="logQuery" type="search" placeholder="本地匹配，不区分大小写" autocomplete="off" spellcheck="false"></label>
+      <label>级别<select class="field" id="logLevel"><option value="">全部</option><option value="error">错误</option><option value="warn">警告</option><option value="info">信息</option><option value="debug">调试</option></select></label>
+      <label class="wide"><input type="checkbox" id="logRedact" checked> 隐藏常见凭据（显示、复制和导出）</label>
+    </div>
+    <div class="logstate" id="logState" role="status">尚未读取</div>
+    <pre class="out empty" id="logOut" role="tabpanel" tabindex="0" aria-label="当前日志">尚未读取</pre>
+  </div>
   <div class="card">
     <div class="btns solo">
-      <button type="button" class="btn" id="btnLogCopy">复制</button>
-      <button type="button" class="btn pri" id="btnLogRefresh">刷新</button>
+      <button type="button" class="btn" id="btnLogCopy" disabled>复制整份</button>
+      <button type="button" class="btn" id="btnLogExport" disabled>导出整份</button>
+      <button type="button" class="btn pri" id="btnLogRefresh" disabled>刷新</button>
     </div>
   </div>
+  <div class="tip">只处理本次读取的日志片段。筛选不影响整份复制或导出，不修改日志文件。自动隐藏不能识别所有秘密，分享前请复查。</div>
 </section>
 
 <!-- 底部导航 -->
@@ -458,10 +491,9 @@ button.mini{cursor:pointer}
 <script>
 const CTL = 'sh /data/adb/modules/agent2api/agent2api-ctl';
 const $ = id => document.getElementById(id);
-const ksuPresent = typeof window.ksu !== 'undefined';
-// ksu.exec is synchronous and freezes the WebView; this UI requires the async spawn bridge.
-const hasKsu = ksuPresent && typeof window.ksu.spawn === 'function';
-const hasSpawn = hasKsu;
+// A bridge can disappear while a sheet is open. Never fall back to synchronous exec.
+const hasBridge = () => !!window.ksu && typeof window.ksu.spawn === 'function';
+const bridgeMessage = () => window.ksu ? 'KernelSU 缺少异步命令接口。请升级管理器后重试。' : '普通浏览器预览：这里不是网关面板，不能读取或控制设备。请从 KernelSU 模块页进入。';
 let S = null, refreshing = false, page = 'home', logTab = 'gw', opActive = false;
 
 // 本地存储在部分 WebView / 预览环境里不可用：读写失败时只在内存里记
@@ -484,7 +516,6 @@ window.addEventListener('unhandledrejection', e => toast('页面出错：' + ((e
 
 /* ── 执行命令 ─────────────────────────────────────────────────
    只用异步的 ksu.spawn。耗时操作在后台执行，页面只轮询任务进度。 */
-const frame = () => new Promise(r => requestAnimationFrame(() => setTimeout(r, 16)));
 let seq = 0;
 function spawnSh(cmd, timeout) {
   return new Promise(resolve => {
@@ -492,23 +523,30 @@ function spawnSh(cmd, timeout) {
     const out = [], err = []; let done = false, timer = null;
     const fin = (errno, extra) => {
       if (done) return; done = true; clearTimeout(timer);
-      setTimeout(() => { try { delete window[name]; } catch (e) {} }, 1000);
+      // A timeout stops waiting, not the native command. Sink late callbacks on
+      // their original name; they must not complete (or append to) another call.
+      const sink = { emit() {} };
+      window[name] = { stdout: sink, stderr: sink, ...sink };
+      setTimeout(() => { delete window[name]; }, errno < 0 ? 60000 : 1000);
       if (extra) err.push(extra);
       resolve({ errno, stdout: out.join('\n'), stderr: err.join('\n') });
     };
     window[name] = {
-      stdout: { emit: (ev, d) => { if (ev === 'data') out.push(d); } },
-      stderr: { emit: (ev, d) => { if (ev === 'data') err.push(d); } },
-      emit: (ev, v) => { if (ev === 'exit') fin(+v); },
+      stdout: { emit: (ev, d) => { if (!done && ev === 'data') out.push(d); } },
+      stderr: { emit: (ev, d) => { if (!done && ev === 'data') err.push(d); } },
+      emit: (ev, v) => {
+        if (ev === 'exit') fin(/^\d+$/.test(String(v)) && Number.isSafeInteger(+v) ? +v : -1);
+        else if (ev === 'error') fin(-1, String(v));
+      },
     };
     timer = setTimeout(() => fin(-2, '执行超时'), timeout);
-    try { ksu.spawn(cmd, '', '{}', name); } catch (e) { fin(-1, String(e)); }
+    try { window.ksu.spawn(cmd, '', '{}', name); } catch (e) { fin(-1, String(e)); }
   });
 }
 
+// Check the live bridge at dispatch. In particular, never defer a submit onto a paint frame.
 async function sh(cmd, timeout = 30000) {
-  if (!hasKsu) return { errno: -3, stdout: '', stderr: ksuPresent ? '请更新 KernelSU 以启用异步 shell；同步桥接不会被调用。' : '未连接到 KernelSU' };
-  await frame();
+  if (!hasBridge()) return { errno: -3, stdout: '', stderr: bridgeMessage() };
   return spawnSh(cmd, timeout);
 }
 
@@ -516,7 +554,7 @@ const q = v => "'" + String(v).replace(/'/g, "'\\''") + "'";
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const lastLine = r => ((r.stderr || r.stdout || '').trim().split('\n').pop() || '未知错误').replace(/^❌\s*/, '');
 function toast(msg) {
-  try { if (hasKsu && ksu.toast) return ksu.toast(String(msg)); } catch (e) {}
+  try { if (hasBridge() && ksu.toast) return ksu.toast(String(msg)); } catch (e) {}
   const t = $('toast'); t.textContent = msg; t.classList.add('show');
   clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), 2200);
 }
@@ -575,7 +613,7 @@ function syncRestartBanner() {
   }
   const listenerPending = !!(S && S.running && listenerState(S).pendingRestart === true);
   const show = localShow || listenerPending;
-  const message = listenerPending ? '监听地址设置尚未应用；当前仍使用运行中地址' : '设置已保存，重启网关后生效';
+  const message = listenerPending ? '监听设置待重启。' + exposure(S, listenerState(S)) : '设置已保存，重启网关后生效';
   $('restartText').textContent = message; $('restartText2').textContent = message;
   $('restartBanner').hidden = !show; $('restartBanner2').hidden = !show;
 }
@@ -589,17 +627,26 @@ function sheet(html) {
   hiddenSiblings.forEach(({ el }) => { el.inert = true; el.setAttribute('aria-hidden', 'true'); });
   const mask = document.createElement('div'); mask.className = 'mask'; mask.setAttribute('aria-hidden', 'true');
   const d = document.createElement('div'); d.className = 'dlg'; d.setAttribute('role', 'dialog'); d.setAttribute('aria-modal', 'true'); d.setAttribute('tabindex', '-1'); d.innerHTML = html;
+  const progress = d.querySelector('.prog');
+  if (progress) {
+    d.classList.add('progress-sheet'); const title = progress.querySelector('.pt'), time = progress.querySelector('.ps');
+    title.id = 'progress-' + (++seq); d.setAttribute('aria-labelledby', title.id);
+    time.setAttribute('role','timer'); time.id = title.id + '-time'; d.setAttribute('aria-describedby',time.id);
+    progress.querySelector('.ring').setAttribute('aria-hidden','true');
+  }
   document.body.append(mask, d);
-  requestAnimationFrame(() => { mask.classList.add('show'); d.classList.add('show'); });
   let closed = false;
+  requestAnimationFrame(() => { if (!closed) { mask.classList.add('show'); d.classList.add('show'); } });
   return { mask, d, close() {
     if (closed) return; closed = true;
-    mask.classList.remove('show'); d.classList.remove('show');
+    mask.classList.remove('show'); d.classList.remove('show'); d.inert = true; d.removeAttribute('aria-modal');
     hiddenSiblings.forEach(({ el, inert, ariaHidden }) => {
       el.inert = inert;
       if (ariaHidden === null) el.removeAttribute('aria-hidden'); else el.setAttribute('aria-hidden', ariaHidden);
     });
-    setTimeout(() => { mask.remove(); d.remove(); if (previousFocus && previousFocus.focus) previousFocus.focus(); }, 320);
+    previousFocus?.focus({preventScroll:true}); d.setAttribute('aria-hidden','true');
+    // Only remove on animation end; a new confirmation may already own focus by then.
+    setTimeout(() => { mask.remove(); d.remove(); }, 320);
   } };
 }
 function dialog({ title, summary, left, input, buttons = [{ text: '取消' }, { text: '确定', pri: true }] }) {
@@ -617,7 +664,7 @@ function dialog({ title, summary, left, input, buttons = [{ text: '取消' }, { 
       if (input.type === 'url') f.inputMode = 'url';
       f.setAttribute('aria-label', input.label || title); f.setAttribute('aria-describedby', 'dialog-error-' + seq);
       d.querySelector('.ferr').id = 'dialog-error-' + seq;
-      setTimeout(() => f.focus(), 300);
+      setTimeout(() => { if (!d.inert) f.focus(); }, 300);
     }
     const close = v => { s.close(); resolve(v); };
     buttons.forEach((b, i) => {
@@ -674,8 +721,8 @@ function dropdown(anchor, opts, current) {
       if (closed) return; closed = true;
       p.removeEventListener('keydown', onKey);
       anchor.setAttribute('aria-expanded', 'false');
-      p.classList.remove('show');
-      setTimeout(() => { p.remove(); mask.remove(); if (previousFocus && previousFocus.focus) previousFocus.focus(); }, 180);
+      p.classList.remove('show'); p.inert = true; previousFocus?.focus({preventScroll:true});
+      setTimeout(() => { p.remove(); mask.remove(); }, 180);
       resolve(v);
     };
     p.addEventListener('keydown', onKey);
@@ -689,183 +736,365 @@ function dropdown(anchor, opts, current) {
     p.style.top = top + 'px';
     const sel = p.querySelector('.sel') || optEls[0];
     if (sel) { p.scrollTop = sel.offsetTop - 60; }
-    requestAnimationFrame(() => { p.classList.add('show'); if (sel) sel.focus(); });
+    requestAnimationFrame(() => { if (!closed) { p.classList.add('show'); if (sel) sel.focus(); } });
   });
 }
 
 /* ── 后台长任务（启动 / 停止 / 重启 / 更新 / 回滚 / 检查更新 / 自检） ─────────────
    命令在手机后台独立运行，页面每秒取一次进度；关掉管理页任务也会继续，再打开时自动接上。 */
 const OP_TITLES = { start: '正在启动网关', stop: '正在停止网关', restart: '正在重启网关', update: '正在更新内核',
-  rollback: '正在回滚内核', 'check-update': '正在检查更新', doctor: '正在环境自检', 'probe-root': '正在检查隔离运行环境' };
-async function pollOp() {
-  const r = await sh(CTL + ' uiop poll 120', 12000);
-  const lines = (r.stdout || '').split('\n');
-  const st = (lines[0] || '').trim().match(/^(RUNNING|LOST|NONE|DONE ([0-9]+))$/);
-  if (r.errno !== 0 || !st) return { state: 'UNAVAILABLE', out: r.errno !== 0 ? lastLine(r) : '后台任务状态无效' };
-  return { state: st[2] == null ? st[1] : 'DONE', rc: st[2] == null ? null : +st[2], cmd: (lines[1] || '').trim(), secs: +lines[2] || 0, out: lines.slice(3).join('\n').trim() };
+  rollback: '正在回滚内核', lan: '正在修改局域网访问设置', 'check-update': '正在检查更新', doctor: '正在环境自检', 'probe-root': '正在检查隔离运行环境' };
+const opTicketSlot = 'a2a.uiop.v2';
+const requestId = s => typeof s === 'string' && /^[a-f0-9]{32}$/.test(s);
+const opId = s => requestId(s) || (typeof s === 'string' && /^[a-zA-Z0-9]{6}$/.test(s));
+const rollbackRestore = /^rollback --with-db-if ([0-9a-f]{32}) ([0-9a-f]{64})$/;
+function opCommand(s) {
+  if (typeof s !== 'string' || /[\r\n]/.test(s)) return null;
+  if (/^(start|stop|restart|check-update|doctor|probe-root|lan (on|off)|rollback( --with-db)?)$/.test(s)) return s;
+  if (rollbackRestore.test(s)) return s;
+  // The update button supplies q(tag). Accept only a literal token, not shell syntax.
+  const m = /^update ('?)(v[0-9][a-zA-Z0-9.-]{0,78})\1$/.exec(s);
+  return m ? 'update ' + m[2] : null;
 }
-// opts: { title, live: 显示进度输出, quiet: 不弹进度框（自己处理输出）, onOutput(text) }
+let viewTicket = '';
+function savedOp() {
+  let raw = viewTicket;
+  try { raw = window.sessionStorage.getItem(opTicketSlot) || raw; } catch (_) {}
+  const parts = (raw || store.get(opTicketSlot) || '').split('\n'), [id, cmd] = parts;
+  // Six-character IDs may be observed, but were never issued by this WebUI.
+  return parts.length === 2 && requestId(id) && opCommand(cmd) === cmd ? { id, cmd } : null;
+}
+function rememberOp(op) {
+  // A second WebView can change the shared reopen hint, not this view's intent.
+  viewTicket = op.id + '\n' + op.cmd;
+  try { window.sessionStorage.setItem(opTicketSlot, viewTicket); } catch (_) {}
+  store.set(opTicketSlot, viewTicket);
+}
+function forgetOp(op) {
+  const raw = op.id + '\n' + op.cmd;
+  if (viewTicket === raw) viewTicket = '';
+  try { if (window.sessionStorage.getItem(opTicketSlot) === raw) window.sessionStorage.removeItem(opTicketSlot); } catch (_) {}
+  if (store.get(opTicketSlot) === raw) store.set(opTicketSlot, '');
+}
+const opDelay = ms => new Promise(r => setTimeout(r, ms));
+// Pass only literal protocol words. Do not queue a submit on an animation frame.
+function opCall(verb, ...args) {
+  if (!['submit', 'status', 'clear-if', 'rollback-plan'].includes(verb) || !args.every(s => typeof s === 'string' && /^[a-zA-Z0-9.-]+$/.test(s))) throw Error('无效的后台任务参数');
+  return sh(CTL + ' uiop ' + [verb, ...args].join(' '), 3500);
+}
+let opSerial = 0, opVisibility = 0, pageAway = false, lastHandled = '';
+const opHidden = () => document.hidden || pageAway;
+window.addEventListener('pagehide', () => { pageAway = true; ++opVisibility; invalidate('已离开页面，需重新读取状态'); });
+window.addEventListener('pageshow', () => { if (pageAway) { pageAway = false; if (!opHidden() && !opActive) reconnect(); } });
+document.addEventListener('visibilitychange', () => { if (document.hidden) ++opVisibility; });
+function opForeground() {
+  if (!opHidden()) return Promise.resolve();
+  return new Promise(resolve => {
+    const back = () => { if (!opHidden()) {
+      document.removeEventListener('visibilitychange', back); window.removeEventListener('pageshow', back); resolve();
+    } };
+    document.addEventListener('visibilitychange', back); window.addEventListener('pageshow', back);
+  });
+}
+async function pollOp(id) {
+  const invalid = { state: 'UNAVAILABLE', out: '后台任务状态无效' };
+  if (id !== undefined && !opId(id)) return invalid;
+  const r = id ? await opCall('status', id) : await opCall('status');
+  if (r.errno !== 0) return { state: 'UNAVAILABLE', out: lastLine(r) };
+  const lines = r.stdout.replace(/\r\n/g, '\n').split('\n');
+  const m = /^V2 (NONE|STALE|UNKNOWN|RUNNING|DONE|LOST) ([-a-zA-Z0-9]+)(?: (\d{1,3}))?$/.exec(lines[0]);
+  if (!m || (m[3] !== undefined) !== (m[1] === 'DONE') || +m[3] > 255) return invalid;
+  const [, state, found, rc] = m;
+  if (!opId(found) && !(found === '-' && (state === 'NONE' || state === 'UNKNOWN'))) return invalid;
+  if (id && found !== id) return { state: 'STALE', id, out: '' }; // no foreign payload
+  if (state === 'NONE' || state === 'STALE' || state === 'UNKNOWN') {
+    if (lines.slice(1).some(line => line !== '') || (state === 'STALE' && !id)) return invalid;
+    return { state, id: found, out: '' };
+  }
+  if (!lines[1] || opCommand(lines[1]) !== lines[1] || !/^\d+$/.test(lines[2] || '') || !Number.isSafeInteger(+lines[2])) return invalid;
+  return { state, id: found, cmd: lines[1], rc: rc === undefined ? null : +rc, secs: +lines[2], out: lines.slice(3).join('\n').trim() };
+}
+function opSheet(title) {
+  const ui = sheet('<div class="prog"><div class="ring"></div><div><div class="pt"></div><div class="ps">请稍候…</div></div></div><pre class="plog"></pre>');
+  ui.d.querySelector('.pt').textContent = title || '正在处理';
+  ui.d.addEventListener('keydown', e => { if (e.key === 'Tab') { e.preventDefault(); ui.d.focus(); } });
+  ui.d.focus(); return ui;
+}
+const opBusy = '已有后台任务在运行，本次操作未开始。请任务完成后重试。';
+const protocolUnknown = '尚未确认控制脚本的 V2 任务协议；仅供读取。请重试读取或同时更新模块与管理页。';
+let taskNotice = protocolUnknown;
+function noteTaskHead(p) {
+  // STALE is a valid V2 reply to a pinned read, not an old protocol. Each new
+  // explicit write still checks the unscoped current head before dispatch.
+  taskNotice = ['NONE','DONE','LOST','STALE'].includes(p.state) ? '' : p.state === 'RUNNING' ? '后台任务进行中；暂时只读。'
+    : p.state === 'UNKNOWN' ? '控制脚本无法确认当前任务；暂时只读，请复核任务记录。' : protocolUnknown;
+  render();
+}
+// opts: { title, live, quiet, onOutput(text) }. Never submit from follow/resume.
 async function runOp(args, opts = {}) {
   if (opActive) { toast('还有操作在进行中，请稍候'); return null; }
-  opActive = true;
-  const name = args.split(' ')[0];
-  const title = opts.title || OP_TITLES[name] || '正在处理';
-  let ui = null;
-  if (!opts.quiet) {
-    ui = sheet('<div class="prog"><div class="ring"></div><div><div class="pt"></div><div class="ps">请稍候…</div></div></div><pre class="plog"></pre>');
-    ui.d.querySelector('.pt').textContent = title;
-    ui.d.addEventListener('keydown', e => { if (e.key === 'Tab') { e.preventDefault(); ui.d.focus(); } });
-    ui.d.focus();
-  }
+  const cmd = opCommand(args), epoch = opVisibility;
+  // Bare --with-db is readable in old receipts, never a WebUI submission.
+  if (!cmd || cmd === 'rollback --with-db' || opHidden()) return { rc: null, out: '本次操作未开始。' };
+  opActive = true; ++opSerial;
+  let ui;
   try {
-    const st = await sh(CTL + ' uiop start ' + args, 20000);
-    if (st.errno === 3 || /^BUSY\b/.test(st.stdout)) {
-      return { rc: null, out: '已有后台任务在运行，本次操作未开始。请任务完成后重试。' };
+    if (!opts.quiet) ui = opSheet(opts.title || OP_TITLES[cmd.split(' ')[0]]);
+    // Also a read-only capability check: don't try legacy start/clear on old ctl.
+    const head = await pollOp();
+    if (opHidden() || epoch !== opVisibility) return { rc: null, out: '离开页面，本次操作未开始。' };
+    noteTaskHead(head);
+    // A restore confirmation belongs to the plain rollback that returned 2. Never
+    // rebase it onto a newer task, even if the versions and backup label look alike.
+    const restore = rollbackRestore.exec(cmd);
+    if (restore) {
+      if (head.id !== restore[1] ||
+          !(head.state === 'NONE' || (head.state === 'DONE' && head.cmd === 'rollback' && head.rc === 2))) {
+        return { rc: null, out: '回滚任务已变化或无法核实，未提交数据库恢复。' };
+      }
+      // The generation protects against another WebUI submit. Re-read the visible
+      // pair too: CLI/config changes need not publish a new uiop generation.
+      if (!intentGuard || !await refresh() || !intentGuard()) return { rc: null, out: '版本或备份已变化或无法核实，未提交数据库恢复。' };
     }
-    if (st.errno !== 0 || st.stdout.trim() !== 'STARTED') {
-      // 没能启动：和 BUSY 一样按「未开始」（rc null）返回，由调用方把原因告诉用户
-      return { rc: null, out: (st.stdout + '\n' + st.stderr).trim() || '无法启动后台任务' };
+    const prior = savedOp();
+    if (prior && prior.id === head.id) {
+      // The old view may have disappeared during clear. Even NONE at its own
+      // generation is not permission to silently repeat that user's action.
+      const name = prior.cmd.split(' ')[0];
+      if (ui) ui.d.querySelector('.pt').textContent = OP_TITLES[name] || '正在处理';
+      const r = await followOp(ui, {}, prior, false, head.state === 'NONE' ? null : head);
+      await finishOpResult(name, r, true, name === 'update' ? prior.cmd.split(' ')[1] : '');
+      await settleOp(prior, r, true);
+      return { rc: null, reconciled: true, out: '已查看上次操作状态，本次操作未开始。' };
     }
-    const res = await followOp(ui, opts, name);
-    // 等清除完成再放开 opActive，免得紧接着的新任务和清除抢跑
-    if (res && res.rc !== -2 && res.rc !== null) await sh(CTL + ' uiop clear', 10000).catch(() => {});
-    return res;
+    if (head.state === 'RUNNING') return { rc: null, out: opBusy };
+    if (!['NONE', 'DONE', 'LOST'].includes(head.state)) return { rc: null, out: '未取得可用的任务编号，本次操作未开始。请确认管理页和控制脚本已一同更新。' };
+    if (intentGuard && !intentGuard()) return { rc: null, out: '复核之后状态已变化，本次操作未开始。' };
+    let id;
+    try { id = Array.from(window.crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join(''); }
+    catch (_) { return { rc: null, out: '无法生成任务编号，本次操作未开始。' }; }
+    const op = { id, cmd };
+    rememberOp(op); // before spawn, even if its acknowledgement never arrives
+    const st = await opCall('submit', id, head.id, ...cmd.split(' '));
+    const ack = st.stdout.trim();
+    if ((st.errno === 3 && ack === 'V2 BUSY ' + id) || (st.errno === 1 && ack === 'V2 REJECTED ' + id)) {
+      forgetOp(op); return { rc: null, out: restore ? '回滚任务或恢复方案已失效或正忙，未提交数据库恢复。' : st.errno === 3 ? opBusy : '无法启动后台任务' };
+    }
+    // A bridge error, timeout or malformed reply is NOT evidence of non-start.
+    const r = await followOp(ui, opts, op, st.errno === 0 && ack === 'V2 STARTED ' + id);
+    await settleOp(op, r, true);
+    return { ...r, id, cmd };
   } finally {
-    if (ui) ui.close();
-    opActive = false;
-    refresh();
+    if (ui) ui.close(); opActive = false;
+    render(); // the result handler owns the post-terminal status sample
   }
 }
-async function followOp(ui, opts = {}, name) {
-  const t0 = Date.now();
-  let fails = 0;   // 连续读不到进度的次数：偶发失败每 2 秒重试一次，连续重试 5 次仍失败才放弃
+async function followOp(ui, opts, op, accepted, first) {
+  const t0 = Date.now(), firstEpoch = opVisibility; let misses = 0;
   for (;;) {
-    await new Promise(r => setTimeout(r, fails ? 2000 : 900));
-    const p = await pollOp();
-    if (p.state === 'UNAVAILABLE') {
-      if (++fails > 5) return { rc: -2, out: '无法读取后台任务：' + p.out + '。任务可能仍在运行。' };
-      if (ui) ui.d.querySelector('.ps').textContent = '暂时读不到进度，正在重试（' + fails + '/5）…';
-      continue;
+    await opForeground();
+    const epoch = opVisibility, p = first && epoch === firstEpoch ? first : await pollOp(op.id); first = null;
+    if (opHidden() || epoch !== opVisibility) continue;
+    if (!['RUNNING', 'DONE', 'LOST'].includes(p.state)) {
+      if (++misses < 2 && (!accepted || p.state === 'UNAVAILABLE')) { await opDelay(300); continue; }
+      return { rc: -2, out: '未能确认本次后台任务的状态。请刷新状态或查看日志；不会重新提交。' };
     }
-    fails = 0;
-    if (p.cmd && name && p.cmd.split(' ')[0] !== name) return { rc: -3, out: '后台任务已切换，无法确认本次结果。' };
+    if (p.id !== op.id || p.cmd !== op.cmd) return { rc: -3, out: '后台任务已切换，无法确认本次结果。' };
+    accepted = true; misses = 0;
     if (ui) {
       ui.d.querySelector('.ps').textContent = '已用 ' + p.secs + ' 秒' + (p.secs > 20 ? '，离开本页后任务也会继续' : '');
       if (opts.live) { const pl = ui.d.querySelector('.plog'); pl.textContent = p.out; pl.scrollTop = pl.scrollHeight; }
-      if (p.cmd && !opts.title) ui.d.querySelector('.pt').textContent = OP_TITLES[p.cmd.split(' ')[0]] || '正在处理';
     }
     if (opts.onOutput) opts.onOutput(p.out);
-    if (p.state === 'DONE') return { rc: p.rc, out: p.out };
-    if (p.state === 'LOST') return { rc: -3, out: p.out || '后台任务意外退出' };
-    if (p.state === 'NONE') return { rc: -3, out: '没有找到后台任务' };
+    if (p.state === 'DONE') return { rc: p.rc, out: p.out, terminal: 'DONE' };
+    if (p.state === 'LOST') return { rc: -3, out: p.out || '后台任务意外退出', terminal: 'LOST' };
     if (Date.now() - t0 > 20 * 60 * 1000) return { rc: -2, out: p.out + '\n（页面等待超时，任务可能仍在后台运行）' };
+    await opDelay(900);
   }
 }
-// rc null：任务没有启动（已有任务在运行，或调不起控制脚本），把原因告诉用户
-function opNotStarted(r) {
-  if (!r || r.rc !== null) return false;
-  toast(r.out || '操作没有开始，请稍后重试');
-  return true;
+async function settleOp(op, r, owned) {
+  if (!r.terminal) return;
+  await opForeground();
+  if (owned && r.terminal === 'DONE') await opCall('clear-if', op.id).catch(() => {});
+  await opForeground(); // if discarded during clear, the ticket still pins the result
+  taskNotice = ''; lastHandled = op.id; if (owned) forgetOp(op);
+}
+function serviceFeedback(name, msg) {
+  const label = {start:'启动', restart:'重启', stop:'停止', lan:'局域网设置'}[name];
+  if (label) { $('opReceipt').textContent = label + '回执 · ' + new Date().toLocaleTimeString() + '\n' + msg; $('opReceipt').hidden = false; }
+  toast(msg);
 }
 // rc -2（读不到进度、页面等待超时）和 -3（任务丢失或被替换）：页面没拿到结果，不等于失败
 function opUnconfirmed(name, r, resumed = false) {
   if (!r || (r.rc !== -2 && r.rc !== -3)) return false;
-  const msg = (resumed ? '无法确认上次操作的结果' : '无法确认操作结果') + '，请稍后刷新状态或查看日志';
-  if (name === 'update' || name === 'check-update' || name === 'rollback') showOut(r.out, name !== 'check-update' || !resumed);   // 接续的检查结果和 finishCheck 一样不自动展开
-  if (name === 'update' || name === 'check-update') updateFeedback(msg, true); else toast(msg);
+  const msg = (resumed ? '上次操作' : '本次操作') + (r.rc === -2 ? '仍可能在后台运行，尚无终态。' : '的任务记录无法确认，结果未知。') + '请刷新状态或查看日志，不要重复提交。';
+  if (['update','rollback','check-update'].includes(name)) { showOut(r.out, !resumed); updateFeedback(msg, true); } else toast(msg);
   return true;
 }
-function finishOpResult(name, r, resumed = false) {
-  if (!r) return;
-  if (name === 'check-update') { finishCheck(r, resumed); return; }
-  if (opUnconfirmed(name, r, resumed)) return;
-  if (name === 'update') {
-    if (r.rc === null) { updateFeedback(r.out, true); return; }
-    showOut(r.out, r.rc !== 0);
-    updateFeedback(r.rc === 0 ? (resumed ? '上次更新操作已完成，请核对当前内核。' : '更新操作已完成，请核对当前内核。') : (resumed ? '上次未安装更新，请查看下方详情。' : '未安装更新，请查看下方详情。'), r.rc !== 0);
-    return;
+function healthText(s) {
+  return !s ? '服务状态未知' : !s.running ? '服务已停止（离线，未验证启动健康）' : s.healthy ? '服务运行中，健康检查通过' : '守护进程在，健康检查未通过（' + s.state + '）';
+}
+async function finishOpResult(name, r, resumed = false, target = '') {
+  const release = ['update','rollback','check-update'].includes(name);
+  if (!r) { const msg = '未取得任务回执，无法确认结果；请刷新核对。'; if (release) updateFeedback(msg, true); else toast(msg); return null; }
+  if (r.reconciled) { toast(r.out); return null; } // keep the previous task's detailed readback
+  if (opUnconfirmed(name, r, resumed)) return null;
+  if (r.rc === null) { if (release) updateFeedback(r.out || '未取得启动确认', true); else toast(r.out || '未取得启动确认'); return null; }
+  if (release) { showOut(r.out, r.rc !== 0 && !resumed); updateFeedback('命令已返回 ' + r.rc + '，正在复核设备状态…'); }
+  // Sample AFTER the terminal rc, even on failure/resume. A read that crossed a
+  // background transition is not the foreground readback; repeat only the read.
+  let s, epoch;
+  do { await opForeground(); epoch = opVisibility; s = await refresh(); } while (opHidden() || epoch !== opVisibility);
+  if (name === 'check-update') { finishCheck(r, resumed, s); return s; }
+  const prefix = (r.observed ? '设备上的任务（只读观察）' : resumed ? '上次任务' : '本次任务') + '返回 ' + r.rc + '。';
+  if (release) {
+    const actual = s && version(s.core_version), match = actual && (!target || version(target) === actual);
+    const lines = [prefix + (!s ? '状态复核失败，不能确认变更结果。' : '复核 ' + snapshotTime() + '：' + healthText(s) + '。'),
+      (target ? '请求目标 v' + version(target) + '；' : '') + '实际内核：' + (actual ? 'v' + actual : '未知')];
+    if (s && s.blocked) lines.push('自动更新跳过：v' + version(s.blocked));
+    if (name === 'rollback' && r.rc === 2) lines.push('恢复数据库需要单独确认，未提交恢复。');
+    else if (s && s.transaction_pending === true) lines.push('设备报告有待处理的内核或数据库事务；不要再次提交。');
+    else if (s && s.updating) lines.push('更新或回滚仍在进行，尚无最终状态。');
+    else if (r.rc !== 0 || !match) lines.push('事务结果未知；退出码不能说明是否已切换。请查看详情与守护日志，不要重复提交。');
+    updateFeedback(lines.join('\n'), r.rc !== 0 || !match || s.updating || s.transaction_pending === true || !s.healthy);
+  } else if (r.rc === 75 && ['start','restart','lan'].includes(name)) {
+    const msg = prefix + '请求已受理，任务返回时健康状态尚未确认；不会自动重试。\n' +
+      '随后复核：' + healthText(s) + (name === 'lan' ? '。' + exposure(s, s && listenerState(s)) : '') + '。';
+    serviceFeedback(name, msg);
+  } else if (name === 'lan') {
+    serviceFeedback(name, prefix + exposure(s, s && listenerState(s)) + (r.rc !== 0 ? '；请核对状态与日志。' : ''));
+  } else {
+    if (!resumed && r.rc === 0 && s && s.healthy && (name === 'start' || name === 'restart')) clearRestart();
+    serviceFeedback(name, prefix + healthText(s) + (r.rc !== 0 ? '；请查看日志。' : ''));
   }
-  if (name === 'rollback') {
-    showOut(r.out, r.rc !== 0);
-    toast(r.rc === 0 ? (resumed ? '上次已回滚' : '已回滚') : (resumed ? '上次回滚没有完成，请查看输出' : '回滚没有完成，请查看输出'));
-    return;
-  }
-  if (name === 'start' || name === 'restart') {
-    if (r.rc === 0) clearRestart();
-    toast(r.rc === 0 ? (resumed ? (name === 'start' ? '上次已启动' : '上次已重启') : (name === 'start' ? '已启动' : '已重启')) : (resumed ? '上次操作没有完成' : '操作没有完成'));
-    return;
-  }
-  if (name === 'stop') {
-    toast(r.rc === 0 ? (resumed ? '上次已停止' : '已停止') : (resumed ? '上次停止没有完成' : '停止没有完成'));
-    return;
-  }
-  toast(r.rc === 0 ? '操作已完成' : '操作没有完成');
+  return s;
 }
 // 页面打开或回到前台时，如果上次的后台任务还在跑或刚结束，接着显示它的进度或结果
 let resuming = false;
 async function resumeOp() {
   if (opActive || resuming) return;
-  resuming = true;   // 同一时间只查一次，免得两次接续重复报告同一个结果
-  let p;
-  try { p = await pollOp(); } finally { resuming = false; }
-  if (opActive || (p.state !== 'RUNNING' && p.state !== 'DONE' && p.state !== 'LOST')) return;
-  const name = p.cmd.split(' ')[0];
-  if (p.state !== 'RUNNING') {
-    opActive = true;   // 清除完成前占住，免得新任务的启动和清除抢跑
-    try {
-      finishOpResult(name, { rc: p.state === 'DONE' ? p.rc : -3, out: p.out }, true);
-      await sh(CTL + ' uiop clear', 10000).catch(() => {});
-    } finally { opActive = false; }
-    return;
-  }
-  opActive = true;
-  const ui = sheet('<div class="prog"><div class="ring"></div><div><div class="pt"></div><div class="ps">请稍候…</div></div></div><pre class="plog"></pre>');
-  ui.d.querySelector('.pt').textContent = OP_TITLES[name] || '正在处理';
-  ui.d.addEventListener('keydown', e => { if (e.key === 'Tab') { e.preventDefault(); ui.d.focus(); } });
-  ui.d.focus();
+  if (opHidden()) return;
+  resuming = true;
+  const saved = savedOp(), serial = opSerial;
+  let ui, following = false;
   try {
-    const r = await followOp(ui, { live: /^(update|rollback)$/.test(name) }, name);
-    finishOpResult(name, r, true);
-    if (r && r.rc !== -2 && r.rc !== null) await sh(CTL + ' uiop clear', 10000).catch(() => {});
-  } finally { ui.close(); opActive = false; refresh(); }
+    let p, epoch;
+    do {
+      await opForeground();
+      if (opActive || serial !== opSerial) return;
+      epoch = opVisibility; p = await pollOp(saved ? saved.id : undefined);
+      if (opActive || serial !== opSerial) return; // a user action won the discovery race
+    } while (opHidden() || epoch !== opVisibility);
+    if (intentActive) return;
+    noteTaskHead(p);
+    if (!saved && (!p.cmd || lastHandled === p.id)) return;
+    const op = saved || { id: p.id, cmd: p.cmd }, name = op.cmd.split(' ')[0];
+    following = opActive = true; render();
+    if (p.state === 'RUNNING' && p.id === op.id && p.cmd === op.cmd) ui = opSheet(OP_TITLES[name]);
+    const r = await followOp(ui, { live: /^(update|rollback)$/.test(name) }, op, false, p);
+    await finishOpResult(name, { ...r, observed: !saved }, true, name === 'update' ? op.cmd.split(' ')[1] : '');
+    // Discovery without a saved intent is read-only (e.g. a v1 client's task).
+    await settleOp(op, r, !!saved);
+  } finally {
+    if (ui) ui.close(); resuming = false;
+    if (following) { opActive = false; render(); }
+  }
 }
 
 /* ── 状态读取与渲染 ───────────────────────────────────────── */
-let statusUpdatedAt = 0;
-function listenerState(s) {
-  const state = s || {};
-  const has = key => Object.prototype.hasOwnProperty.call(state, key) && state[key] != null && state[key] !== '';
-  const formatHost = value => {
-    const raw = String(value || '127.0.0.1');
-    return raw.includes(':') && !raw.startsWith('[') ? '[' + raw + ']' : raw;
-  };
-  const apiHost = has('live_url_host') ? state.live_url_host : (has('url_host') ? state.url_host : '127.0.0.1');
-  const panelHost = has('live_url_host') ? state.live_url_host : (has('probe_host') ? state.probe_host : '127.0.0.1');
-  const apiPort = has('live_port') ? state.live_port : (has('port') ? state.port : 3065);
-  const panelPort = has('live_panel_port') ? state.live_panel_port : (has('panel_port') ? state.panel_port : apiPort);
-  return {
-    apiHost: formatHost(apiHost), panelHost: formatHost(panelHost), apiPort, panelPort,
-    lan: has('live_lan') ? !!state.live_lan : !!state.lan,
-    pendingRestart: has('pending_restart') ? !!state.pending_restart : null
-  };
+const STATUS_TTL = 15000;
+let statusUpdatedAt = 0, statusError = '', statusEpoch = 0, expiryTimer, refreshQueued = null;
+const isBool = v => typeof v === 'boolean';
+const portNumber = v => /^(?:[1-9]\d{0,4})$/.test(String(v)) && +v <= 65535 ? +v : null;
+const version = v => typeof v === 'string' && /^v?\d+\.\d+\.\d+(?:-[a-zA-Z0-9]+(?:[.-][a-zA-Z0-9]+)*)?$/.test(v) ? v.replace(/^v/, '') : '';
+function validStatus(s) {
+  if (!s || !isBool(s.running) || !isBool(s.healthy) || !isBool(s.updating) || typeof s.core_version !== 'string') return false;
+  // Missing/null listener data means unknown, not loopback-only and not a bad process sample.
+  for (const k of ['live_listener_known','live_lan','lan','pending_restart']) {
+    if (s[k] != null && !isBool(s[k])) return false;
+  }
+  for (const k of ['transaction_pending','has_previous','latest_pre','autostart','keep_awake','http_proxy_set']) {
+    if (k in s && !isBool(s[k])) return false;
+  }
+  for (const k of ['blocked','latest','previous_version','db_backup','dns','mirror','channel','dl_mode']) {
+    if (k in s && typeof s[k] !== 'string') return false;
+  }
+  if (!['running','stopped','crashloop'].includes(s.state) || typeof s.pid !== 'string' || typeof s.supervisor_pid !== 'string') return false;
+  if (!s.running) return !s.healthy && !s.pid && !s.supervisor_pid && s.state === 'stopped';
+  if (s.state === 'stopped' || !/^[1-9]\d*$/.test(s.supervisor_pid) || (s.pid && !/^[1-9]\d*$/.test(s.pid))) return false;
+  return !s.healthy || (!!s.pid && s.state === 'running');
 }
-let refreshQueued = null;
+function freshStatus() {
+  const age = Date.now() - statusUpdatedAt;
+  return hasBridge() && !opHidden() && S && age >= 0 && age < STATUS_TTL ? S : null;
+}
+// Only numeric IP authorities; never turn an untrusted host, path, or placeholder into a browser intent.
+function ipHost(v) {
+  if (typeof v !== 'string') return '';
+  if (/^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/.test(v)) return v !== '0.0.0.0' && v.split('.').every(n => +n < 256) ? v : '';
+  const ip = v.startsWith('[') && v.endsWith(']') ? v.slice(1,-1) : v;
+  if (!ip.includes(':') || !/^[0-9a-f:.]+$/i.test(ip)) return '';
+  try { const h = new URL('http://[' + ip + ']/').hostname; return h === '[::]' ? '' : h; } catch { return ''; }
+}
+const loopback = h => h.startsWith('127.') || h === '[::1]' || /^\[::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}\]$/.test(h);
+function listenerState(s) {
+  const host = ipHost(s.live_url_host), api = portNumber(s.live_port), panel = portNumber(s.live_panel_port);
+  const requestedHost = ipHost(s.url_host), requestedApi = portNumber(s.port), requestedPanel = portNumber(s.panel_port);
+  const complete = !!(host && api && panel && isBool(s.live_lan) && (s.live_lan || loopback(host)));
+  const requested = !!(requestedHost && requestedApi && requestedPanel && isBool(s.lan));
+  const sameConfig = requested && host === requestedHost && api === requestedApi && panel === requestedPanel && s.live_lan === s.lan;
+  const differs = requested && !sameConfig;
+  const known = s.live_listener_known === true;
+  const conflict = known && (!s.running || !s.pid || !complete || (differs && s.pending_restart === false));
+  const reliable = known && !conflict;
+  // Legacy ctl can silently substitute settings for a missing record. Health probes the local API,
+  // not the panel port or LAN exposure. Never promote either of those guesses to an actionable URL.
+  const legacy = !Object.prototype.hasOwnProperty.call(s, 'live_listener_known');
+  const ready = s.running && s.healthy && !s.updating;
+  const probeOnly = ready && legacy && complete && sameConfig && s.pending_restart === false && host === '127.0.0.1';
+  const origin = p => 'http://' + host + ':' + p;
+  const lanHost = ipHost(s.lan_ip);
+  return { known: reliable, conflict, apiPort: reliable || probeOnly ? api : null, panelPort: reliable ? panel : null,
+    lan: reliable ? s.live_lan : null, pendingRestart: !!s.running && (s.pending_restart === true || (reliable && differs)),
+    apiUrl: ready && (reliable || probeOnly) ? origin(api) + '/v1' : '',
+    panelBase: ready && reliable ? origin(panel) : '',
+    lanUrl: ready && reliable && s.live_lan && lanHost && !loopback(lanHost) && (loopback(host) || host === lanHost) ? 'http://' + lanHost + ':' + api + '/v1' : '' };
+}
+function exposure(s, l) {
+  const requested = !s || !isBool(s.lan) ? '未知' : s.lan ? '允许局域网' : '仅本机';
+  const actual = !s ? '未知' : !s.running ? '服务已停止' : l.lan === null ? '未知（未确认监听记录）' : l.lan ? '允许局域网' : '仅本机';
+  return '实际监听：' + actual + '；请求设置：' + requested + (l && l.pendingRestart ? '（待重启）' : '');
+}
+function invalidate(reason) {
+  ++statusEpoch; clearTimeout(expiryTimer); S = null; statusError = reason; render();
+}
 async function refresh() {
-  // 读取进行中时：不并行再读，也不交回可能过时的这次结果；最多排队一次新的读取，调用方等的就是它
+  // A caller asking for a post-command sample must not join a read started before that command.
   if (refreshing) {
     const again = () => { refreshQueued = null; return refresh(); };
     if (!refreshQueued) refreshQueued = refreshing.then(again, again);
     return refreshQueued;
   }
+  const epoch = statusEpoch;
   refreshing = (async () => {
+    let next;
     try {
       const r = await sh(CTL + ' status-json', 8000);
-      let next = null;
-      try { next = JSON.parse(r.stdout.trim().split('\n').pop()); } catch (e) {}
-      if (r.errno === 0 && next) { S = next; statusUpdatedAt = Date.now(); }
-      else if (!S) S = null;
-      render();
-    } finally { refreshing = null; }
+      if (r.errno !== 0) throw new Error('读取失败（' + r.errno + '）：' + lastLine(r));
+      try { next = JSON.parse(r.stdout.trim()); } catch { throw new Error('状态响应不是完整的 JSON'); }
+      if (!validStatus(next)) throw new Error('状态字段缺失或进程与健康记录不一致');
+      if (epoch !== statusEpoch || opHidden() || !hasBridge()) return null;
+      // A receipt/confirmation is not transferable, even if a later pair happens
+      // to return to the original display labels after an observed change (ABA).
+      if (S && !sameRollbackPair(S, next)) ++rollbackRevision;
+      S = next; statusUpdatedAt = Date.now(); statusError = ''; clearTimeout(expiryTimer);
+      expiryTimer = setTimeout(() => { if (S === next) invalidate('设备状态已过期'); }, STATUS_TTL);
+      return S;
+    } catch (e) {
+      // A later successful refresh must not resurrect a confirmation opened before this failure.
+      if (epoch === statusEpoch) { ++statusEpoch; S = null; statusError = e.message; clearTimeout(expiryTimer); }
+      return null;
+    } finally { refreshing = null; render(); }
   })();
   return refreshing;
 }
@@ -874,81 +1103,155 @@ function modeText(s) {
   if (!s.running) return '未运行';
   if (s.mode === 'chroot') return '隔离运行环境';
   if (s.mode === 'legacy') return '兼容模式';
-  return '启动中…';
+  return '运行方式未报告';
 }
 
+const snapshotTime = () => statusUpdatedAt ? new Date(statusUpdatedAt).toLocaleTimeString() : '';
+let intentActive = false, intentGuard = null;
+function eligible(action, s) {
+  if (!s || taskNotice || s.updating || listenerState(s).conflict) return false;
+  switch (action) {
+    case 'start': return !s.running;
+    case 'restart': case 'stop': return s.running;
+    case 'diagnostic': return true;
+    case 'check-update': return s.dl_mode === 'curl';
+    case 'update': return s.transaction_pending !== true && s.dl_mode === 'curl' && !!version(s.core_version) && !!version(s.latest) &&
+      (s.channel === 'beta' || (s.channel === 'stable' && !isPre(s.latest))) && s.latest_pre === isPre(s.latest) && verGt(s.latest, s.core_version) &&
+      (s.blocked === '' || (!!version(s.blocked) && version(s.latest) !== version(s.blocked)));
+    case 'rollback': return s.transaction_pending !== true && s.has_previous === true && !!version(s.previous_version) && !!version(s.core_version) && typeof s.db_backup === 'string';
+    case 'lan': return isBool(s.lan);
+    case 'awake': return isBool(s.keep_awake);
+    case 'autostart': return isBool(s.autostart);
+    case 'captcha': return ['0','1'].includes(s.captcha);
+    case 'port': return !!portNumber(s.port);
+    case 'dns': case 'mirror': return typeof s[action] === 'string';
+    case 'proxy': return isBool(s.http_proxy_set);
+    case 'channel': return ['stable','beta'].includes(s.channel);
+    case 'autoupd': return ['0','1','2'].includes(s.auto_update);
+    case 'autohour': return s.auto_update === '1' && /^(?:\d|1\d|2[0-3])$/.test(s.auto_update_hour);
+    default: return false;
+  }
+}
+function setDisabled(el, disabled) {
+  if (el.tagName === 'BUTTON') el.disabled = disabled;
+  else { el.classList.toggle('disabled', disabled); el.tabIndex = disabled ? -1 : 0; }
+  el.setAttribute('aria-disabled', String(disabled));
+}
+function renderControls(s, l) {
+  const lock = intentActive || opActive || checkActive;
+  const set = (el, action) => setDisabled(el, lock || !eligible(action, s));
+  set($('btnToggle'), s && s.running ? 'stop' : 'start'); set($('btnRestart'), 'restart');
+  document.querySelectorAll('[data-act="restart"]').forEach(b => set(b, 'restart'));
+  set($('btnCheck'), 'check-update'); set($('btnUpdate'), 'update'); set($('rollbackItem'), 'rollback');
+  document.querySelectorAll('[data-sw],[data-inp],[data-dd]').forEach(el => set(el, el.dataset.sw || el.dataset.inp || el.dataset.dd));
+  const switches = s ? {lan:s.lan, autostart:s.autostart, awake:s.keep_awake, captcha:['0','1'].includes(s.captcha) ? s.captcha === '1' : null} : {};
+  document.querySelectorAll('[data-sw]').forEach(el => {
+    const on = switches[el.dataset.sw]; el.querySelector('.sw').classList.toggle('on', on === true);
+    el.setAttribute('role', isBool(on) ? 'switch' : 'checkbox'); // mixed is not a valid switch state
+    el.setAttribute('aria-checked', isBool(on) ? String(on) : 'mixed');
+  });
+  document.querySelectorAll('[data-open]').forEach(el => setDisabled(el, lock || !l || !l.panelBase));
+  document.querySelectorAll('[data-copy]').forEach(el => setDisabled(el, lock || !l || !(el.dataset.copy === 'localUrl' ? l.apiUrl : l.lanUrl)));
+  updateLogControls();
+}
+// One intent owns its sheet, preflight, submission and readback. Never queue a mutation behind another one.
+async function withIntent(action, work) {
+  const before = freshStatus(), epoch = statusEpoch;
+  if (!eligible(action, before) || opActive || intentActive || checkActive) {
+    render(); toast('本次操作未开始：请先核对最新状态或等待当前任务结束。'); return;
+  }
+  intentActive = true; renderControls(before, listenerState(before));
+  async function verify(same = () => true) {
+    const current = () => {
+      const t = freshStatus();
+      return epoch === statusEpoch && eligible(action, t) && t.running === before.running && t.healthy === before.healthy &&
+        t.state === before.state && t.supervisor_pid === before.supervisor_pid && t.pid === before.pid && same(t);
+    };
+    if (!opActive && current()) {
+      const s = await refresh();
+      if (s && s === freshStatus() && !opActive && current()) {
+        intentGuard = current; // recheck after the async task-head read, immediately before dispatch
+        return s;
+      }
+    }
+    render(); toast('状态已变化或无法复核，本次操作未开始。'); return null;
+  }
+  try { return await work(before, verify); }
+  catch { const msg = '操作中断，结果未确认；请刷新或查看日志，不要重复提交。'; invalidate(msg); if (['update','rollback','check-update'].includes(action)) updateFeedback(msg, true); else toast(msg); }
+  finally { intentGuard = null; intentActive = false; render(); }
+}
 function render() {
-  if (!S) {
-    $('staleBanner').hidden = false;
-    $('staleBanner').textContent = ksuPresent && !hasKsu ? '此版本 KernelSU 缺少异步命令支持。点此重试，或升级 KernelSU。' : '状态读取失败，点此重试。';
-    $('heroT').textContent = ksuPresent ? (hasKsu ? '读取状态失败' : '需要更新 KernelSU') : '未连接';
-    $('heroS1').textContent = ksuPresent ? (hasKsu ? '请稍后重试，或查看日志页的环境自检' : '为避免页面卡死，未调用同步命令接口；请更新 KernelSU 管理器') : '请从 KernelSU 管理器进入本页面';
-    $('heroS2').textContent = '';
-    $('hero').className = 'hero bad'; $('heroIcon').innerHTML = ICONS.bad;
+  const s = freshStatus(), listener = s && listenerState(s);
+  const why = !hasBridge() ? bridgeMessage() : statusError || (S ? '设备状态已过期' : '等待读取设备状态');
+  $('noKsu').hidden = hasBridge();
+  $('snapshotStamp').hidden = !s;
+  if (s) $('snapshotStamp').textContent = '本次状态读取：' + snapshotTime();
+  const notice = !s ? why + (statusUpdatedAt ? ' · 上次成功 ' + snapshotTime() : '') + '；写操作和地址已停用。'
+    : [listener.conflict ? '监听记录不一致，写操作和地址已停用。' : '', s.updating ? '内核更新或回滚进行中，写操作已暂停。' : '',
+        s.transaction_pending === true ? '设备报告有待处理事务；已禁用再次更新或回滚。请查看守护日志。' : '', taskNotice].filter(Boolean).join(' ');
+  $('statusNotice').hidden = !notice;
+  if ($('statusWhy').textContent !== notice) $('statusWhy').textContent = notice;
+  renderControls(s, listener);
+  $('lanState').textContent = exposure(s, listener);
+  if (!s) {
+    $('heroT').textContent = !hasBridge() ? (window.ksu ? '缺少异步命令支持' : '浏览器预览') : '网关状态未知';
+    $('heroS1').textContent = why; $('heroS2').textContent = '不会启动、停止或修改网关。';
+    $('hero').className = 'hero warn'; $('heroIcon').innerHTML = ICONS.warn;
+    for (const id of ['restartBanner','restartBanner2','legacyBanner','lanItem','dlWarn','blockedItem','dbItem','updMeta']) $(id).hidden = true;
+    for (const id of ['mver','aboutVer','miniPlg','miniUp','localUrl','panelUrl','lanUrl','infoMode','infoCore','infoPid','v-port','v-dns','v-proxy','v-mirror','v-channel','v-autoupd','v-autohour','updCur']) $(id).textContent = '—';
+    for (const id of ['miniPlgUnit','updMeta','blockedS','dbS','s-channel']) $(id).textContent = '';
+    $('btnToggle').textContent = '状态未知'; $('btnToggle').setAttribute('aria-label','网关状态未知'); $('btnToggle').className = 'btn';
+    $('btnUpdate').textContent = '安装更新'; $('updLatest').textContent = '尚无可信状态'; $('updHero').className = 'hero'; $('updDot').classList.remove('show');
+    $('rollbackT').textContent = '回滚到上一个版本'; $('rollbackS').textContent = '快照状态未知'; $('portState').textContent = '实际 API / 面板端口未知';
+    $('endpointNote').textContent = '模块管理页不是网关。服务状态未知；此处不提供猜测的访问地址。';
     return;
   }
-  const s = S;
-  const listener = listenerState(s);
-  const stale = !statusUpdatedAt || Date.now() - statusUpdatedAt > 15000;
-  $('staleBanner').hidden = !stale;
-  $('staleBanner').textContent = stale ? '状态暂时无法刷新，显示的信息可能已过期。点此重试。' : '';
   $('mver').textContent = s.module_version || '';
   $('aboutVer').textContent = s.module_version || '—';
 
   // 状态卡
-  let cls = '', icon = ICONS.stop, t = '已停止', s1 = '内核 v' + s.core_version, s2 = '点击下方「启动」运行网关';
-  if (s.updating) { cls = 'warn'; icon = ICONS.warn; t = '正在更新内核'; s2 = '完成后会自动重启网关'; }
-  else if (s.running && s.healthy) { cls = 'ok'; icon = ICONS.ok; t = '运行中'; s1 += ' · ' + modeText(s); s2 = '接口 http://' + listener.apiHost + ':' + listener.apiPort + '/v1'; }
-  else if (s.running && s.state === 'crashloop') { cls = 'bad'; icon = ICONS.bad; t = '启动失败'; s2 = '正在自动重试，可到日志页查看原因'; }
-  else if (s.running) { cls = 'warn'; icon = ICONS.warn; t = '正在启动'; s2 = '稍等片刻…'; }
+  let cls = '', icon = ICONS.stop, t = '已停止', s1 = '当前内核：' + (version(s.core_version) ? 'v' + version(s.core_version) : '未知'), s2 = '点击「启动」后再访问网关';
+  if (s.running && s.healthy) { cls = 'ok'; icon = ICONS.ok; t = '运行中 · 健康检查通过'; s1 += ' · ' + modeText(s); s2 = exposure(s, listener); }
+  else if (s.running) { cls = s.state === 'crashloop' ? 'bad' : 'warn'; icon = ICONS.warn; t = '守护进程在 · 健康检查未通过'; s2 = '状态：' + s.state + '，请查看守护日志。'; }
+  if (s.updating) s2 += ' · 正在处理内核更新或回滚';
   $('hero').className = 'hero ' + cls; $('heroIcon').innerHTML = icon;
   $('heroT').textContent = t; $('heroS1').textContent = s1; $('heroS2').textContent = s2;
 
-  $('miniPlg').textContent = s.plugins ? String(s.plugins) : '未安装';
-  $('miniPlgUnit').textContent = s.plugins ? '个' : '';
-  $('miniUp').innerHTML = s.running && s.healthy ? fmtUp(s.uptime) : '<small>' + (s.running ? '启动中' : '未运行') + '</small>';
+  const countKnown = Number.isSafeInteger(s.plugins) && s.plugins >= 0;
+  $('miniPlg').textContent = countKnown ? String(s.plugins) : '未知';
+  $('miniPlgUnit').textContent = countKnown ? '个' : '';
+  $('miniUp').innerHTML = s.running && s.pid ? fmtUp(s.uptime) : '<small>未运行</small>';
   $('legacyBanner').hidden = !(s.running && s.healthy && s.mode === 'legacy');
   syncRestartBanner();
 
   $('btnToggle').textContent = s.running ? '停止' : '启动';
   $('btnToggle').setAttribute('aria-label', s.running ? '停止网关' : '启动网关');
   $('btnToggle').className = 'btn ' + (s.running ? 'danger' : 'pri');
-  $('btnRestart').disabled = !s.running;
-  $('btnRestart').setAttribute('aria-disabled', String(!s.running));
-
-  $('localUrl').textContent = 'http://' + listener.apiHost + ':' + listener.apiPort + '/v1';
-  const lanOn = !!(listener.lan && s.lan_ip);
-  $('lanItem').hidden = !lanOn;
-  if (lanOn) { const raw = String(s.lan_ip); const host = raw.includes(':') && !raw.startsWith('[') ? '[' + raw + ']' : raw; $('lanUrl').textContent = 'http://' + host + ':' + listener.apiPort + '/v1'; }
+  $('localUrl').textContent = listener.apiUrl || '当前不可用';
+  $('panelUrl').textContent = listener.panelBase ? listener.panelBase + '/' : '当前不可用';
+  $('lanItem').hidden = !listener.lanUrl; $('lanUrl').textContent = listener.lanUrl || '当前不可用';
+  $('endpointNote').textContent = !s.running ? '网关未运行。启动并通过健康检查后才提供访问地址。' : !s.healthy || s.updating ? '网关未就绪，访问地址暂不可用。' : listener.known ? '这是独立的浏览器面板；关闭 KernelSU 管理页不会停止网关。点击 API 地址可复制。' : listener.apiUrl ? '旧版状态只能确认本机健康探测地址，不能确认局域网监听或独立面板端口。' : '没有可靠的运行中监听记录，不能用请求设置代替实际地址。';
   $('infoMode').textContent = modeText(s);
-  $('infoCore').textContent = 'v' + s.core_version + (isPre(s.core_version) ? '（预发布）' : '');
+  $('infoCore').textContent = version(s.core_version) ? 'v' + version(s.core_version) + (isPre(s.core_version) ? '（预发布）' : '') : '版本未知';
   $('infoPid').textContent = s.running && s.pid ? s.pid : '—';
 
   // 设置
-  [['lan', !!s.lan], ['autostart', !!s.autostart], ['awake', !!s.keep_awake], ['captcha', s.captcha !== '0']].forEach(([k, on]) => {
-    $('sw-' + k).classList.toggle('on', on);
-    const row = $('sw-' + k).closest('[data-sw]'); if (row) row.setAttribute('aria-checked', String(on));
-  });
-  $('v-port').textContent = s.port;
+  $('v-port').textContent = portNumber(s.port) || '未知';
+  $('portState').textContent = '请求面板端口：' + (portNumber(s.panel_port) || '未知') + '；实际 API / 面板：' + (listener.apiPort || '未确认') + ' / ' + (listener.panelPort || '未确认');
   $('v-dns').textContent = s.dns || '未设置';
-  const proxy = String(s.http_proxy || '');   // 控制脚本给出的脱敏说明，不是代理地址：原样显示，不当网址解析
-  const proxySet = typeof s.http_proxy_set === 'boolean' ? s.http_proxy_set : !!proxy;
-  $('v-proxy').textContent = proxySet ? (proxy || '已配置（凭据和地址已隐藏）') : '未设置（直连）';
-  $('v-mirror').textContent = s.mirror || '未设置（直连 GitHub）';
+  // Do not echo a proxy address or credentials, even if an older ctl returns them instead of a summary.
+  $('v-proxy').textContent = !isBool(s.http_proxy_set) ? '配置未知' : s.http_proxy_set ? '已配置（地址和凭据已隐藏）' : '未设置（直连）';
+  $('v-mirror').textContent = typeof s.mirror !== 'string' ? '配置未知' : s.mirror || '未设置（直连 GitHub）';
 
   // 更新：显示当前通道的查询结果，不把旧正式版误报为当前内核。
   const pre = s.channel === 'beta';
-  $('v-channel').textContent = pre ? '包含预发布版' : '仅正式版';
-  $('s-channel').textContent = pre ? '同时接收预发布版，取版本号最高的' : '只接收正式版';
-  $('v-autoupd').textContent = ({ '1': '自动安装', '2': '仅提醒', '0': '关闭' })[s.auto_update] || '仅提醒';
-  $('v-autohour').textContent = hourLabel(+s.auto_update_hour || 0);
-  const hourDis = String(s.auto_update) !== '1';
-  $('hourItem').classList.toggle('disabled', hourDis);
-  $('hourItem').setAttribute('aria-disabled', String(hourDis));
-  $('hourItem').tabIndex = hourDis ? -1 : 0;
-  const known = !!s.core_version && s.core_version !== 'unknown';
-  const newer = !!(s.latest && known && verGt(s.latest, s.core_version));
-  const blocked = newer && s.latest.replace(/^v/, '') === s.blocked;
+  $('v-channel').textContent = pre ? '包含预发布版' : s.channel === 'stable' ? '仅正式版' : '未知';
+  $('s-channel').textContent = pre ? '同时接收预发布版，取版本号最高的' : s.channel === 'stable' ? '只接收正式版' : '未取得通道设置';
+  $('v-autoupd').textContent = ['0','1','2'].includes(s.auto_update) ? ['关闭','自动安装','仅提醒'][+s.auto_update] : '未知';
+  $('v-autohour').textContent = /^(?:\d|1\d|2[0-3])$/.test(s.auto_update_hour) ? hourLabel(+s.auto_update_hour) : '未知';
+  const known = !!version(s.core_version);
+  const newer = !!(version(s.latest) && known && verGt(s.latest, s.core_version));
+  const blocked = newer && version(s.latest) === version(s.blocked);
   $('updCur').innerHTML = known ? 'v' + esc(s.core_version.replace(/^v/, '')) + (isPre(s.core_version)
     ? '<span class="badge pre"' + (newer ? ' style="background:rgba(255,255,255,.22);color:#fff"' : '') + '>预发布</span>' : '') : '未识别';
   let lt = '尚未检查当前通道';
@@ -965,19 +1268,13 @@ function render() {
   $('updHero').className = 'hero ' + (newer && !blocked ? 'ok' : '');
   $('updDot').classList.toggle('show', newer && !blocked);
   const canCheck = s.dl_mode === 'curl';
-  $('btnCheck').disabled = !canCheck || checkActive || !!s.updating;
-  $('btnUpdate').disabled = !canCheck || checkActive || !!s.updating || !newer || blocked;
   $('btnUpdate').textContent = newer && !blocked ? '更新到 ' + s.latest : '安装更新';
   $('dlWarn').hidden = canCheck;
   $('dlWarnText').textContent = canCheck ? '' : '本机缺少 /system/bin/curl，模块管理页和 CLI 均无法安全检查或安装内核更新。请在 KernelSU 管理器中安装完整模块 ZIP。';
-  const rbDis = !s.has_previous || !!s.updating;
-  $('rollbackItem').classList.toggle('disabled', rbDis);
-  $('rollbackItem').setAttribute('aria-disabled', String(rbDis));
-  $('rollbackItem').tabIndex = rbDis ? -1 : 0;
-  $('rollbackT').textContent = s.has_previous && s.previous_version ? '回滚到 v' + s.previous_version : '回滚到上一个版本';
-  $('rollbackS').textContent = s.has_previous ? '换回上一个正常运行过的内核' : '暂无可回滚的版本';
+  $('rollbackT').textContent = s.has_previous === true && version(s.previous_version) ? '回滚到 v' + version(s.previous_version) : '回滚到上一个版本';
+  $('rollbackS').textContent = s.has_previous === false ? '暂无可回滚的版本' : version(s.previous_version) ? '切换到保存的内核快照' : '快照版本未知';
   $('blockedItem').hidden = !s.blocked;
-  $('blockedS').textContent = s.blocked ? 'v' + s.blocked + ' 曾启动失败并被回滚，自动更新会跳过它' : '';
+  $('blockedS').textContent = s.blocked ? '自动更新会跳过 v' + s.blocked.replace(/^v/, '') : '';
   $('dbItem').hidden = !s.db_backup;
   $('dbS').textContent = s.db_backup ? s.db_backup + ' 备份（当前内核首次启动前）' : '';
 }
@@ -992,7 +1289,7 @@ const SW = {
   captcha: { key: 'AGENT2API_CAPTCHA_ENABLED', get: s => s.captcha !== '0', on: '1', off: '0', restart: true },
 };
 const INP = {
-  port: { key: 'AGENT2API_PROXY_PORT', title: '端口', summary: '网关与管理面板共用的端口', type: 'number', get: s => s.port, restart: true,
+  port: { key: 'AGENT2API_PROXY_PORT', title: 'API 端口', summary: '设置客户端 /v1 接口的端口。未单独配置面板端口时，浏览器面板随 API 端口变更。', type: 'number', get: s => s.port, restart: true,
     normalize: v => String(+v),   // 校验通过后去掉前导 0：03065 → 3065
     validate: v => (/^\d+$/.test(v) && +v >= 1 && +v <= 65535) || '请输入 1~65535 之间的数字' },
   dns: { key: 'A2A_DNS', title: '域名解析服务器', summary: '只给网关使用，不影响系统。最多 3 个，用空格分隔；留空则使用内置默认 223.5.5.5 119.29.29.29', get: s => s.dns, restart: true,
@@ -1016,119 +1313,119 @@ const INP = {
 };
 const DD = {
   channel: { key: 'A2A_UPDATE_CHANNEL', get: s => s.channel || 'stable', opts: [['stable', '仅正式版'], ['beta', '包含预发布版']],
-    confirm: v => v === 'beta' && { title: '接收预发布版？', summary: '预发布版功能更新、但可能不稳定。\n开着自动安装时，预发布版也会被自动装上；新版本起不来会自动回滚（连同数据库）。' },
-    after: () => doCheck(true) },
+    confirm: v => v === 'beta' && { title: '接收预发布版？', summary: '预发布版可能不稳定。\n开着自动安装时，预发布版也会被自动装上；启动失败时会尝试回滚（含数据库）。切换通道后可手动检查更新。' } },
   autoupd: { key: 'A2A_AUTO_UPDATE', get: s => String(s.auto_update || '2'), opts: [['1', '自动安装'], ['2', '仅提醒'], ['0', '关闭']] },
   autohour: { key: 'A2A_AUTO_UPDATE_HOUR', get: s => String(+s.auto_update_hour || 0), opts: Array.from({ length: 24 }, (_, h) => [String(h), hourLabel(h)]) },
 };
 
-async function setKey(key, val, restart) {
-  const r = await sh(CTL + ' set ' + key + ' ' + q(val), 15000);
-  if (r.errno !== 0) { toast('保存失败：' + lastLine(r)); return false; }
-  const live = restart && S && S.running;
-  if (live) markRestart();
-  toast(live ? '已保存，重启网关后生效' : '已保存');
-  await refresh();
-  return true;
+async function setKey(c, val, verify, same, matches) {
+  const before = await verify(same);
+  if (!before) return false;
+  // Direct `set` does not go through submit/CAS. An old controller can still accept
+  // it, so require an idle, valid V2 response here too, not just at page startup.
+  const head = await pollOp(); noteTaskHead(head);
+  if (!intentGuard || !intentGuard()) { toast(taskNotice || '状态已变化，本次设置未提交。'); return false; }
+  const r = await sh(CTL + ' set ' + c.key + ' ' + q(val), 15000);
+  const after = await refresh();
+  if (r.errno !== 0) { toast('保存命令返回 ' + r.errno + '：' + (c.secret ? '请核对代理设置' : lastLine(r))); return false; }
+  if (!after || !matches(after)) { toast('命令已返回，但无法确认保存结果；请刷新核对，不要重复提交。'); return false; }
+  const pending = c.restart && before.running && after.running && before.pid === after.pid;
+  if (pending) markRestart();
+  toast(pending ? '设置已保存，重启后生效' : '设置已保存'); return true;
 }
 
-document.querySelectorAll('[data-sw]').forEach(el => el.onclick = async () => {
-  if (!S || el._busy) return;
-  const c = SW[el.dataset.sw], cur = c.get(S), next = !cur;
+document.querySelectorAll('[data-sw]').forEach(el => el.onclick = () => withIntent(el.dataset.sw, async (s, verify) => {
+  const c = SW[el.dataset.sw], cur = c.get(s), next = !cur, same = t => c.get(t) === cur;
   if (next && c.confirmOn) {
-    const r = await dialog({ title: c.confirmOn.title, summary: c.confirmOn.summary, buttons: [{ text: '取消' }, { text: '开启', pri: true }] });
+    const r = await dialog({ ...c.confirmOn, buttons: [{ text: '取消' }, { text: '开启', pri: true }] });
     if (r.index !== 1) return;
   }
-  el._busy = true;
-  const sw = el.querySelector('.sw'); sw.classList.toggle('on', next); el.setAttribute('aria-checked', String(next));
-  let ok;
-  if (el.dataset.sw === 'lan') {
-    const r = await runOp('lan ' + (next ? 'on' : 'off'), { title: next ? '正在开启局域网访问' : '正在关闭局域网访问' });
-    ok = !!r && r.rc === 0;
-    if (r && !ok && !opUnconfirmed('lan', r)) toast(lastLine({ stdout: r.out }));   // 进度框已关闭：把控制脚本给出的失败原因告诉用户
-  } else ok = await setKey(c.key, next ? c.on : c.off, c.restart);
-  if (!ok) { sw.classList.toggle('on', cur); el.setAttribute('aria-checked', String(cur)); }
-  el._busy = false;
-});
-document.querySelectorAll('[data-inp]').forEach(el => el.onclick = async () => {
-  if (!S) return;
-  const c = INP[el.dataset.inp], sec = c.secret, isSet = !!(sec && sec.isSet(S));
+  if (el.dataset.sw !== 'lan') return setKey(c, next ? c.on : c.off, verify, same, t => c.get(t) === next);
+  if (!await verify(same)) return;
+  const r = await runOp('lan ' + (next ? 'on' : 'off'), { title: '正在修改局域网访问设置' });
+  await finishOpResult('lan', r);
+}));
+document.querySelectorAll('[data-inp]').forEach(el => el.onclick = () => withIntent(el.dataset.inp, async (s, verify) => {
+  const c = INP[el.dataset.inp], sec = c.secret, old = sec ? sec.isSet(s) : String(c.get(s));
   const r = await dialog({ title: c.title, summary: c.summary,
-    input: { value: sec ? '' : c.get(S) || '', placeholder: isSet ? sec.placeholder : c.placeholder, type: c.type, validate: c.validate },
+    input: { value: sec ? '' : old, placeholder: sec && old ? sec.placeholder : c.placeholder, type: c.type, validate: c.validate },
     buttons: [{ text: '取消' }, { text: '保存', pri: true }] });
   if (r.index !== 1) return;
   let v = r.value; if (c.normalize) v = c.normalize(v);
   if (sec) {   // 不回显的设置：留空时，原来没设置就是没有改动，已设置就是清除（先确认）
-    if (!v && !isSet) return toast('没有改动');
+    if (!v && !old) return toast('没有改动');
     if (!v) {
       const cf = await dialog({ title: sec.clearTitle, summary: sec.clearSummary, buttons: [{ text: '取消' }, { text: '清除', danger: true }] });
       if (cf.index !== 1) return;
     }
-  } else if (v === String(c.get(S) || '')) return toast('没有改动');
-  await setKey(c.key, v, c.restart);
-});
-document.querySelectorAll('[data-dd]').forEach(el => el.onclick = async () => {
-  if (!S || el.classList.contains('disabled')) return;
-  const c = DD[el.dataset.dd], cur = c.get(S);
+  } else if (v === old) return toast('没有改动');
+  const get = t => sec ? sec.isSet(t) : String(c.get(t));
+  await setKey(c, v, verify, t => get(t) === old, t => get(t) === (sec ? !!v : v));
+}));
+document.querySelectorAll('[data-dd]').forEach(el => el.onclick = () => withIntent(el.dataset.dd, async (s, verify) => {
+  const c = DD[el.dataset.dd], cur = c.get(s);
   const v = await dropdown(el, c.opts, cur);
-  if (v == null || v === cur) return;
+  if (v == null || v === cur || !c.opts.some(([value]) => value === v)) return;
   const cf = c.confirm && c.confirm(v);
   if (cf) { const r = await dialog({ title: cf.title, summary: cf.summary, buttons: [{ text: '取消' }, { text: '确定', pri: true }] }); if (r.index !== 1) return; }
-  if (await setKey(c.key, v, c.restart) && c.after) c.after();
-});
+  await setKey(c, v, verify, t => c.get(t) === cur, t => c.get(t) === v);
+}));
 
 /* ── 主页操作 ─────────────────────────────────────────────── */
-async function doRestart() {
-  const r = await runOp('restart');
-  if (!r || opNotStarted(r) || opUnconfirmed('restart', r)) return;
-  if (r.rc === 0) { clearRestart(); toast('已重启'); }
-  else { toast('重启没有成功，正在打开日志'); go('logs', 'gw'); }
+function serviceAction(action) {
+  return withIntent(action, async (_, verify) => {
+    if (action === 'stop') {
+      const r = await dialog({ title: '停止网关？', summary: '停止后，依赖本机网关的客户端会无法使用。', buttons: [{ text: '取消' }, { text: '停止', danger: true }] });
+      if (r.index !== 1) return;
+    }
+    if (await verify()) await finishOpResult(action, await runOp(action));
+  });
 }
-$('btnToggle').onclick = async () => {
-  if (!S) return;
-  const stopping = S.running;
-  if (stopping) {
-    const r = await dialog({ title: '停止网关？', summary: '停止后，依赖本机网关的客户端会无法使用。', buttons: [{ text: '取消' }, { text: '停止', danger: true }] });
-    if (r.index !== 1) return;
-  }
-  const r = await runOp(stopping ? 'stop' : 'start');
-  if (!r || opNotStarted(r) || opUnconfirmed(stopping ? 'stop' : 'start', r)) return;
-  if (r.rc === 0) { if (!stopping) clearRestart(); toast(stopping ? '已停止' : '已启动'); }
-  else { toast(stopping ? '停止没有成功' : '启动没有成功，正在打开日志'); if (!stopping) go('logs', 'gw'); }
-};
-$('btnRestart').onclick = () => doRestart();
-document.querySelectorAll('[data-act="restart"]').forEach(b => b.onclick = () => doRestart());
+$('btnToggle').onclick = () => serviceAction(S && S.running ? 'stop' : 'start');
+$('btnRestart').onclick = () => serviceAction('restart');
+document.querySelectorAll('[data-act="restart"]').forEach(b => b.onclick = () => serviceAction('restart'));
 
 async function copyText(text) {
-  let ok = false;
+  let ok = false, t; const focus = document.activeElement;
   try {
-    const t = document.createElement('textarea'); t.value = text; t.setAttribute('readonly', '');
+    t = document.createElement('textarea'); t.value = text; t.setAttribute('readonly', '');
     t.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0'; document.body.appendChild(t);
-    t.select(); t.setSelectionRange(0, text.length); ok = document.execCommand('copy'); t.remove();
-  } catch (e) {}
-  if (!ok && navigator.clipboard && navigator.clipboard.writeText) {
-    try { await Promise.race([navigator.clipboard.writeText(text), new Promise((_, j) => setTimeout(() => j(new Error('timeout')), 1500))]); ok = true; } catch (e) {}
-  }
-  return ok;
+    t.select(); t.setSelectionRange(0, text.length); ok = document.execCommand('copy') === true;
+  } catch {} finally { if (t) t.remove(); try { focus?.focus({preventScroll:true}); } catch {} }
+  if (ok) return true;
+  let timer;
+  try {
+    const write = navigator.clipboard?.writeText(text);
+    if (!write || typeof write.then !== 'function') return false;
+    return await Promise.race([write.then(() => true), new Promise(r => { timer = setTimeout(() => r(false), 1500); })]);
+  } catch { return false; } finally { clearTimeout(timer); }
 }
-async function openUrl(url) {
-  toast('正在打开浏览器…');
-  let r = await sh('am start -a android.intent.action.VIEW -d ' + q(url) + ' 2>&1', 15000);
-  if (r.errno !== 0 || /Error|Exception/.test(r.stdout)) r = await sh('am start --user 0 -a android.intent.action.VIEW -d ' + q(url) + ' 2>&1', 15000);
-  if (r.errno !== 0 || /Error|Exception/.test(r.stdout)) {
-    const ok = await copyText(url);
-    dialog({ title: '没能打开浏览器', summary: (ok ? '地址已复制，请手动粘贴到浏览器：\n' : '请手动在浏览器打开：\n') + url, buttons: [{ text: '知道了', pri: true }] });
-  }
+// Keep third-party pages out of the bridge-enabled WebView, even when a browser intent fails.
+async function externalBrowser(url) {
+  if (!hasBridge()) return false;
+  const r = await sh('am start -a android.intent.action.VIEW -d ' + q(url) + ' 2>&1', 15000);
+  return r.errno === 0 && !/Error|Exception/.test(r.stdout);
 }
-document.querySelectorAll('[data-open]').forEach(el => el.onclick = () => {
-  const listener = listenerState(S);
-  openUrl('http://' + listener.panelHost + ':' + listener.panelPort + el.dataset.open);
-});
-document.querySelectorAll('[data-url]').forEach(el => el.onclick = () => openUrl(el.dataset.url));
-document.querySelectorAll('[data-copy]').forEach(el => el.onclick = async () => {
+document.querySelector('[data-url]').onclick = async () => {
+  const url = 'https://github.com/aimod-cc/Agent2API';
+  if (!await externalBrowser(url)) await dialog({ title: '内核项目主页', summary: '请用普通浏览器访问：\n' + url, buttons: [{ text: '知道了', pri: true }] });
+};
+function endpoint(el, s) {
+  if (!s || opActive || intentActive) return '';
+  const l = listenerState(s);
+  if (el.dataset.open === '/' || el.dataset.open === '/m') return l.panelBase && l.panelBase + el.dataset.open;
+  return el.dataset.copy === 'lanUrl' ? l.lanUrl : el.dataset.copy === 'localUrl' ? l.apiUrl : '';
+}
+document.querySelectorAll('[data-open],[data-copy]').forEach(el => el.onclick = async () => {
   const sel = window.getSelection && window.getSelection();
-  if (sel && sel.type === 'Range' && sel.toString().trim()) return;
-  toast(await copyText($(el.dataset.copy).textContent) ? '已复制' : '复制失败，请长按地址手动复制');
+  if (el.dataset.copy && sel && sel.type === 'Range' && sel.toString().trim()) return;
+  const url = endpoint(el, freshStatus()), epoch = statusEpoch;
+  if (!url || endpoint(el, await refresh()) !== url || epoch !== statusEpoch || endpoint(el, freshStatus()) !== url) { render(); toast('地址不可用或已变化，请核对最新状态。'); return; }
+  if (el.dataset.copy) { toast(await copyText(url) ? '已复制 API 地址' : '未能确认复制，请长按地址手动复制'); return; }
+  if (!await externalBrowser(url)) {
+    if (endpoint(el, freshStatus()) === url) await dialog({ title: '未能确认浏览器已打开', summary: '可在本机浏览器手动输入：\n' + url, buttons: [{ text: '知道了', pri: true }] });
+    else toast('未能确认打开结果，请刷新地址。');
+  }
 });
 function makeInteractive(el, role = 'button') {
   el.setAttribute('role', role);
@@ -1143,16 +1440,15 @@ function makeInteractive(el, role = 'button') {
 document.querySelectorAll('[data-open],[data-copy],[data-url],[data-inp],#guideItem,#uninstallItem,#rollbackItem').forEach(el => makeInteractive(el, 'button'));
 document.querySelectorAll('[data-sw]').forEach(el => { makeInteractive(el, 'switch'); el.setAttribute('aria-checked', 'false'); });
 document.querySelectorAll('[data-dd]').forEach(el => { makeInteractive(el, 'button'); el.setAttribute('aria-haspopup', 'listbox'); el.setAttribute('aria-expanded', 'false'); });
-$('plgCard').onclick = () => dialog({ title: '插件', left: true,
-  summary: S && S.plugins ? '已安装 ' + S.plugins + ' 个插件。安装、更新和启停都在管理面板的「插件」页里操作。'
-    : '还没有安装插件。网关启动后会按面板里的设置自动安装官方插件（需要能访问 GitHub），也可以在管理面板的「插件」页手动安装。\n刚启动时显示「未安装」是正常的，稍等几分钟再看。',
-  buttons: [{ text: '关闭' }, { text: '打开管理面板', pri: true }] }).then(r => { if (r.index === 1) document.querySelector('[data-open="/"]').click(); });
-$('guideItem').onclick = () => {
-  const listener = listenerState(S);
-  return dialog({ title: '首次使用指引', left: true,
-    summary: '① 点「打开管理面板」，注册管理员账号（越早越好，注册前本机任何应用都能打开注册页）。\n② 在面板的「网关 Key」页创建一个密钥。建好密钥前，接口会拒绝所有请求，这是正常的。\n③ 添加提供商和账号（官方插件会自动安装）。\n④ 在 AI 客户端里，接口地址填 http://' + listener.apiHost + ':' + listener.apiPort + '/v1，密钥填刚才创建的那个。',
-    buttons: [{ text: '知道了', pri: true }] });
+$('plgCard').onclick = async () => {
+  const s = freshStatus(), count = s && Number.isSafeInteger(s.plugins) && s.plugins >= 0 ? s.plugins : null;
+  const buttons = [{ text: '关闭' }]; if (s && listenerState(s).panelBase) buttons.push({ text: '打开管理面板', pri: true });
+  const r = await dialog({ title: '插件', left: true, buttons, summary: (count === null ? '未取得插件数量。' : '已检测到 ' + count + ' 个已安装插件。') + '数量不表示插件正在运行。安装、更新和启停请在浏览器面板的「插件」页操作。' });
+  if (r.index === 1) document.querySelector('[data-open="/"]').click();
 };
+$('guideItem').onclick = () => dialog({ title: '首次使用 · 四步接入', left: true,
+  summary: '本页是 KernelSU 模块控制台，不是浏览器面板。关闭本页不会停止网关。\n① 先保持仅本机访问。在模块里启动网关，健康检查通过后，点「打开管理面板」在本机浏览器注册管理员。\n② 在浏览器面板的「网关 Key」页创建密钥。客户端用网关密钥，不用管理员密码。\n③ 添加提供商和账号；需要插件时在面板的「插件」页检查安装状态。\n④ 客户端 Base URL 填主页可复制的 API 地址（以 /v1 结尾），不要填面板端口或 /m。其他设备仅在实际局域网监听已确认时使用局域网地址。',
+  buttons: [{ text: '知道了', pri: true }] });
 $('uninstallItem').onclick = () => dialog({ title: '卸载说明', left: true,
   summary: '在 KernelSU 管理器里删除本模块即可，网关会立刻停止。\n账号、网关密钥、插件和请求记录都保存在 /data/adb/agent2api，默认会保留，重装后原样恢复。\n如果想连数据一起删除，请在卸载前用终端执行：\nsu -c touch /data/adb/agent2api/.purge-on-uninstall',
   buttons: [{ text: '知道了', pri: true }] });
@@ -1167,97 +1463,125 @@ function updateFeedback(text, warn = false) {
   const el = $('updResult'); el.hidden = false; el.classList.toggle('warn', warn);
   $('updResultText').textContent = text;
 }
-function finishCheck(r, resumed = false) {
-  if (!r) return;
-  const prefix = resumed ? '上次' : '';
-  if (r.rc === null) { updateFeedback(r.out, true); return; }
-  if (opUnconfirmed('check-update', r, resumed)) return;
-  showOut(r.out, r.rc !== 0 && !resumed);
-  if (r.rc !== 0) {
-    const why = (r.out.trim().split('\n').pop() || '未取得检查结果').replace(/^❌\s*/, '');
-    updateFeedback(prefix + '检查未完成：' + why + (S && S.latest ? '。版本卡保留上次成功结果。' : ''), true);
-  } else updateFeedback(prefix + '检查完成。已更新当前通道的版本信息。');
+function finishCheck(r, resumed, s) {
+  const prefix = (r.observed ? '设备上的检查（只读观察）' : resumed ? '上次检查' : '检查') + '返回 ' + r.rc + '。';
+  if (!s) updateFeedback(prefix + '状态复核失败，无法确认通道版本。', true);
+  else if (r.rc !== 0) updateFeedback(prefix + '检查未完成。' + (s.latest ? '版本卡显示上次成功结果。' : '') + '请查看详情。', true);
+  else updateFeedback(prefix + (version(s.latest) ? '当前通道记录：' + s.latest : '未取得通道版本记录。'), !version(s.latest));
 }
-async function doCheck(silent) {
-  if (checkActive || !S || S.dl_mode !== 'curl') return;
-  if (opActive) { updateFeedback('还有操作在进行中，本次检查未开始。', true); return; }
-  checkActive = true;
-  busy($('btnCheck'), true, '检查中'); $('btnUpdate').disabled = true;
-  updateFeedback('正在查询 Agent2API 官网，必要时切换到 GitHub API…');
-  try {
-    const r = await runOp('check-update', { quiet: true });
-    if (!r) { updateFeedback('检查未开始，请稍后重试。', true); return; }
-    await refresh();   // 读取进行中时会排队一次新的读取并等它完成
-    finishCheck(r);
-    if (!silent && r.rc === 0) toast('检查完成');
-  } finally { checkActive = false; busy($('btnCheck'), false); if (S) render(); }
-}
-$('btnCheck').onclick = () => doCheck(false);
-$('btnUpdate').onclick = async () => {
-  if (!S || $('btnUpdate').disabled) return;
-  const target = S.latest;
+$('btnCheck').onclick = () => withIntent('check-update', async (s, verify) => {
+  if (!await verify(t => t.channel === s.channel)) return;
+  checkActive = true; busy($('btnCheck'), true, '查询中'); updateFeedback('正在查询当前通道，不会安装更新。');
+  try { await finishOpResult('check-update', await runOp('check-update', { quiet: true })); }
+  finally { busy($('btnCheck'), false); checkActive = false; }
+});
+$('btnUpdate').onclick = () => withIntent('update', async (s, verify) => {
+  const target = s.latest;
   const r = await dialog({ title: '更新到 ' + target + '？',
-    summary: (S.latest_pre ? '这是预发布版，可能不稳定。\n' : '') +
-      '会先向 GitHub 核对该 ARM64 包的 SHA-256，下载校验通过后才切换。网关会短暂重启；如果启动失败，会尝试自动回滚（连同数据库）。',
+    summary: (s.latest_pre ? '这是预发布版，可能不稳定。\n' : '') + '安装前会独立核对 GitHub ARM64 资产的 SHA-256。' +
+      (s.running ? '当前服务运行中；切换会中断请求。启动失败时会尝试自动回滚（含数据库）。' : '当前服务已停止；离线切换后需下次启动才能验证健康。'),
     buttons: [{ text: '取消' }, { text: '更新', pri: true }] });
-  if (r.index !== 1 || !S || S.latest !== target || $('btnUpdate').disabled) return;
-  const res = await runOp('update ' + q(target), { live: true });
-  if (!res) return;
-  if (res.rc === null) { updateFeedback(res.out, true); return; }
-  if (opUnconfirmed('update', res)) return;
-  showOut(res.out, res.rc !== 0);
-  updateFeedback(res.rc === 0 ? '更新操作已完成，请核对当前内核。' : '未安装更新，请查看下方详情。', res.rc !== 0);
-};
-$('rollbackItem').onclick = async () => {
-  if (!S || !S.has_previous || S.updating) return;
-  const r = await dialog({ title: '回滚内核？', summary: '换回 v' + S.previous_version + '，当前版本 v' + S.core_version + ' 之后会被自动更新跳过。',
+  if (r.index !== 1 || !await verify(t => t.latest === target && t.channel === s.channel && t.core_version === s.core_version)) return;
+  updateFeedback('已请求更新到 ' + target + '，等待任务结果。');
+  await finishOpResult('update', await runOp('update ' + q(target), { live: true }), false, target);
+});
+let rollbackRevision = 0;
+const sameRollbackPair = (a,b) => ['core_version','has_previous','previous_version','db_backup','blocked','transaction_pending','updating'].every(k => a[k] === b[k]);
+$('rollbackItem').onclick = () => withIntent('rollback', async (s, verify) => {
+  const target = s.previous_version, revision = rollbackRevision;
+  const same = t => revision === rollbackRevision && sameRollbackPair(s, t);
+  const r = await dialog({ title: '回滚到 v' + version(target) + '？', summary: '当前内核 v' + version(s.core_version) + ' 将被自动更新跳过。' + healthText(s) + '。' + (s.running ? '切换会中断请求。' : '下次启动才能验证健康。'),
     buttons: [{ text: '取消' }, { text: '回滚', danger: true }] });
-  if (r.index !== 1) return;
-  let res = await runOp('rollback', { live: true });
-  if (!res || opNotStarted(res)) return;
-  if (res.rc === 2) {
-    const r2 = await dialog({ title: '需要同时恢复数据库', summary: '当前数据库已被新版本升级，旧版本打不开它。\n继续回滚会恢复到更新前的数据库备份，之后新增的账号、密钥和请求记录会丢失。',
-      buttons: [{ text: '取消' }, { text: '仍然回滚', danger: true }] });
-    if (r2.index !== 1) return;
-    res = await runOp('rollback --with-db', { live: true });
-    if (!res || opNotStarted(res)) return;
+  if (r.index !== 1 || !await verify(same)) return;
+  const res = await runOp('rollback', { live: true });
+  const after = await finishOpResult('rollback', res, false, target);
+  if (res?.rc !== 2 || res.terminal !== 'DONE' || res.cmd !== 'rollback' || !requestId(res.id) ||
+      !after || !intentGuard() || !after.db_backup) return;
+  // clear-if may already have hidden this generation. Only its pinned, typed
+  // rc=2 offer (not output text, labels alone, or a newer head) can open the sheet.
+  const reply = await opCall('rollback-plan', res.id);
+  const offer = reply.stdout.replace(/\r?\n$/, ''), proof = offer.split(' ')[3];
+  if (reply.errno !== 0 || !/^[0-9a-f]{64}$/.test(proof || '') || !/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(after.db_backup) ||
+      offer !== `V2 ROLLBACK-PLAN ${res.id} ${proof} ${version(s.core_version)} ${version(target)} ${after.db_backup}` || !intentGuard()) {
+    updateFeedback('未取得与本次回滚匹配的恢复方案，未提交数据库恢复。', true); return;
   }
-  if (opUnconfirmed('rollback', res)) return;
-  showOut(res.out);
-  toast(res.rc === 0 ? '已回滚' : '回滚没有完成，请查看输出');
-};
+  const r2 = await dialog({ title: '同时恢复数据库并回滚？', summary: '无法确认当前数据库与旧内核兼容。v' + version(s.core_version) + ' → v' + version(target) + '：恢复备份 ' + after.db_backup + ' 后，备份之后新增的账号、密钥和请求记录会丢失。取消不会提交恢复。',
+    buttons: [{ text: '取消' }, { text: '恢复备份并回滚', danger: true }] });
+  if (r2.index !== 1 || !await verify(same)) return;
+  await finishOpResult('rollback', await runOp(`rollback --with-db-if ${res.id} ${proof}`, { live: true }), false, target);
+});
 
 /* ── 日志页 ───────────────────────────────────────────────── */
-let logGen = 0;
-const logOps = {};   // 自检 / 隔离检查页签正在跑的那次任务：再次点开同一页签时接着等它，不再启动第二次
+// In-memory samples only. A filter never changes what is copied/exported or enters a shell command.
+const logs = Object.fromEntries(['gw','sup','doctor','probe'].map(t => [t, { raw: '', note: '', loading: false, top: 0 }]));
+const diagnostic = t => t === 'doctor' || t === 'probe';
+function redactLog(text) {
+  return text.replace(/(\b(?:authorization|proxy-authorization)["']?\s*[:=]\s*["']?)(?:Bearer|Basic)\s+[^\s,"';}]+/gi, '$1[已隐藏]')
+    .replace(/(\b(?:cookie|set-cookie)["']?\s*[:=]\s*)[^\r\n]*/gi, '$1[已隐藏]')
+    .replace(/(\b(?:x-api-key|api[_-]?key|gateway[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password|passwd|authorization)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\\r\n])*"|'[^'\r\n]*'|[^\s&,;'"}]+)/gi, '$1[已隐藏]')
+    .replace(/(\b(?:https?|socks5h?):\/\/)[^\s/@]+@/gi, '$1[已隐藏]@')
+    .replace(/\b(?:Bearer|Basic)\s+[A-Za-z\d+/_=.~-]+|\bsk-[A-Za-z\d_-]{8,}/gi, '[已隐藏]');
+}
+function levelOf(line) {
+  // Prefer a structured level, then the first level marker (e.g. INFO about an earlier error).
+  const m = line.match(/\b(?:level|severity)["']?\s*[:=]\s*["']?(fatal|panic|error|err|warning|warn|info|debug|trace)\b/i)
+    || line.match(/(\b(?:fatal|panic|error|err|warning|warn|info|debug|trace)\b|❌|⚠|✅|ℹ|\[(?:错误|警告|信息|调试)\])/i);
+  if (!m) return '';
+  if (/^(?:error|err|fatal|panic|❌|\[错误\])$/i.test(m[1])) return 'error';
+  if (/^(?:warn(?:ing)?|⚠|\[警告\])$/i.test(m[1])) return 'warn';
+  return /^(?:debug|trace|\[调试\])$/i.test(m[1]) ? 'debug' : 'info';
+}
+const logText = raw => $('logRedact').checked ? redactLog(raw) : raw;
+function updateLogControls() {
+  const rec = logs[logTab], diag = diagnostic(logTab);
+  $('btnLogRefresh').disabled = !hasBridge() || rec.loading || (diag && (!eligible('diagnostic', freshStatus()) || intentActive || opActive));
+  $('btnLogRefresh').textContent = rec.loading ? (diag ? '自检中…' : '读取中…') : diag ? '运行自检' : '刷新';
+  $('btnLogCopy').disabled = $('btnLogExport').disabled = !rec.raw || rec.loading;
+}
+// Keep a reader's position. Follow new output only if they were already at the end; filters never force a jump.
+function setOutput(pre, text, follow) {
+  if (pre.textContent === text) return;
+  const top = pre.scrollTop, nearEnd = pre.scrollHeight - top - pre.clientHeight < 24;
+  pre.textContent = text;
+  pre.scrollTop = follow && nearEnd ? pre.scrollHeight : top;
+}
+function renderLog(follow = false) {
+  const rec = logs[logTab], text = logText(rec.raw), term = $('logQuery').value.toLowerCase(), level = $('logLevel').value;
+  const lines = text ? text.replace(/\r?\n$/, '').split(/\r?\n/) : [];
+  const shown = lines.filter(line => (!term || line.toLowerCase().includes(term)) && (!level || levelOf(line) === level));
+  const note = rec.note || (diagnostic(logTab) ? '点「运行自检」执行一次，不会随切换页签重复执行' : '尚未读取');
+  $('logState').textContent = [note, '显示 ' + shown.length + ' / ' + lines.length + ' 行', $('logRedact').checked ? '隐藏常见凭据' : '原文可能含凭据'].join(' · ');
+  const out = $('logOut'); out.className = 'out' + (shown.length ? '' : ' empty');
+  setOutput(out, shown.length ? shown.join('\n') : lines.length ? '没有匹配行，可调整关键词或级别。' : note, follow);
+  updateLogControls();
+}
 async function loadLog() {
-  const gen = ++logGen, tab = logTab, out = $('logOut'), btn = $('btnLogRefresh');
-  const isOp = tab === 'doctor' || tab === 'probe';
-  out.className = 'out empty'; out.textContent = isOp ? '正在检查，大约需要十几秒…' : '加载中…';
-  busy(btn, true, '');
-  let text = '';
-  if (isOp) {
-    let job = logOps[tab];
-    if (job) { job.gen = gen; if (job.out) { out.className = 'out'; out.textContent = job.out; } }
-    else {
-      job = logOps[tab] = { gen, out: '' };
-      job.run = runOp(tab === 'doctor' ? 'doctor' : 'probe-root', { quiet: true,
-        onOutput: o => { job.out = o; if (job.gen === logGen && o) { out.className = 'out'; out.textContent = o; } } })
-        .finally(() => { delete logOps[tab]; });
-    }
-    const r = await job.run;
-    text = r ? r.out : '还有操作在进行中，请稍后再试';
-  } else {
-    const r = await sh(CTL + (logTab === 'gw' ? ' log 300' : ' supervisor-log 200'), 20000);
-    text = (r.stdout + (r.stderr ? '\n' + r.stderr : '')).trim();
+  const tab = logTab, rec = logs[tab], diag = diagnostic(tab);
+  const paint = follow => { if (logTab === tab) renderLog(follow); };
+  if (rec.loading) return;
+  if (!hasBridge()) { rec.raw = ''; rec.note = bridgeMessage(); paint(false); return; }
+  async function read() {
+    rec.loading = true; rec.note = diag ? '自检中…' : '读取中…'; paint(false);
+    try {
+      if (diag) {
+        const r = await runOp(tab === 'doctor' ? 'doctor' : 'probe-root', { quiet: true,
+          onOutput: o => { rec.raw = o; paint(true); } });
+        const done = r && Number.isInteger(r.rc) && r.rc >= 0;
+        rec.raw = done ? r.out : ''; rec.note = done ? '自检返回 ' + r.rc : '未取得自检结果，不会自动重试';
+      } else {
+        const r = await sh(CTL + (tab === 'gw' ? ' log 300' : ' supervisor-log 200'), 20000);
+        rec.raw = r.errno === 0 ? r.stdout : '';
+        rec.note = r.errno !== 0 ? '读取失败（' + r.errno + '）：' + redactLog(lastLine(r)) : rec.raw ? '已读取 ' + new Date().toLocaleTimeString() : '日志为空';
+      }
+    } catch { rec.raw = ''; rec.note = '读取中断，请手动刷新。'; }
+    finally { rec.loading = false; paint(true); }
   }
-  if (gen !== logGen) return;
-  busy(btn, false);
-  out.className = 'out' + (text ? '' : ' empty');
-  out.textContent = text || '（暂无内容）';
-  if (!isOp) out.scrollTop = out.scrollHeight;
+  if (!diag) return read();
+  return withIntent('diagnostic', async (_, verify) => { if (await verify()) await read(); });
 }
 function setLogTab(t) {
+  if (!Object.prototype.hasOwnProperty.call(logs, t)) return;
+  logs[logTab].top = $('logOut').scrollTop;
   logTab = t;
   document.querySelectorAll('.chip').forEach(c => {
     const on = c.dataset.tab === t;
@@ -1266,7 +1590,8 @@ function setLogTab(t) {
     c.tabIndex = on ? 0 : -1;
     if (on) c.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   });
-  loadLog();
+  renderLog(); $('logOut').scrollTop = logs[t].top;
+  if (!diagnostic(t) && !logs[t].loading && !logs[t].note) return loadLog();
 }
 document.querySelectorAll('.chip').forEach(c => c.onclick = () => setLogTab(c.dataset.tab));
 $('chips').addEventListener('keydown', e => {
@@ -1281,7 +1606,21 @@ $('chips').addEventListener('keydown', e => {
   if (next >= 0) { e.preventDefault(); tabs[next].focus(); setLogTab(tabs[next].dataset.tab); }
 });
 $('btnLogRefresh').onclick = loadLog;
-$('btnLogCopy').onclick = async () => toast(await copyText($('logOut').textContent) ? '已复制' : '复制失败，请长按文字手动复制');
+$('logQuery').oninput = $('logLevel').onchange = $('logRedact').onchange = () => renderLog();
+function shareText() { const r = logs[logTab]; return !r.loading && r.raw ? logText(r.raw) : ''; }
+$('btnLogCopy').onclick = async () => { const text = shareText(); if (text) toast(await copyText(text) ? '已复制整份片段（不受筛选影响）' : '未能确认复制，请使用导出或手动选择文字'); };
+$('btnLogExport').onclick = () => {
+  const text = shareText(); if (!text) return;
+  let url, a;
+  try {
+    a = document.createElement('a');
+    if (!('download' in a) || typeof URL.revokeObjectURL !== 'function') { toast('此环境不支持导出，请用「复制整份」。'); return; }
+    url = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }));
+    a.href = url; a.download = 'agent2api-' + logTab + ($('logRedact').checked ? '-redacted' : '-raw') + '.txt';
+    document.body.appendChild(a); a.click(); toast('已请求导出；若 WebView 不支持下载，请用「复制整份」。');
+  } catch { toast('此环境不支持导出，请用「复制整份」。'); }
+  finally { if (a) a.remove(); if (url) setTimeout(() => URL.revokeObjectURL(url), 30000); }
+};
 
 /* ── 页面切换与顶栏 ───────────────────────────────────────── */
 const TITLES = { home: 'Agent2API', settings: '设置', update: '更新', logs: '日志' };
@@ -1298,30 +1637,23 @@ function go(p, tab) {
   });
   $('smallTitle').textContent = TITLES[p];
   window.scrollTo(0, 0); onScroll();
-  if (p === 'logs') { if (tab) setLogTab(tab); else if ($('logOut').classList.contains('empty')) loadLog(); }
+  if (p === 'logs') setLogTab(tab || logTab);
 }
 document.querySelectorAll('[data-goto]').forEach(b => b.addEventListener('click', () => go(b.dataset.goto, b.dataset.tab)));
-$('staleBanner').onclick = () => refresh();
 function onScroll() { const c = window.scrollY > 30; $('appbar').classList.toggle('collapsed', c); document.querySelectorAll('.page:not([hidden]) .ltitle').forEach(el => el.classList.toggle('faded', c)); }
 window.addEventListener('scroll', onScroll, { passive: true });
 
 /* ── 启动 ─────────────────────────────────────────────────── */
-if (!hasKsu) {
-  $('noKsu').hidden = false;
-  if (ksuPresent) {
-    $('noKsu').querySelector('.t').textContent = 'KernelSU 版本需要更新';
-    $('noKsu').querySelector('.s').textContent = '当前环境没有异步 shell 接口。为避免同步命令冻结界面，请更新 KernelSU 管理器；本页面不会调用同步 exec。';
-  }
-}
-refresh().then(() => resumeOp());
-// 定时刷新状态：正在跟进后台任务，或上一次读取还没结束时，跳过这一轮
-const tick = () => { if (!opActive && !refreshing) refresh(); };
+function reconnect() { return refresh().then(s => { if (s && s === freshStatus() && !intentActive) return resumeOp(); }); }
+$('staleBanner').onclick = reconnect;
+render();
+if (hasBridge() && !document.hidden) reconnect();
+const tick = () => { if (!hasBridge()) { if (S) invalidate(bridgeMessage()); return; } if (!opActive && !refreshing && !document.hidden) refresh(); };
 let timer = setInterval(tick, 5000);
 document.addEventListener('visibilitychange', () => {
-  clearInterval(timer);
+  clearInterval(timer); invalidate('页面可见性已变化，需重新读取状态');
   if (document.hidden) return;
-  // 回到页面：读一次最新状态（读取进行中时排队等新的一次），再接上可能仍在后台运行的任务
-  if (!opActive) refresh().then(() => resumeOp());
+  if (!opActive && hasBridge()) reconnect();
   timer = setInterval(tick, 5000);
 });
 </script>
