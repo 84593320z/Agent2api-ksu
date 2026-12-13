@@ -3,7 +3,7 @@ name: Verify and package KSU module
 on:
   pull_request:
   push:
-    branches: ['**'] # includes fix/module-recovery-and-webui
+    branches: ['**']
     tags: ['v*']
   workflow_dispatch:
 
@@ -23,14 +23,27 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Run Python tests
-        run: python3 -m unittest discover -s tests -p 'test_*.py'
-
-      - name: Run Node tests when present
+      - name: Ensure the shell and SQLite test suites can run
         run: |
-          shopt -s nullglob globstar
-          tests=(tests/*.{js,mjs,cjs} tests/*/**/*.test.{js,mjs,cjs})
-          if ((${#tests[@]})); then node --test "${tests[@]}"; else echo 'No Node test files'; fi
+          if ! command -v busybox || ! command -v sqlite3; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends busybox sqlite3
+          fi
+          busybox sh -c 'true'
+          dash -c 'true'
+          sqlite3 -version
+
+      - name: Run Python tests with the default shell
+        run: python3 -m unittest discover -v -s tests -p 'test_*.py'
+
+      - name: Repeat Python tests with BusyBox ash for the Android fixtures
+        run: |
+          export A2A_TEST_BUSYBOX="$(command -v busybox)"
+          test -x "$A2A_TEST_BUSYBOX"
+          python3 -m unittest discover -v -s tests -p 'test_*.py'
+
+      - name: Run Node tests
+        run: node --test tests/*.mjs
 
       - name: Smoke-test the module WebUI in headless Chrome
         run: node scripts/webui-smoke.mjs --required

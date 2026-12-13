@@ -127,6 +127,13 @@ class ProcessEdges(unittest.TestCase):
         sup_nap() { touch "$STOPF"; }
         must cmd_supervise; must grep -qx unsolicited-exit "$D/trace"; must grep -q '^probe ' "$D/trace"
         must_not grep -q '^signal' "$D/trace"; must assert_displaced_untouched; must_not db_exists "$PENDDB"
+        must launch_unverified "$source_sha"; must_not core_was_healthy "$source_sha"
+        ''')
+
+    def test_positive_response_racing_exit_preserves_launch_guard(self):
+        self.shell(SOCKETS + r'''
+        health() { proc 402 7 401 401 Z; return 0; }
+        wait_candidate_health 402 2 7; must test "$?" = 3
         ''')
 
     def test_legacy_alias_needs_same_inode_exact_argv_and_session(self):

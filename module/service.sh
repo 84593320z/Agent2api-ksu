@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # 开机 late_start 阶段执行：等系统启动完成后拉起网关守护进程
-MODDIR=${0%/*}
+case "$0" in */*) MODDIR=${0%/*} ;; *) MODDIR=. ;; esac
 CTL="$MODDIR/agent2api-ctl"
 DATA=/data/adb/agent2api
 LOGD="$DATA/logs"
@@ -11,6 +11,7 @@ sleep 5   # 留点时间给网络栈
 
 # 单级 mkdir，避免部分设备的 busybox mkdir -p 从 / 开始时报 EINVAL。
 make_dir() {
+  [ ! -L "$1" ] || return 1
   [ -d "$1" ] || (umask 077; mkdir "$1") || [ -d "$1" ]
 }
 regular_or_missing() {
@@ -21,12 +22,17 @@ boot_warn() {
   [ ! -x /system/bin/log ] || /system/bin/log -p w -t Agent2API "boot: $*" || :
 }
 
-
 # 运行状态由 controller 按进程所有权处理；不删除手动启动刚写入的状态或锁。
-if [ "$(sh "$CTL" get A2A_AUTOSTART)" = "0" ]; then
-  sh "$CTL" desc
-  exit 0
-fi
+autostart=$(sh "$CTL" get A2A_AUTOSTART) || {
+  rc=$?
+  boot_warn "无法读取开机自启配置，跳过启动（退出码 $rc）"
+  exit "$rc"
+}
+case "$autostart" in
+  0) sh "$CTL" desc; exit 0 ;;
+  1) ;;
+  *) boot_warn "开机自启配置无效，跳过启动"; exit 1 ;;
+esac
 
 # 先打开并试写日志；一旦调用了 controller，即使后续日志写入失败也不重试。
 if make_dir "$DATA" && make_dir "$LOGD" && regular_or_missing "$BOOTLOG"; then

@@ -14,6 +14,7 @@ import re
 import shutil
 import stat
 import subprocess
+import tarfile
 import tempfile
 import zipfile
 
@@ -24,6 +25,9 @@ UPDATER_SCRIPT = "META-INF/com/google/android/updater-script"
 SERVER = "core/agent2api-server"
 SEAL = "core/.core-sha256"
 UI = "core/ui/"
+UI_OVERRIDES = {UI + name for name in ("app.js", "sw.js", "m/mobile.css")}
+# Same bounded version components as agent2api-ctl:release_tag_valid.
+CORE_VERSION = re.compile(r"[0-7](?:\.(?:0|[1-9][0-9]?)){2}(?:-beta\.[1-9][0-9]?(?:\.[1-7])?)?")
 LOADER = "runtime/lib/ld-linux-aarch64.so.1"
 REQUIRED = {
     "module.prop", "skip_mount", "customize.sh", "service.sh", "action.sh",
@@ -32,6 +36,7 @@ REQUIRED = {
     "webroot/index.html", UPDATE,
     UPDATER_SCRIPT, SERVER, SEAL, UI + "index.html",
     "core/VERSION", "core/UPSTREAM-NOTICE", "core/UPSTREAM-SHA256", LOADER,
+    "licenses/Agent2API-LICENSE-AGPL-3.0.txt", "licenses/gcc-copyright.txt", "licenses/glibc-copyright.txt",
     *("runtime/lib/" + lib for lib in (
         "libc.so.6", "libdl.so.2", "libgcc_s.so.1", "libm.so.6", "libnss_dns.so.2",
         "libnss_files.so.2", "libpthread.so.0", "libresolv.so.2", "librt.so.1")),
@@ -54,6 +59,9 @@ def tree_files(root):
         for path in directory.iterdir():
             name = path.relative_to(root).as_posix()
             safe_name(name)
+            if (path.name in {".DS_Store", "__pycache__", "Thumbs.db"}
+                    or path.suffix.lower() in {".zip", ".sha256", ".pyc"}):
+                raise ValueError(f"local build artifact in module: {name}")
             mode = path.lstat().st_mode
             if stat.S_ISDIR(mode):
                 visit(path)
@@ -168,7 +176,65 @@ def check_syntax(files):
                 parse_only(cmd, f"invalid inline JS in {name}, script starting at line {line}", code.encode())
 
 
-def verify_source(root, tag=None):
+def check_provenance(files, hashes):
+    raw_version = files["core/VERSION"].read_bytes().decode("ascii")
+    version = raw_version.rstrip("\n")
+    if raw_version != version + "\n" or not CORE_VERSION.fullmatch(version):
+        raise ValueError("invalid core/VERSION")
+    rows = files["core/UPSTREAM-SHA256"].read_text(encoding="ascii").splitlines()
+    values = {}
+    for row in rows:
+        key, sep, value = row.partition("=")
+        if not sep or key in values:
+            raise ValueError("malformed or duplicate field in core/UPSTREAM-SHA256")
+        values[key] = value
+    if (set(values) != {"release", "asset", "asset_sha256", "server_sha256"}
+            or values["release"] != "v" + version
+            or values["asset"] != "agent2api-server-linux-arm64.tar.gz"
+            or not re.fullmatch("[0-9a-f]{64}", values["asset_sha256"])
+            or values["server_sha256"] != hashes[SERVER]):
+        raise ValueError("core/UPSTREAM-SHA256 disagrees with the ARM64 payload or release")
+    notice = files["core/UPSTREAM-NOTICE"].read_text(encoding="utf-8")
+    if not all(value in notice for value in values.values()):
+        raise ValueError("core/UPSTREAM-NOTICE is out of sync with core/UPSTREAM-SHA256")
+    return values
+
+
+def check_upstream(path, values, hashes):
+    """Read a locally supplied official release without extracting or running it."""
+    if file_sha(path) != values["asset_sha256"]:
+        raise ValueError("upstream archive SHA-256 mismatch")
+    originals = {}
+    with tarfile.open(path, "r|gz") as archive:
+        for member in archive:
+            name = member.name.removeprefix("./")
+            if member.isdir() and name in {"", "."}:
+                continue
+            safe_name(name)
+            if member.isdir():
+                continue
+            if not member.isfile():
+                raise ValueError(f"unexpected upstream entry: {name}")
+            if name in {"agent2api.env.example", "agent2api.service", "install.sh"}:
+                continue  # Linux installer files are not part of the Android payload.
+            key = "core/" + name
+            if key in originals or (key != SERVER and not key.startswith(UI)):
+                raise ValueError(f"unexpected or duplicate upstream file: {name}")
+            with archive.extractfile(member) as src:
+                originals[key] = digest(src)
+    if originals.get(SERVER) != hashes[SERVER]:
+        raise ValueError("bundled server differs from upstream archive")
+    bundled = {n for n in hashes if n == SERVER or n.startswith(UI)}
+    if bundled != originals.keys():
+        raise ValueError(f"upstream file list differs: {sorted(bundled ^ originals.keys())}")
+    changed = {key for key in originals if originals[key] != hashes[key]}
+    if changed != UI_OVERRIDES:
+        raise ValueError(f"unexpected UI changes: {sorted(changed ^ UI_OVERRIDES)}")
+    print(f"Verified {values['release']} archive: identical server, {len(bundled)-1} UI files, "
+          f"documented changes only in {', '.join(sorted(changed))}")
+
+
+def verify_source(root, tag=None, upstream_archive=None):
     files = tree_files(root)
     for name in sorted(REQUIRED):
         if name not in files or (name != "skip_mount" and not files[name].stat().st_size):
@@ -180,8 +246,11 @@ def verify_source(root, tag=None):
         raise ValueError(f"release tag must be exactly v{version}, got {tag!r}")
     hashes = {name: file_sha(path) for name, path in files.items()}
     actual = core_tree_sha(hashes)
-    if actual.encode("ascii") != files[SEAL].read_bytes().rstrip(b"\n"):
+    if (actual + "\n").encode("ascii") != files[SEAL].read_bytes():
         raise ValueError(f"{SEAL} mismatch: computed {actual}")
+    values = check_provenance(files, hashes)
+    if upstream_archive is not None:
+        check_upstream(upstream_archive, values, hashes)
     check_syntax(files)
     print(f"Module v{version}: {len(files)} regular files; verified core {actual}")
     return version, hashes
@@ -204,6 +273,8 @@ def verify_zip(path, root, hashes):
         for entry in archive.infolist():
             name = entry.orig_filename  # unlike .filename, not truncated at NUL
             safe_name(name)
+            if entry.compress_type not in {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED}:
+                raise ValueError(f"unsupported ZIP compression: {name}")
             if (name in seen or name not in hashes or entry.create_system != 3 or entry.extra
                     or entry.external_attr != zip_mode(name) << 16):
                 raise ValueError(f"duplicate, unexpected or unsafe ZIP entry: {name}")
@@ -246,17 +317,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--module", type=Path, default=MODULE)
     parser.add_argument("--tag", help="require exact v<module.prop version> for release")
+    parser.add_argument("--upstream-archive", type=Path, metavar="TAR.GZ",
+                        help="compare the server and UI to a local official ARM64 release")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--build", type=Path, metavar="DIR", help="build, re-read and verify ZIP + sha256")
     mode.add_argument("--verify-zip", type=Path, metavar="ZIP", help="check an existing build against module/")
     args = parser.parse_args()
     try:
-        version, hashes = verify_source(args.module, args.tag)
+        version, hashes = verify_source(args.module, args.tag, args.upstream_archive)
         if args.build:
             build(args.module, args.build, version, hashes)
         elif args.verify_zip:
             verify_zip(args.verify_zip, args.module, hashes)
-    except (ValueError, OSError, RuntimeError, zipfile.BadZipFile, subprocess.CalledProcessError) as exc:
+    except (ValueError, OSError, EOFError, RuntimeError, tarfile.TarError, zipfile.BadZipFile, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"verification failed: {exc}\n")
 
 

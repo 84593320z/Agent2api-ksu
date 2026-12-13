@@ -33,7 +33,7 @@ def definition(source, name):
 
 
 ctl = (MODULE / 'agent2api-ctl').read_text()
-DEFS = '\n'.join(definition(ctl, n) for n in ('sha_of', 'core_tree_sha', 'atomic_record',
+DEFS = '\n'.join(definition(ctl, n) for n in ('sha_of', 'core_tree_sha', 'atomic_record', 'has_applet', 'bin_version',
                  'core_dir_valid', 'core_dir_seal', 'release_tag_valid', 'release_rows'))
 DEFS += '\n' + definition((MODULE / 'customize.sh').read_text(), 'verify_bundled_core') + '\n'
 GOOD = ('v3.6.1', 'v3.6.1-beta.1', 'v3.6.1-beta.12.2', 'v0.0.0', 'v7.99.99-beta.99.7')
@@ -94,7 +94,7 @@ class CompatChecks:
             # Test actual BusyBox applets even on builds without standalone ash.
             applets = self.base / 'applets'
             applets.mkdir()
-            for applet in 'cat find grep mktemp mv rm sha256sum sort tr wc xargs awk'.split():
+            for applet in 'cat find grep head mktemp mv rm sed stat strings sha256sum sort tr wc xargs awk'.split():
                 (applets / applet).symlink_to(Path(self.bb).resolve())
             self.path = str(applets)
 
@@ -122,6 +122,39 @@ class CompatChecks:
         )]) for t in tags]
         rows = self.shell('release_rows github', stdin=json.dumps(releases))
         self.assertEqual(rows.splitlines(), [f"{t} {int('-beta.' in t)}" for t in GOOD])
+
+    def test_bin_version_distinguishes_prefixes_and_replaced_files(self):
+        binary = self.core / 'agent2api-server'
+        cache = self.core / '.a2a-version'
+        hint = self.core / 'VERSION'
+        read = 'bin_version "$CORE/agent2api-server"'
+        hint.write_text('3.6.1\n')
+        binary.write_bytes(b'\0agent2api/3.6.10streamcommand\0')
+        self.assertEqual(self.shell(read), '3.6.10\n')
+        hint.unlink()
+        swap = self.core / 'replacement'
+        swap.write_bytes(b'\0agent2api/3.6.11streamcommand\0')
+        os.utime(swap, (binary.stat().st_mtime,) * 2)
+        swap.replace(binary)
+        self.assertEqual(self.shell(read), '3.6.11\n')
+        cache.write_text(cache.read_text().splitlines()[0] + '\n')
+        self.assertEqual(self.shell(read), '3.6.11\n')
+        hint.write_text('3.6.12\n')
+        binary.write_bytes(b'\0agent2api/3.6.12-beta.2\0W/"3.6.12-beta.2-xyz\0')
+        self.assertEqual(self.shell(read), '3.6.12-beta.2\n')
+        self.assertEqual(self.shell('has_applet() { return 1; }; command() { return 1; }; ' + read), '3.6.12-beta.2\n')
+
+    def test_download_verification_requires_an_embedded_version(self):
+        read = 'bin_version "$CORE/agent2api-server"'
+        binary = self.core / 'agent2api-server'
+        self.assertEqual(self.shell(read), '3.6.1-beta.1\n')  # legacy display hint
+        self.assertEqual(self.shell(read + ' verify'), 'unknown\n')
+        binary.write_bytes(b'\0agent2api/3.6.1-beta.1\0')
+        self.assertEqual(self.shell(read), '3.6.1-beta.1\n')
+        stamp = binary.stat().st_mtime_ns
+        binary.write_bytes(b'\0agent2api/3.6.1-beta.2\0')
+        os.utime(binary, ns=(stamp, stamp))
+        self.assertEqual(self.shell(read + ' verify'), '3.6.1-beta.2\n')
 
     def test_sha_of_never_publishes_failed_or_empty_digest(self):
         self.assertEqual(self.shell('sha_of "$CORE/missing"', rc=1), '')

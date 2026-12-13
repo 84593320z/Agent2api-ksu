@@ -50,7 +50,7 @@ rec() { printf '%s %s %s\n' "$2" "$3" "$B" > "$1"; }
 # Verified supervisor and gateway from the same synthetic session.
 online() {
   SUP_REF='401 9'; proc 401 9 401; rec "$SUPF" 401 9; proc 402 7 401; rec "$PIDF" 402 7
-  printf '%s\n' "402 7 $B|127.0.0.2|3065|3066" > "$LIVEF"; echo running > "$STATEF"
+  printf '%s\n' "402 7 $B|127.0.0.2|3065|3066" > "$LIVEF"; echo running > "$STATEF"; rec "$READYF" 402 7
   mkdir -p "$P/402/net"
   printf '%s\n' '0: 0200007F:0BF9 00000000:0000 0A 0 0 0 0 0 37' '1: 0200007F:0BFA 00000000:0000 0A 0 0 0 0 0 38' > "$P/402/net/tcp"
   ln -sf 'socket:[37]' "$P/402/fd/7"; ln -sf 'socket:[38]' "$P/402/fd/8"
@@ -88,6 +88,22 @@ class Integration(unittest.TestCase):
         self.assertTrue(s['lan'] and s['pending_restart'])
         self.assertFalse(s['live_lan'] or s['transaction_pending'])
         self.assertEqual((s['port'], s['panel_port']), ('3099', '3100'))
+
+    def test_public_http_success_waits_for_the_supervisors_same_launch(self):
+        for fault in ('rm "$READYF"', 'rec "$READYF" 402 8', 'rec "$READYF" 403 7',
+                      'echo "402 7 00000000-0000-0000-0000-000000000001" > "$READYF"',
+                      'echo torn >> "$READYF"', 'rm "$READYF"; ln -s "$PIDF" "$READYF"',
+                      'health() { rm -f "$READYF"; return 0; }'):
+            with self.subTest(fault=fault):
+                s = json.loads(self.run_sh('online; ' + fault + '; cmd_status_json'))
+                self.assertTrue(s['running'])
+                self.assertFalse(s['healthy'])
+        self.run_sh(r'''
+        cores; online; rm "$READYF"; guard_first_launch "$Z"
+        rc=0; wait_healthy 1 '' "$SUP_REF" || rc=$?; [ "$rc" = 75 ]; launch_unverified "$Z"
+        echo 0 > "$BOX/clock"; mark_core_healthy "$Z"; rec "$READYF" 402 7
+        wait_healthy 1 '' "$SUP_REF"; release_failed_launch "$Z" 1 23; core_was_healthy "$Z"
+        ''')
 
     def test_listener_unknown_on_legacy_reuse_torn_or_replaced_evidence(self):
         for fault in ('rm "$LIVEF"', 'echo "0.0.0.0|3065|3066" > "$LIVEF"',
@@ -249,6 +265,17 @@ ACTION
         [ "$(cmd_uiop poll)" = NONE ]; [ "$(cat "$UIOP/out")" = 'fixture pending' ]
         ''')
 
+    def test_ui_update_policy_applied_only_by_the_admitted_worker(self):
+        self.run_sh(r'''
+        id=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; SELF=$BOX/inert-action
+        cat > "$SELF" <<'ACTION'
+[ "$#" = 3 ] && [ "$*" = 'update v3.6.9 --ui' ] && [ "$(cat cmd)" = 'update v3.6.9' ] || exit 93
+ACTION
+        uiop_launch() { :; }; cmd_uiop submit "$id" - update v3.6.9 >/dev/null
+        ! uiop_write_args update v3.6.9 --ui || exit 81
+        (cmd_uiop_run "$id" update v3.6.9) || exit 82; cmd_uiop status "$id" | grep -q '^V2 DONE .* 0$'
+        ''')
+
     def test_no_busybox_registered_ticker_rotates_without_install_or_stop(self):
         self.run_sh(r'''
         online; MODDIR=$BOX/module; mkdir "$MODDIR"; touch "$MODDIR/disable"; ticks=0
@@ -261,9 +288,10 @@ ACTION
         # The two helpers have exhaustive byte/rotation tests. Check the seam:
         # production supervisor must pass THIS launch's returned checkpoint.
         loop = SOURCE[SOURCE.index('cmd_supervise() {'):SOURCE.index('auto_try_count() {')]
-        parts = ['logcheckpoint=$(log_begin_launch "$logmarker")', 'registered_gateway "$_cs"',
-                 'wait_candidate_health "$GW"', 'snapshot_good "$_cs" "$GW $_gw_id"',
-                 'if ! reap_gateway;', 'why=$(log_failure_reason "$logmarker" "$logcheckpoint")',
+        parts = ['logcheckpoint=$(log_begin_launch "$logmarker")', 'guard_first_launch "$_cs"', 'registered_gateway "$_cs"',
+                 'wait_candidate_health "$GW"', 'mark_core_healthy "$_cs"', 'atomic_record "$READYF"',
+                 'snapshot_good "$_cs" "$GW $_gw_id"',
+                 'if ! reap_gateway "$_cs" "$_ready_rc";', 'why=$(log_failure_reason "$logmarker" "$logcheckpoint")',
                  'if pending_transaction_present;']
         cursor = 0
         for part in parts:

@@ -174,6 +174,40 @@ class Recovery(unittest.TestCase):
         self.stage.parent.mkdir()
         shutil.copytree(self.p / '1', self.stage)
 
+    def test_module_upgrade_keeps_newer_or_blocked_core_and_checks_backup_budget(self):
+        live = self.database(wal_version=4)
+        put(self.home, live)
+        self.sh('sync_core && core_dir_valid "$ACTIVE" "$Z"')  # installed core is newer
+        upgrade = 'BUNDLED=$FIX/2; sync_core && core_dir_valid "$ACTIVE" '
+        self.sh('install_core_dir "$FIX/1" "$ACTIVE" && core_dir_valid "$ACTIVE" "$A"')
+        blocked = self.core / 'blocked'
+        blocked.write_text('2.0.0\n')
+        self.sh(upgrade + '"$A"')
+        blocked.unlink()
+        self.sh(upgrade + '"$A"', space=0)
+        self.sh(upgrade + '"$Z" && core_dir_valid "$ACTIVE.old" "$A"')
+        self.assertEqual(family(self.home), live)
+        self.sh('backup_db_for "$Z" && db_backup_valid "$Z"')
+        self.assertEqual(family(self.nxt), live)
+
+    def test_same_release_selects_bundled_ui_only_for_the_exact_verified_binary(self):
+        bundle = self.p / '2'
+        # A different UI under the same release is allowed. The installed tree
+        # and its rollback point must remain byte-for-byte untouched.
+        (bundle / '.core-sha256').unlink()
+        (bundle / 'ui/index.html').write_text('module UI')
+        self.sh('core_dir_seal "$FIX/2"')
+        choose = 'BUNDLED=$FIX/2; sync_core && gateway_ui_dir "$(db_hash "$ACTIVE/agent2api-server")"'
+        self.assertEqual(self.sh(choose), str(bundle / 'ui'))
+        (bundle / 'ui/index.html').write_text('unsealed change')
+        self.assertEqual(self.sh(choose), str(self.active / 'ui'))
+        (bundle / '.core-sha256').unlink()
+        (bundle / 'agent2api-server').write_bytes(b'different build, same version label')
+        self.sh('core_dir_seal "$FIX/2"')
+        self.assertEqual(self.sh(choose), str(self.active / 'ui'))
+        self.sh('core_dir_valid "$ACTIVE" "$Z" && core_dir_valid "$ACTIVE.old" "$A"')
+        self.assertEqual((self.active / 'ui/index.html').read_text(), 'ui 2')
+
     def queue(self):
         self.stage_core()
         self.sh('db_begin_restore "$Z" "$STAGE/core"')
@@ -497,6 +531,58 @@ class Recovery(unittest.TestCase):
         self.assertEqual(family(self.home), new)
         self.assertTrue(self.pending.exists())
         self.assertEqual((self.active / 'VERSION').read_text().strip(), '2.0.0')
+
+    def test_restarted_supervisor_cannot_erase_unconfirmed_writes(self):
+        saved, live = self.database(3), self.database(3, 9)
+        self.snapshot(saved)
+        self.sh('guard_first_launch "$Z" && [ "$_new_guard" = "$Z" ]')
+        put(self.home, live)
+        # A different shell cannot clear a guard inherited after a crash.
+        self.sh('guard_first_launch "$Z" && [ -z "$_new_guard" ] && '
+                'release_failed_launch "$Z" 2 143 && launch_unverified "$Z" && ! core_was_healthy "$Z"')
+        self.sh('auto_rollback fixture', rc=1, processes='supervisor')
+        self.assert_rollback_not_started(live)
+        self.sh('mark_core_healthy "$Z" && core_was_healthy "$Z" && ! db_exists "$HEALTHD/.unverified-$Z"')
+        self.sh('auto_rollback fixture', rc=1, processes='supervisor')
+        self.assert_rollback_not_started(live)
+
+    def test_proven_failure_can_release_only_its_own_guard(self):
+        saved, live = self.database(3), self.database(9)
+        self.snapshot(saved)
+        put(self.home, live)
+        self.sh('guard_first_launch "$Z" && release_failed_launch "$Z" 1 23 && ! launch_unverified "$Z" && '
+                'guard_first_launch "$Z" && release_failed_launch "$A" 2 143 && launch_unverified "$Z" && '
+                'release_failed_launch "$Z" 2 143 && ! launch_unverified "$Z" && auto_rollback fixture',
+                processes='supervisor')
+        self.checked_restore(saved, live)
+        self.assertEqual((self.core / 'blocked').read_text().strip(), '2.0.0')
+
+    def test_failed_restore_budget_allows_retry_without_premature_block(self):
+        saved, live = self.database(3), self.database(9)
+        self.snapshot(saved)
+        put(self.home, live)
+        self.sh('SPACE=10; ! auto_rollback fixture && ! db_exists "$BLOCKF" && ! db_exists "$PENDDB" && '
+                '! db_exists "$CORED/.rollback-core-$$" && SPACE=9000000 && auto_rollback retry', processes='supervisor')
+        self.checked_restore(saved, live)
+
+    def test_published_intent_survives_failed_barrier_and_replays_block(self):
+        saved, live = self.database(3), self.database(9)
+        self.snapshot(saved)
+        put(self.home, live)
+        self.sh('db_barrier() { [ ! -f "$PENDDB" ]; }; auto_rollback fixture', rc=1, processes='supervisor')
+        self.assertTrue(self.pending.read_text().startswith('db2 intent auto-'))
+        self.assertEqual(len(list(self.core.glob('.rollback-core-*'))), 1)
+        self.assertEqual(family(self.home), live)
+        self.sh('finish_pending_transaction')
+        self.checked_restore(saved, live)
+        self.assertEqual((self.core / 'blocked').read_text().strip(), '2.0.0')
+
+    def test_ui_repair_prefers_verified_current_generation_to_older_binary(self):
+        shutil.copytree(self.active, self.core / 'good', dirs_exist_ok=True)
+        (self.active / 'ui/index.html').write_text('bad')
+        self.sh('core_active_recover && core_dir_valid "$ACTIVE" "$Z" && core_dir_valid "$ACTIVE.old" "$A"')
+        self.assertEqual((self.active / 'ui/index.html').read_text(), 'ui 2')
+        self.assertEqual(len(list(self.core.glob('active.invalid.*'))), 1)
 
     def test_auto_failure_uses_candidate_and_keeps_previous_until_return_ready(self):
         oldest = self.prior_snapshot()

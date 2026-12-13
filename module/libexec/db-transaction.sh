@@ -320,6 +320,14 @@ db_run_restore() (
         { db_dir "$ACTIVE" && ! core_dir_valid "$ACTIVE" && core_dir_valid "$ACTIVE.old" "$j_from"; }
       }; } || return 1
     else db_exists "$txn" && core_dir_valid "$ACTIVE.old" "$j_from" || return 1; fi
+    # For an automatic rollback the block belongs to the durable intent. Also
+    # replay it if the process died just after publishing that intent.
+    case $j_key in auto-*)
+      if core_dir_valid "$ACTIVE" "$j_from"; then
+        failed_version=$(core_version) && { ! db_exists "$BLOCKF" || db_file "$BLOCKF"; } &&
+          atomic_record "$BLOCKF" "$failed_version" && db_barrier || return 1
+      fi ;;
+    esac
     # Reserve/verify the safety copy BEFORE any core or live DB replacement.
     db_prepare_restore && db_ensure_return "$txn" "$j_src" && db_restore_budget "$image" "$txn" &&
       apply_pending_source "$j_src" && restore_db && db_return_placed &&

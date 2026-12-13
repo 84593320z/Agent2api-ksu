@@ -32,8 +32,7 @@
  */
 
 const CACHE_PREFIX = 'agent2api-mobile-'
-// 换用新缓存，避免继续读取旧版可能误存的重定向响应。
-const CACHE = CACHE_PREFIX + 'be890d9c28c0-ksu-cache-v1'
+const CACHE = CACHE_PREFIX + '703eda9aeaee-ksu1'
 
 /** 预缓存的外壳文件（相对 SW 所在目录，即 `ui/` 根） */
 const SHELL = [
@@ -129,22 +128,22 @@ self.addEventListener('fetch', event => {
           // 的话，下次离线打开看到的就是登录页（而离线根本登不了）。
           if (response.ok && !response.redirected) {
             const copy = response.clone()
-            void caches
+            event.waitUntil(caches
               .open(CACHE)
               .then(cache => cache.put('./m.html', copy))
-              .catch(() => undefined)
+              .catch(() => undefined))
           }
           return response
         })
         .catch(async () => {
-          const cached = await (await caches.open(CACHE)).match('./m.html')
+          const cached = await caches.match('./m.html', { cacheName: CACHE }).catch(() => undefined)
           if (cached) return cached
           // 连外壳都没有（首次访问就断网）：给一句可读的话，别让浏览器报网络错误
           return new Response(
             '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
               '<body style="font:15px/1.7 -apple-system,system-ui,sans-serif;padding:40px 24px;color:#333">' +
               '<h1 style="font-size:18px;margin:0 0 8px">Offline · 离线</h1>' +
-              '<p style="margin:0;color:#666">Cannot connect to the gateway. Ensure this device and the gateway are on the same LAN, then refresh. / 连不上网关。确认手机与网关在同一局域网，然后刷新。</p>' +
+              '<p style="margin:0;color:#666">Cannot connect to the gateway. Check your connection and refresh. / 连不上网关。请检查网络连接后刷新。</p>' +
               '</body>',
             { headers: { 'Content-Type': 'text/html; charset=utf-8' } },
           )
@@ -157,14 +156,15 @@ self.addEventListener('fetch', event => {
   if (isShell) {
     // 外壳：stale-while-revalidate —— 首屏秒开，后台拉新版留给下次
     event.respondWith(
-      caches.open(CACHE).then(async cache => {
-        const cached = await cache.match(request)
+      caches.open(CACHE).catch(() => null).then(async cache => {
+        const cached = await cache?.match(request).catch(() => undefined)
         const network = fetch(request)
-          .then(response => {
-            if (response.ok && !response.redirected) void cache.put(request, response.clone())
+          .then(async response => {
+            if (cache && response.ok && !response.redirected) await cache.put(request, response.clone()).catch(() => undefined)
             return response
           })
           .catch(() => cached)
+        event.waitUntil(network.then(() => undefined))
         return cached || network
       }),
     )
@@ -173,16 +173,16 @@ self.addEventListener('fetch', event => {
 
   // 手机端其余资源：network-first，离线时回退缓存
   event.respondWith(
-    caches.open(CACHE).then(async cache => {
+    caches.open(CACHE).catch(() => null).then(async cache => {
       try {
         const response = await fetch(request)
-        if (response.ok && !response.redirected) {
+        if (cache && response.ok && !response.redirected) {
           const copy = response.clone()
           event.waitUntil(cache.put(request, copy).catch(() => undefined))
         }
         return response
       } catch {
-        const cached = await cache.match(request)
+        const cached = await cache?.match(request)
         if (cached) return cached
         throw new Error('offline')
       }

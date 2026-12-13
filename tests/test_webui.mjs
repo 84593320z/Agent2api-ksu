@@ -145,6 +145,18 @@ test('HTML defaults and cold async read: no enabled writes, copy or open', async
   first.resolve(running()); await tick(); assert.equal(ui.id('btnToggle').disabled,false);
 });
 
+test('polling recovers a failed initial read or missing task head using reads only', async () => {
+  for (const options of [{status:failed},{protocol:'v1'}]) {
+    const ui = fixture(options); await tick(); assert.equal(ui.id('btnRestart').disabled,true);
+    ui.status = running(); ui.protocol = 'v2';
+    await ui.run('tick()'); await tick(); assert.equal(ui.id('btnRestart').disabled,false);
+    assert.equal(ui.id('statusNotice').hidden,true);
+    const reads = ui.cmds.length; await ui.run('tick()'); await tick();
+    assert.equal(ui.cmds.length,reads+1); assert.ok(ui.cmds.at(-1).endsWith(' status-json'));
+    assert.ok(ui.cmds.every(c => / (status-json|uiop status)$/.test(c)));
+  }
+});
+
 test('ordinary browser and sync-only manager are preview, not a gateway', async () => {
   for (const bridge of ['none','sync']) {
     const ui = fixture({bridge}); await tick(); await assertClosed(ui); await ui.fire('#staleBanner');
@@ -185,6 +197,51 @@ test('validation in settings handlers, single intent and failed readback cannot 
   assert.equal(ui.cmds.filter(c => c.includes(' set ')).length,1);
   await ui.refresh(); const gate = deferred(); ui.samples.push(gate.promise); const first = ui.fire('#btnRestart'); await ui.fire('#btnRestart');
   assert.deepEqual(ui.ops,[]); gate.resolve(running()); await first; assert.deepEqual(ui.ops,['restart']);
+});
+
+test('empty DNS removes the override and shows the effective module defaults after readback', async () => {
+  const ui = fixture({status:{...running(),dns:'192.0.2.9'}}); await tick();
+  const defaults = '192.0.2.1 192.0.2.2 2001:db8::1';
+  ui.onCommand = () => { ui.status.dns = defaults; return {errno:0}; };
+  ui.answers.push({index:1,value:''}); await ui.fire('[data-inp="dns"]');
+  assert.ok(ui.dialogs[0].input.validate('192.0.2.01') !== true);
+  assert.equal(ui.dialogs[0].input.validate(defaults),true);
+  assert.deepEqual(ui.cmds.filter(c => / (un)?set /.test(c)).map(c => c.split('agent2api-ctl ')[1]),['unset A2A_DNS']);
+  assert.equal(ui.id('v-dns').textContent,defaults); assert.match(ui.messages.at(-1),/重启后生效/);
+  assert.equal(ui.id('restartBanner2').hidden,false);
+  ui.onCommand = () => { delete ui.status.dns; return {errno:0}; };
+  ui.answers.push({index:1,value:''}); await ui.fire('[data-inp="dns"]');
+  assert.match(ui.messages.at(-1),/无法确认/); assert.match(ui.id('v-dns').textContent,/未知/);
+});
+
+test('resetting DNS while already on the defaults leaves the restart banner hidden', async () => {
+  const ui = fixture({status:{...running(),dns:'192.0.2.1'}}); await tick();
+  ui.onCommand = () => ({errno:0}); ui.answers.push({index:1,value:''}); await ui.fire('[data-inp="dns"]');
+  assert.equal(ui.id('restartBanner2').hidden,true); assert.match(ui.messages.at(-1),/未变化/);
+});
+
+test('hidden mirror summary is never an editable address and clearing it needs confirmation', async () => {
+  const hidden = '已配置（地址已隐藏）', ui = fixture(); await tick();
+  ui.onCommand = () => { ui.status.mirror = hidden; return {errno:0}; };
+  ui.answers.push({index:1,value:'https://mirror.example/release/'}); await ui.fire('[data-inp="mirror"]');
+  assert.match(ui.messages.at(-1),/已隐藏/); assert.equal(ui.id('v-mirror').textContent,hidden);
+  ui.answers.push({index:1,value:''},{index:0}); await ui.fire('[data-inp="mirror"]');
+  assert.equal(ui.dialogs[1].input.value,''); assert.match(ui.dialogs[2].title,/清除/);
+  assert.equal(ui.cmds.filter(c => c.includes(' set ')).length,1);
+  ui.onCommand = () => { ui.status.mirror = ''; return {errno:0}; };
+  ui.answers.push({index:1,value:''},yes); await ui.fire('[data-inp="mirror"]');
+  assert.ok(ui.cmds.some(c => c.endsWith(" set A2A_UPDATE_MIRROR ''")));
+  assert.equal(ui.id('v-mirror').textContent,'未设置（直连 GitHub）');
+  assert.equal(ui.cmds.some(c => c.includes(hidden)),false);
+});
+
+test('missing switch or dropdown readback is never proof of saving the fallback value', async () => {
+  for (const [selector,key,value] of [['[data-sw="autostart"]','autostart'],['[data-dd="autoupd"]','auto_update','2']]) {
+    const ui = fixture(); await tick(); ui.answers.push({value});
+    ui.onCommand = () => { delete ui.status[key]; return {errno:0}; };
+    await ui.fire(selector); assert.match(ui.messages.at(-1),/无法确认/);
+    assert.equal(ui.row(selector).getAttribute('aria-disabled'),'true');
+  }
 });
 
 test('separate live API / panel and requested LAN, unknown record never advertises LAN', async () => {
@@ -259,6 +316,32 @@ test('late log response stays with its tab; switching/revisiting diagnostic does
   assert.equal(ui.id('logOut').textContent,'supervisor only');
   for (const tab of ['doctor','probe','doctor']) await ui.run(`setLogTab('${tab}')`); assert.deepEqual(ui.ops,[]);
   await ui.fire('#btnLogRefresh'); assert.deepEqual(ui.ops,['doctor']); assert.match(ui.id('logState').textContent,/返回 0/);
+});
+
+test('resumed diagnostics keep their output and return code on the correct log tab without rerunning', async () => {
+  const ui = fixture(); await tick(); ui.onCommand = () => ({stdout:'gateway only'});
+  await ui.fire('#btnLogRefresh');
+  for (const [cmd,tab,id] of [['doctor','doctor','a'],['probe-root','probe','b']]) {
+    ui.onWire = () => ({stdout:`V2 DONE ${id.repeat(32)} 1\n${cmd}\n5\n${cmd} output`});
+    await ui.run('resumeOp()'); assert.equal(ui.id('logOut').textContent,'gateway only');
+    await ui.run(`setLogTab('${tab}')`); assert.match(ui.id('logState').textContent,/返回 1/);
+    assert.equal(ui.id('logOut').textContent,cmd+' output'); await ui.fire('#btnLogCopy');
+    assert.equal(ui.clipboard.at(-1),cmd+' output'); await ui.run(`setLogTab('gw')`);
+  }
+  assert.deepEqual(ui.ops,[]); assert.equal(ui.cmds.some(c => / uiop (clear-if|submit) /.test(c)),false);
+});
+
+test('a click that discovers its previous diagnostic never reruns it or leaves a lost task loading', async () => {
+  for (const state of ['DONE','LOST']) {
+    const ui = fixture(), id = 'a'.repeat(32); await tick(); await ui.run(`setLogTab('doctor')`);
+    ui.run(`rememberOp({id:'${id}', cmd:'doctor'})`);
+    ui.onWire = ([verb]) => verb === 'clear-if' ? {stdout:`V2 CLEARED ${id}`} :
+      {stdout:`V2 ${state} ${id}${state === 'DONE' ? ' 0' : ''}\ndoctor\n7\nprevious output`};
+    await ui.fire('#btnLogRefresh'); assert.equal(ui.cmds.some(c => c.includes(' uiop submit ')),false);
+    assert.match(ui.id('logState').textContent,state === 'DONE' ? /返回 0/ : /未取得自检结果/);
+    if (state === 'DONE') assert.equal(ui.id('logOut').textContent,'previous output');
+    assert.equal(ui.id('btnLogRefresh').disabled,false);
+  }
 });
 
 test('a failed read invalidates an open confirmation even if a later snapshot looks identical', async () => {

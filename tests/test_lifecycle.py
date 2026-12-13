@@ -101,7 +101,11 @@ class Lifecycle(unittest.TestCase):
                        LC_ALL='C', TMPDIR=d, HOME=d)
             trace_path = Path(d) / 'trace'
             trace_path.touch()  # surface source-time errors rather than masking them with FileNotFoundError
-            r = subprocess.run(['/bin/sh'], cwd=d, input=FUNCTIONS + '\n' + PRE + '\n' + body,
+            busybox = os.environ.get('A2A_TEST_BUSYBOX')
+            if busybox:
+                env['ASH_STANDALONE'] = '1'
+            command = [busybox, 'sh'] if busybox else ['/bin/sh']
+            r = subprocess.run(command, cwd=d, input=FUNCTIONS + '\n' + PRE + '\n' + body,
                                text=True, capture_output=True, env=env, timeout=30)
             trace = trace_path.read_text().splitlines()
             self.assertFalse(any(x.startswith(('ASSERT', 'FORBIDDEN')) for x in trace), (trace, r.stderr))
@@ -221,6 +225,52 @@ class Lifecycle(unittest.TestCase):
         must_not sup_pid; must quiescent
         ''')
 
+    def test_installer_attested_bare_pid_is_stale_only_after_reboot_and_if_unchanged(self):
+        self.shell(r'''
+        new=fedcba98-7654-3210-fedc-ba9876543210
+        proc 401 123 401 401 S sh
+        mkdir -p "$D/system/bin"; : > "$D/system/bin/sh"; ln -s "$D/system/bin/sh" "$P/401/exe"
+        printf '%s\0' sh "$SELF" _supervise > "$P/401/cmdline"
+        echo 401 > "$SUPF"
+        sig=$(stat -c '%i:%s:%Y:%Z' "$SUPF")
+        printf '%s 401 %s\n' "$B" "$sig" > "$SUPF.legacy-boot"
+        # Same-boot records remain ordinary legacy observations, not stale proof.
+        must read_pid_record "$SUPF"; must test -z "$_rec_boot"
+        must test "$(owned_ref "$SUPF")" = '401 123'
+        echo "$new" > "$P/sys/kernel/random/boot_id"
+        # A matched old boot makes this observation stale and never signalable.
+        must read_pid_record "$SUPF"; must test "$_rec_boot" = "$B"
+        must record_quiet "$SUPF" "$new"; must test -z "$_observed"
+        must_not owned_ref "$SUPF"; must_not quiescent
+        printf '401\0\n' > "$SUPF"; must_not read_pid_record "$SUPF"; echo 401 > "$SUPF"
+        sig=$(stat -c '%i:%s:%Y:%Z' "$SUPF")
+        # Wrong PID and an atomically replaced record cannot borrow the stamp.
+        printf '%s 402 %s\n' "$B" "$sig" > "$SUPF.legacy-boot"
+        must read_pid_record "$SUPF"; must test -z "$_rec_boot"
+        printf '%s 401 %s\n' "$B" "$sig" > "$SUPF.legacy-boot"
+        mv "$SUPF" "$D/replaced"; echo 401 > "$SUPF"
+        must read_pid_record "$SUPF"; must test -z "$_rec_boot"
+        # A sidecar cannot attest a modern generation or a redirected path.
+        rec "$SUPF" 401 9; must read_pid_record "$SUPF"; must test "$_rec_boot" = "$B"
+        echo 401 > "$SUPF"
+        printf '%s 401 %s\n' "$B" "$(stat -c '%i:%s:%Y:%Z' "$SUPF")" > "$D/stamp"
+        rm -f "$SUPF.legacy-boot"; ln -s "$D/stamp" "$SUPF.legacy-boot"
+        must read_pid_record "$SUPF"; must test -z "$_rec_boot"
+        ''')
+
+    def test_modern_pid_record_rejects_nul_bytes_even_when_shell_read_discards_them(self):
+        self.shell(r'''
+        proc 401 123 401 401 S sh
+        rec "$SUPF" 401 123
+        must read_pid_record "$SUPF"
+        printf '401 123 %s\0\n' "$B" > "$SUPF"
+        must_not read_pid_record "$SUPF"
+        printf '401 123 %s\n\0' "$B" > "$SUPF"
+        must_not read_pid_record "$SUPF"
+        printf '401 123 %s\nother\0' "$B" > "$SUPF"
+        must_not read_pid_record "$SUPF"
+        ''')
+
     def test_stop_rechecks_just_before_each_signal(self):
         t, _ = self.shell(r'''
         proc 401 9 401 401; rec "$SUPF" 401 9
@@ -269,7 +319,7 @@ class Lifecycle(unittest.TestCase):
           # child admission can acquire core and publish while the parent waits.
           must_not observe_before_stage; must admit_supervisor
           must test "$(owned_ref "$SUPF")" = "$$ 20"
-          proc 420 7 $$ $$; rec "$PIDF" 420 7
+          proc 420 7 $$ $$; rec "$PIDF" 420 7; rec "$READYF" 420 7
         }
         health() { return 0; }
         must cmd_start; must test "$(gw_pid)" = 420; must_not test -d "$D/held-lifecycle"
@@ -302,7 +352,10 @@ class Lifecycle(unittest.TestCase):
         self.shell(r'''
         proc 401 9 401 401; rec "$SUPF" 401 9; proc 402 7 401 401; rec "$PIDF" 402 7
         health() { return 0; }; wait_healthy 2 '402 7' '401 9'; must test "$?" = 75
-        proc 402 8 401 401; rec "$PIDF" 402 8; must wait_healthy 2 '402 7' '401 9'
+        rec "$READYF" 402 7
+        proc 402 8 401 401; rec "$PIDF" 402 8
+        wait_healthy 1 '402 7' '401 9'; must test "$?" = 75
+        rec "$READYF" 402 8; must wait_healthy 2 '402 7' '401 9'
         health() { proc 402 99 402 402; }; wait_healthy 1 '' '401 9'; must test "$?" = 75
         proc 401 77 401 401; wait_healthy 2 '' '401 9'; must test "$?" = 1
         ''')
@@ -408,7 +461,7 @@ class Lifecycle(unittest.TestCase):
         self.shell(r'''
         proc 401 9 401 401; rec "$SUPF" 401 9; proc 402 7 401 401; rec "$PIDF" 402 7
         sleep() { echo $(( $(cat "$D/clock") + 55000 )) > "$D/clock"
-          proc 402 8 401 401; rec "$PIDF" 402 8; }
+          proc 402 8 401 401; rec "$PIDF" 402 8; rec "$READYF" 402 8; }
         health() { [ "$(cat "$D/clock")" -ge 110000 ]; }
         must cmd_restart; must test "$(cat "$D/clock")" = 110000
         ''')
@@ -440,6 +493,91 @@ class Lifecycle(unittest.TestCase):
         must test "$(grep -cx preflight-db "$D/trace")" = 1; must test -d "$STAGE/core"
         must_not test -e "$PENDF"; must_not test -e "$PENDDB"; must_not test -d "$D/held-update"
         ''')
+
+    def test_auto_install_window_wraps_midnight_and_rejects_bad_clock(self):
+        self.shell(r'''
+        # Do not shadow the test clock in BusyBox ash, whose local variables
+        # are dynamically visible to nested functions.
+        date() { [ "$1" = +%H ] && echo "$mock_hour"; }
+        A2A_AUTO_UPDATE_HOUR=23
+        for mock_hour in 23 00 01; do must auto_install_window; done
+        for mock_hour in 22 02 24 1 000 bad ''; do must_not auto_install_window; done
+        A2A_AUTO_UPDATE_HOUR=8; mock_hour=08; must auto_install_window
+        mock_hour=09; must auto_install_window; mock_hour=11; must_not auto_install_window
+        date() { return 1; }; must_not auto_install_window
+        ''')
+
+    def test_publication_reloads_policy_and_version_under_lock(self):
+        common = r'''
+        ASSET=a.tgz; echo inert-archive > "$D/archive"; echo 1.0.0 > "$ACTIVE/VERSION"
+        asset_digest() { sha_of "$D/archive"; }; ld_check() { :; }
+        http_get() { cp "$D/archive" "$2" && : > "$D/downloaded"; }
+        tar() { mkdir "$STAGE/x/ui" && echo ui > "$STAGE/x/ui/index.html" && echo inert > "$STAGE/x/agent2api-server"; }
+        refresh_latest() { _LATEST_TAG=v2.0.0-beta.1; }
+        date() {
+          if [ "$1" = +%H ]; then
+            if [ "$scenario" = expired ] && [ -e "$D/downloaded" ]; then echo 03; else echo 01; fi
+          else command date "$@"; fi
+        }
+        load_env() {
+          A2A_AUTO_UPDATE=1; A2A_UPDATE_CHANNEL=beta; A2A_AUTO_UPDATE_HOUR=23
+          if test -e "$D/downloaded" && test -d "$D/held-config"; then
+            must test -d "$D/held-core"; must test -d "$D/held-lifecycle"; trace reload
+            case "$scenario" in
+              disabled) A2A_AUTO_UPDATE=0 ;; notify) A2A_AUTO_UPDATE=2 ;;
+              stable|manual-latest|ui-stable|explicit) A2A_UPDATE_CHANNEL=stable ;;
+              schedule) A2A_AUTO_UPDATE_HOUR=7 ;;
+              ui-allowed) A2A_AUTO_UPDATE=0; A2A_AUTO_UPDATE_HOUR=11 ;;
+              budget) A2A_DB_BACKUP_MAX_MB=0 ;;
+            esac
+          fi
+        }
+        bin_version() {
+          if [ "$1" = "$STAGE/core/agent2api-server" ]; then
+            case "$scenario" in
+              blocked|ui-blocked|explicit) echo 2.0.0-beta.1 > "$BLOCKF" ;; bad-block) mkdir "$BLOCKF" ;;
+              ui-malformed) echo 2.0.0-beta.0 > "$BLOCKF" ;;
+              newer|manual-newer|forced) echo 3.0.0 > "$ACTIVE/VERSION" ;;
+              unknown|ui-unknown) echo unknown > "$ACTIVE/VERSION" ;;
+              wrong-binary) echo 2.0.0; return ;;
+            esac
+          fi
+          cat "${1%/*}/VERSION"
+        }
+        db_backup_preflight() {
+          if test -e "$D/downloaded"; then must test -d "$D/held-config"; trace precommit; fi
+          [ "$A2A_DB_BACKUP_MAX_MB" -gt 0 ]
+        }
+        db_barrier() { must_not test -d "$D/held-config"; }
+        apply_pending() {
+          must test "$(cat "$PENDF")" = "$STAGE/core"; must_not test -d "$D/held-config"
+          trace apply; cp "$STAGE/core/VERSION" "$ACTIVE/VERSION"
+        }
+        set -- v2.0.0-beta.1 --auto
+        case "$scenario" in
+          manual-newer|explicit) set -- v2.0.0-beta.1 ;; manual-latest) set -- latest ;;
+          ui-*) set -- v2.0.0-beta.1 --ui ;;
+          forced) set -- v2.0.0-beta.1 --force ;;
+        esac
+        (cmd_update "$@"); rc=$?
+        must test -e "$D/downloaded"; must_not db_exists "$PENDF"; must_not db_exists "$PENDDB"
+        for lock in config lifecycle core update; do must_not test -d "$D/held-$lock"; done
+        case "$scenario" in
+          budget) must test "$rc" = 1; must test -d "$STAGE/core" ;;
+          wrong-binary|ui-stable|ui-blocked|ui-malformed|ui-unknown) must test "$rc" = 1; must_not db_exists "$STAGE" ;;
+          *) must test "$rc" = 0; must_not db_exists "$STAGE" ;;
+        esac
+        '''
+        applied = ('allowed', 'forced', 'ui-allowed', 'explicit')
+        for condition in ('disabled', 'notify', 'stable', 'manual-latest', 'blocked', 'bad-block', 'newer',
+                          'unknown', 'manual-newer', 'budget', 'wrong-binary', 'expired', 'schedule',
+                          'ui-stable', 'ui-blocked', 'ui-malformed', 'ui-unknown', *applied):
+            with self.subTest(condition=condition):
+                trace, _ = self.shell('scenario=' + condition + '\n' + common)
+                self.assertEqual(trace.count('reload'), int(condition != 'wrong-binary'))
+                self.assertEqual(trace.count('precommit'), int(condition in ('budget', *applied)))
+                self.assertEqual(trace.count('apply'), int(condition in applied))
+                self.assertFalse(any(x.startswith('signal') for x in trace))
 
 
 if __name__ == '__main__':

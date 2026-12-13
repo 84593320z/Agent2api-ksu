@@ -1,12 +1,14 @@
 """Offline packaging/installer regressions. Only hash the real core; never run it."""
 
 import importlib.util
+import io
 import os
 from pathlib import Path
 import shlex
 import shutil
 import stat
 import subprocess
+import tarfile
 import tempfile
 import unittest
 import zipfile
@@ -16,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("verify_module", ROOT / "scripts/verify-module.py")
 v = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(v)
-PINNED_CORE = "aa03092286d36cf71ac36345bce9e24fa2b845a0daa84c8d3b2fc072e2f378cf"
+PINNED_CORE = "2a12e4baad05ffa05e973d5c73c8a434f1ed200332b479b8edc841d093ffae66"
 DB_HELPERS = ("libexec/db-snapshot.sh", "libexec/db-transaction.sh")
 
 
@@ -43,10 +45,14 @@ def fixture(base):
     (root / "module.prop").write_text("id=agent2api\nversion=2.0\nversionCode=9\n")
     (root / v.UPDATER_SCRIPT).write_text("#MAGISK\n")
     (root / "webroot/index.html").write_text("<script>throw Error('must not evaluate')</script>")
-    (root / "core/VERSION").write_bytes(b"1\n")
+    (root / "core/VERSION").write_bytes(b"1.0.0\n")
+    manifest = ("release=v1.0.0\nasset=agent2api-server-linux-arm64.tar.gz\n"
+                f"asset_sha256={'a' * 64}\nserver_sha256={v.file_sha(root / v.SERVER)}\n")
+    (root / "core/UPSTREAM-SHA256").write_text(manifest)
+    (root / "core/UPSTREAM-NOTICE").write_text(manifest)
     for name in (".hidden", "same bytes", "同文"):
         (root / v.UI / name).write_bytes(b"other\0\xff")
-    (root / v.SEAL).write_text(reference_hash(root / "core") + "\n")
+    (root / v.SEAL).write_bytes((reference_hash(root / "core") + "\n").encode('ascii'))
     return root
 
 
@@ -67,6 +73,75 @@ class FixtureTest(unittest.TestCase):
 
 
 class Packaging(FixtureTest):
+    def test_release_versions_match_the_controller_domain(self):
+        for good in ('0.0.0', '3.6.9', '3.6.9-beta.1', '7.99.99-beta.99.7'):
+            self.assertIsNotNone(v.CORE_VERSION.fullmatch(good), good)
+        files = v.tree_files(self.root)
+        for bad in ('03.6.9', '3.06.9', '8.0.0', '3.100.0', '3.6.9-beta.0', '3.6.9-beta.2.8',
+                    '3.6.9-beta.01', '3.6.9-rc.1', '3.6.9\r', '3.6.9\n'):
+            files['core/VERSION'].write_bytes((bad + '\n').encode('ascii'))
+            with self.subTest(version=bad), self.assertRaisesRegex(ValueError, 'invalid core/VERSION'):
+                v.check_provenance(files, {})
+
+    def test_unsupported_compression_and_noncanonical_seal(self):
+        path = self.base / 'unsupported.zip'
+        prop = self.root / 'module.prop'
+        for kind in (zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA):
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.write(prop, 'module.prop', compress_type=kind)
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, 'unsupported ZIP compression'):
+                v.verify_zip(path, self.root, {'module.prop': v.file_sha(prop)})
+        seal = self.root / v.SEAL
+        seal.write_bytes(seal.read_bytes() + b'\n')
+        with self.assertRaisesRegex(ValueError, 'core-sha256 mismatch'):
+            v.verify_source(self.root)
+
+    def test_ignored_local_artifacts_and_missing_runtime_notices(self):
+        for name in ('old.zip', 'webroot/.DS_Store', 'tmp.sha256', 'webroot/__pycache__', 'Thumbs.db'):
+            path = self.root / name
+            path.write_bytes(b'local only')
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'local build artifact'):
+                v.verify_source(self.root)
+            path.unlink()
+        for name in ('licenses/glibc-copyright.txt', 'licenses/gcc-copyright.txt'):
+            path = self.root / name
+            path.write_bytes(b'')
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
+                v.verify_source(self.root)
+            path.write_bytes(b'restored mock')
+
+    def test_archive_must_have_identical_server_and_only_documented_ui_changes(self):
+        path = self.base / 'official.tar.gz'
+        files = {'agent2api-server': b'elf', 'ui/index.html': b'home', 'install.sh': b'unused'}
+        for key in v.UI_OVERRIDES:
+            files[key.removeprefix('core/')] = b'upstream'
+        with tarfile.open(path, 'w:gz') as archive:
+            for name, data in files.items():
+                entry = tarfile.TarInfo(name)
+                entry.size = len(data)
+                archive.addfile(entry, io.BytesIO(data))
+        values = {'release': 'v1.0.0', 'asset_sha256': v.file_sha(path)}
+        hashes = {'core/' + name: v.digest(io.BytesIO(data))
+                  for name, data in files.items() if name != 'install.sh'}
+        hashes.update(dict.fromkeys(v.UI_OVERRIDES, v.digest(io.BytesIO(b'patched'))))
+        v.check_upstream(path, values, hashes)
+        for key, reason in [(v.SERVER, 'server differs'), ('core/ui/index.html', 'UI changes'),
+                            ('core/ui/extra.css', 'file list')]:
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, reason):
+                v.check_upstream(path, values, {**hashes, key: 'a' * 64})
+        with self.assertRaisesRegex(ValueError, 'SHA-256 mismatch'):
+            v.check_upstream(path, {**values, 'asset_sha256': '0' * 64}, hashes)
+
+    def test_stale_or_duplicated_release_metadata(self):
+        path = self.root / "core/UPSTREAM-SHA256"
+        original = path.read_text()
+        for data in (original + 'release=v1.0.0\n', original.replace('v1.0.0', 'v1.0.1'),
+                     original.replace('arm64', 'amd64'), original.replace('server_sha256=', 'server_sha256=0'),
+                     original.replace('a' * 64, 'b' * 64)):
+            with self.subTest(data=data), self.assertRaisesRegex(ValueError, 'UPSTREAM-'):
+                path.write_text(data)
+                v.verify_source(self.root)
+
     def test_core_record_format_and_missing_version(self):
         for version in (True, False):
             with self.subTest(version=version):
@@ -178,7 +253,15 @@ class Installer(FixtureTest):
         sha_tool.chmod(0o755)
 
     def install(self, fail="", ok=False):
-        proc = subprocess.run(["sh", "-c", '''
+        busybox = os.environ.get("A2A_TEST_BUSYBOX")
+        shell = [busybox, "sh"] if busybox else ["sh"]
+        env = {**os.environ, "ARCH": "arm64", "API": "24",
+            "PATH": str(self.tools) + os.pathsep + os.defpath,
+            "MODPATH": str(self.root), "FAIL": fail, "LOADER_CALLED": str(self.loader_called),
+            "ENTRY_CALLED": str(self.entry_called)}
+        if busybox:
+            env["ASH_STANDALONE"] = "1"
+        proc = subprocess.run([*shell, "-c", '''
             ui_print() { printf '%s\\n' "$1"; }
             abort() { printf 'ABORT: %s\\n' "$1"; exit 41; }
             df() { echo 'data 999999 0 999999'; }
@@ -204,10 +287,7 @@ class Installer(FixtureTest):
             cat() { [ "$FAIL:$#" != write:0 ] && command cat "$@"; }
             ln() { [ "$FAIL" != publish ] && command ln "$@"; }
             . "$1"
-        ''', "sh", self.script], env={**os.environ, "ARCH": "arm64", "API": "24",
-            "PATH": str(self.tools) + os.pathsep + os.defpath,
-            "MODPATH": str(self.root), "FAIL": fail, "LOADER_CALLED": str(self.loader_called),
-            "ENTRY_CALLED": str(self.entry_called)}, capture_output=True, text=True, timeout=10)
+        ''', "sh", self.script], env=env, capture_output=True, text=True, timeout=10)
         self.assertEqual(proc.returncode, 0 if ok else 41, proc.stdout + proc.stderr)
         self.assertEqual("✅ 安装完成" in proc.stdout, ok, proc.stdout)
         self.assertFalse(self.entry_called.exists())
@@ -238,6 +318,16 @@ class Installer(FixtureTest):
             self.assertEqual((self.root / name).stat().st_mode & 0o777, 0o755)
 
     def test_hash_errors_or_unsupported_options_abort_before_loader(self):
+        # Use the installer-selected manager applet. A PATH shim alone is not
+        # observed by ash once ASH_STANDALONE=1 resolves built-in applets.
+        bb = self.base / "data/adb/ksu/bin/busybox"
+        bb.parent.mkdir(parents=True, exist_ok=True)
+        bb.write_text("#!/bin/sh\ncase \"$1\" in\n"
+                      "  --list) printf '%s\\n' sha256sum unshare chroot mount setsid ;;\n"
+                      "  sha256sum) shift; " + shlex.quote(shutil.which("sha256sum")) +
+                      " \"$@\" || exit $?; [ \"$FAIL\" != ui-hash ] || [ \"$#\" = 0 ] ;;\n"
+                      "  *) exit 99 ;;\nesac\n")
+        bb.chmod(0o755)
         for fail in ("no-print0", "no-nul-xargs", "enumerate", "ui-hash"):
             with self.subTest(fail=fail):
                 self.assertIn("内核内容校验失败", self.install(fail))

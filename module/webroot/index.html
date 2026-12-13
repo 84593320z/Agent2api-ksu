@@ -865,7 +865,8 @@ async function runOp(args, opts = {}) {
       const r = await followOp(ui, {}, prior, false, head.state === 'NONE' ? null : head);
       await finishOpResult(name, r, true, name === 'update' ? prior.cmd.split(' ')[1] : '');
       await settleOp(prior, r, true);
-      return { rc: null, reconciled: true, out: '已查看上次操作状态，本次操作未开始。' };
+      return { rc: null, reconciled: true, restoredCommand: r.terminal === 'DONE' ? prior.cmd : null,
+        out: '已查看上次操作状态，本次操作未开始。' };
     }
     if (head.state === 'RUNNING') return { rc: null, out: opBusy };
     if (!['NONE', 'DONE', 'LOST'].includes(head.state)) return { rc: null, out: '未取得可用的任务编号，本次操作未开始。请确认管理页和控制脚本已一同更新。' };
@@ -946,6 +947,13 @@ async function finishOpResult(name, r, resumed = false, target = '') {
   let s, epoch;
   do { await opForeground(); epoch = opVisibility; s = await refresh(); } while (opHidden() || epoch !== opVisibility);
   if (name === 'check-update') { finishCheck(r, resumed, s); return s; }
+  if (name === 'doctor' || name === 'probe-root') {
+    const tab = name === 'doctor' ? 'doctor' : 'probe';
+    saveDiagnostic(tab, r);
+    if (logTab === tab) renderLog(true);
+    toast((tab === 'doctor' ? '环境自检' : '隔离环境自检') + '返回 ' + r.rc + '，可在日志页查看结果。');
+    return s;
+  }
   const prefix = (r.observed ? '设备上的任务（只读观察）' : resumed ? '上次任务' : '本次任务') + '返回 ' + r.rc + '。';
   if (release) {
     const actual = s && version(s.core_version), match = actual && (!target || version(target) === actual);
@@ -1238,7 +1246,7 @@ function render() {
   // 设置
   $('v-port').textContent = portNumber(s.port) || '未知';
   $('portState').textContent = '请求面板端口：' + (portNumber(s.panel_port) || '未知') + '；实际 API / 面板：' + (listener.apiPort || '未确认') + ' / ' + (listener.panelPort || '未确认');
-  $('v-dns').textContent = s.dns || '未设置';
+  $('v-dns').textContent = typeof s.dns !== 'string' ? '配置未知' : s.dns || '未设置';
   // Do not echo a proxy address or credentials, even if an older ctl returns them instead of a summary.
   $('v-proxy').textContent = !isBool(s.http_proxy_set) ? '配置未知' : s.http_proxy_set ? '已配置（地址和凭据已隐藏）' : '未设置（直连）';
   $('v-mirror').textContent = typeof s.mirror !== 'string' ? '配置未知' : s.mirror || '未设置（直连 GitHub）';
@@ -1292,12 +1300,12 @@ const INP = {
   port: { key: 'AGENT2API_PROXY_PORT', title: 'API 端口', summary: '设置客户端 /v1 接口的端口。未单独配置面板端口时，浏览器面板随 API 端口变更。', type: 'number', get: s => s.port, restart: true,
     normalize: v => String(+v),   // 校验通过后去掉前导 0：03065 → 3065
     validate: v => (/^\d+$/.test(v) && +v >= 1 && +v <= 65535) || '请输入 1~65535 之间的数字' },
-  dns: { key: 'A2A_DNS', title: '域名解析服务器', summary: '只给网关使用，不影响系统。最多 3 个，用空格分隔；留空则使用内置默认 223.5.5.5 119.29.29.29', get: s => s.dns, restart: true,
+  dns: { key: 'A2A_DNS', title: '域名解析服务器', summary: '只给网关使用，不影响系统。最多 3 个，用空格分隔。留空可恢复模块默认值。', get: s => s.dns, restart: true, unsetEmpty: true,
     normalize: v => v.split(/[\s,，]+/).filter(Boolean).slice(0, 3).join(' '),
     validate: v => {
       const a = v.split(/[\s,，]+/).filter(Boolean);
       const isIp = x => {
-        if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(x)) return x.split('.').every(o => +o <= 255);
+        if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(x)) return x.split('.').every(o => +o <= 255 && !/^0\d/.test(o));
         if (!x.includes(':') || !/^[0-9a-fA-F:]+$/.test(x)) return false;
         try { return !!new URL('http://[' + x + ']/').hostname; } catch { return false; }
       };
@@ -1309,6 +1317,7 @@ const INP = {
       clearTitle: '清除出网代理？', clearSummary: '清除后网关直接访问外网，检查更新也不再走代理。' },
     validate: v => !v || /^(https?|socks5h?):\/\/\S+$/.test(v) || '格式：http(s):// 或 socks5(h)://地址:端口' },
   mirror: { key: 'A2A_UPDATE_MIRROR', title: '下载加速', summary: '只用于下载内核，不影响检查更新或 GitHub SHA-256 校验。留空表示直连。', type: 'url', placeholder: 'https://example.com/', get: s => s.mirror,
+    hidden: '已配置（地址已隐藏）',
     validate: v => !v || /^https:\/\/[^\s?#@]+\/$/.test(v) || '需以 https:// 开头、以 / 结尾，且不能含 ?/#/@' },
 };
 const DD = {
@@ -1318,17 +1327,25 @@ const DD = {
   autohour: { key: 'A2A_AUTO_UPDATE_HOUR', get: s => String(+s.auto_update_hour || 0), opts: Array.from({ length: 24 }, (_, h) => [String(h), hourLabel(h)]) },
 };
 
-async function setKey(c, val, verify, same, matches) {
+async function setKey(action, c, val, verify, same, matches) {
   const before = await verify(same);
   if (!before) return false;
-  // Direct `set` does not go through submit/CAS. An old controller can still accept
+  // Direct set/unset does not go through submit/CAS. An old controller can still accept
   // it, so require an idle, valid V2 response here too, not just at page startup.
   const head = await pollOp(); noteTaskHead(head);
   if (!intentGuard || !intentGuard()) { toast(taskNotice || '状态已变化，本次设置未提交。'); return false; }
-  const r = await sh(CTL + ' set ' + c.key + ' ' + q(val), 15000);
+  const reset = c.unsetEmpty && val === '';
+  const r = await sh(CTL + (reset ? ' unset ' + c.key : ' set ' + c.key + ' ' + q(val)), 15000);
   const after = await refresh();
   if (r.errno !== 0) { toast('保存命令返回 ' + r.errno + '：' + (c.secret ? '请核对代理设置' : lastLine(r))); return false; }
-  if (!after || !matches(after)) { toast('命令已返回，但无法确认保存结果；请刷新核对，不要重复提交。'); return false; }
+  if (after && c.hidden && val && c.get(after) === c.hidden) {
+    toast('下载加速已配置，设备已隐藏地址，无法核对具体内容。'); return false;
+  }
+  // The controller reports effective DNS after unset. A missing field is never evidence for a UI fallback.
+  if (!eligible(action, after) || !(reset ? after.dns.trim() && c.validate(after.dns) === true : matches(after))) {
+    toast('命令已返回，但无法确认保存结果；请刷新核对，不要重复提交。'); return false;
+  }
+  if (reset && before.dns === after.dns) { toast('当前 DNS 配置未变化。'); return true; }
   const pending = c.restart && before.running && after.running && before.pid === after.pid;
   if (pending) markRestart();
   toast(pending ? '设置已保存，重启后生效' : '设置已保存'); return true;
@@ -1340,27 +1357,28 @@ document.querySelectorAll('[data-sw]').forEach(el => el.onclick = () => withInte
     const r = await dialog({ ...c.confirmOn, buttons: [{ text: '取消' }, { text: '开启', pri: true }] });
     if (r.index !== 1) return;
   }
-  if (el.dataset.sw !== 'lan') return setKey(c, next ? c.on : c.off, verify, same, t => c.get(t) === next);
+  if (el.dataset.sw !== 'lan') return setKey(el.dataset.sw, c, next ? c.on : c.off, verify, same, t => c.get(t) === next);
   if (!await verify(same)) return;
   const r = await runOp('lan ' + (next ? 'on' : 'off'), { title: '正在修改局域网访问设置' });
   await finishOpResult('lan', r);
 }));
 document.querySelectorAll('[data-inp]').forEach(el => el.onclick = () => withIntent(el.dataset.inp, async (s, verify) => {
   const c = INP[el.dataset.inp], sec = c.secret, old = sec ? sec.isSet(s) : String(c.get(s));
+  const hidden = c.hidden && old === c.hidden;
   const r = await dialog({ title: c.title, summary: c.summary,
-    input: { value: sec ? '' : old, placeholder: sec && old ? sec.placeholder : c.placeholder, type: c.type, validate: c.validate },
+    input: { value: sec || hidden ? '' : old, placeholder: hidden ? '地址已隐藏，输入新地址即可替换' : sec && old ? sec.placeholder : c.placeholder, type: c.type, validate: c.validate },
     buttons: [{ text: '取消' }, { text: '保存', pri: true }] });
   if (r.index !== 1) return;
   let v = r.value; if (c.normalize) v = c.normalize(v);
-  if (sec) {   // 不回显的设置：留空时，原来没设置就是没有改动，已设置就是清除（先确认）
+  if (sec || hidden) {   // 不回显的设置：留空时，原来没设置就是没有改动，已设置就是清除（先确认）
     if (!v && !old) return toast('没有改动');
     if (!v) {
-      const cf = await dialog({ title: sec.clearTitle, summary: sec.clearSummary, buttons: [{ text: '取消' }, { text: '清除', danger: true }] });
+      const cf = await dialog({ title: hidden ? '清除下载加速？' : sec.clearTitle, summary: hidden ? '清除后将直接从 GitHub 下载内核。' : sec.clearSummary, buttons: [{ text: '取消' }, { text: '清除', danger: true }] });
       if (cf.index !== 1) return;
     }
   } else if (v === old) return toast('没有改动');
   const get = t => sec ? sec.isSet(t) : String(c.get(t));
-  await setKey(c, v, verify, t => get(t) === old, t => get(t) === (sec ? !!v : v));
+  await setKey(el.dataset.inp, c, v, verify, t => get(t) === old, t => get(t) === (sec ? !!v : v));
 }));
 document.querySelectorAll('[data-dd]').forEach(el => el.onclick = () => withIntent(el.dataset.dd, async (s, verify) => {
   const c = DD[el.dataset.dd], cur = c.get(s);
@@ -1368,7 +1386,7 @@ document.querySelectorAll('[data-dd]').forEach(el => el.onclick = () => withInte
   if (v == null || v === cur || !c.opts.some(([value]) => value === v)) return;
   const cf = c.confirm && c.confirm(v);
   if (cf) { const r = await dialog({ title: cf.title, summary: cf.summary, buttons: [{ text: '取消' }, { text: '确定', pri: true }] }); if (r.index !== 1) return; }
-  await setKey(c, v, verify, t => c.get(t) === cur, t => c.get(t) === v);
+  await setKey(el.dataset.dd, c, v, verify, t => c.get(t) === cur, t => c.get(t) === v);
 }));
 
 /* ── 主页操作 ─────────────────────────────────────────────── */
@@ -1515,6 +1533,10 @@ $('rollbackItem').onclick = () => withIntent('rollback', async (s, verify) => {
 // In-memory samples only. A filter never changes what is copied/exported or enters a shell command.
 const logs = Object.fromEntries(['gw','sup','doctor','probe'].map(t => [t, { raw: '', note: '', loading: false, top: 0 }]));
 const diagnostic = t => t === 'doctor' || t === 'probe';
+function saveDiagnostic(tab, r) {
+  const rec = logs[tab], done = r && Number.isInteger(r.rc) && r.rc >= 0;
+  rec.raw = done ? r.out : ''; rec.note = done ? '自检返回 ' + r.rc : '未取得自检结果，不会自动重试';
+}
 function redactLog(text) {
   return text.replace(/(\b(?:authorization|proxy-authorization)["']?\s*[:=]\s*["']?)(?:Bearer|Basic)\s+[^\s,"';}]+/gi, '$1[已隐藏]')
     .replace(/(\b(?:cookie|set-cookie)["']?\s*[:=]\s*)[^\r\n]*/gi, '$1[已隐藏]')
@@ -1564,10 +1586,11 @@ async function loadLog() {
     rec.loading = true; rec.note = diag ? '自检中…' : '读取中…'; paint(false);
     try {
       if (diag) {
-        const r = await runOp(tab === 'doctor' ? 'doctor' : 'probe-root', { quiet: true,
+        const cmd = tab === 'doctor' ? 'doctor' : 'probe-root';
+        const r = await runOp(cmd, { quiet: true,
           onOutput: o => { rec.raw = o; paint(true); } });
-        const done = r && Number.isInteger(r.rc) && r.rc >= 0;
-        rec.raw = done ? r.out : ''; rec.note = done ? '自检返回 ' + r.rc : '未取得自检结果，不会自动重试';
+        // finishOpResult already restored a previous DONE for this tab, if one existed.
+        if (r?.restoredCommand !== cmd) saveDiagnostic(tab, r);
       } else {
         const r = await sh(CTL + (tab === 'gw' ? ' log 300' : ' supervisor-log 200'), 20000);
         rec.raw = r.errno === 0 ? r.stdout : '';
@@ -1648,7 +1671,12 @@ function reconnect() { return refresh().then(s => { if (s && s === freshStatus()
 $('staleBanner').onclick = reconnect;
 render();
 if (hasBridge() && !document.hidden) reconnect();
-const tick = () => { if (!hasBridge()) { if (S) invalidate(bridgeMessage()); return; } if (!opActive && !refreshing && !document.hidden) refresh(); };
+const tick = () => {
+  if (!hasBridge()) { if (S) invalidate(bridgeMessage()); return; }
+  if (opActive || refreshing || opHidden()) return;
+  // If the first sample or V2 check failed, a later successful sample also needs a task-head read.
+  return taskNotice && !intentActive ? reconnect() : refresh();
+};
 let timer = setInterval(tick, 5000);
 document.addEventListener('visibilitychange', () => {
   clearInterval(timer); invalidate('页面可见性已变化，需重新读取状态');

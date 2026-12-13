@@ -98,7 +98,10 @@ class TaskProtocol(unittest.TestCase):
         self.call('clear'); self.call('clear', A)  # even an old client's delayed clear
         self.assertEqual(self.call('poll', '120'), 'NONE')
         self.call('start', 'doctor', rc=3)
-        self.assertEqual(self.call('status', B).splitlines()[-1], 'result: update v1.2.4')
+        receipt = self.call('status', B).splitlines()
+        self.assertEqual(receipt[1], 'update v1.2.4')  # public task identity stays stable
+        self.assertEqual(receipt[-1], 'result: update v1.2.4 --ui')  # admitted executor only
+        self.assertEqual(self.actions(), ['update v1.2.3 --ui', 'update v1.2.4 --ui'])
         self.assertEqual(self.call('clear-if', B), 'V2 CLEARED ' + B)
         self.assertEqual(self.call('status'), 'V2 NONE ' + B)
         self.assertIn('result: update v1.2.4', self.call('status', B))  # discarded page can still finish

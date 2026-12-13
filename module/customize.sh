@@ -58,6 +58,39 @@ installed_supervisor_pid() (
   printf '%s\n' "$pid"
 )
 
+# Keep old bare-PID records readable after reboot without granting signal authority.
+# A boot-bound file stamp is only a stale hint, never process ownership.
+remember_legacy_pid() (
+  umask 077
+  file=$1; mark=$1.legacy-boot
+  case "$file" in "$DATA/run/supervisor.pid"|"$DATA/run/gateway.pid"|"$DATA/run/ticker.pid") ;; *) exit 1 ;; esac
+  [ -d "$DATA/run" ] && [ ! -L "$DATA/run" ] && [ -f "$file" ] && [ ! -L "$file" ] || exit 1
+  [ ! -L "$mark" ] && { [ ! -e "$mark" ] || [ -f "$mark" ]; } || exit 1
+  # Android may reassign dm device numbers across reboot; do not pin st_dev.
+  sig=$(stat -c '%i:%s:%Y:%Z' "$file") && [ "$(wc -c < "$file")" -le 11 ] || exit 1
+  IFS= read -r boot < /proc/sys/kernel/random/boot_id || exit 1
+  printf '%s\n' "$boot" | grep -Eq '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' || exit 1
+  IFS= read -r pid < "$file" || exit 1
+  case "$pid" in ''|0*|1|*[!0-9]*) exit 1 ;; esac
+  [ "${#pid}" -le 10 ] && printf '%s\n' "$pid" | cmp -s - "$file" || exit 1
+  # Preserve a still-matching older attestation. Re-stamping it with this
+  # boot on every reinstall would lose the pre-reboot observation and could
+  # leave a reused live PID conservatively blocking startup until reboot.
+  if [ -f "$mark" ] && [ ! -L "$mark" ]; then
+    { IFS=' ' read -r oldboot oldpid oldsig && ! IFS= read -r extra && [ -z "$extra" ]; } < "$mark" || :
+    if [ -n "$oldboot" ] && [ "$oldpid" = "$pid" ] && [ "$oldsig" = "$sig" ] &&
+       printf '%s %s %s\n' "$oldboot" "$oldpid" "$oldsig" | cmp -s - "$mark"; then
+      printf '%s\n' "$oldboot" | grep -Eq '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' && exit 0
+    fi
+  fi
+  tmp=$(mktemp "$mark.XXXXXX") || exit 1
+  trap 'rm -f "$tmp"' 0
+  trap 'exit 1' HUP INT TERM
+  printf '%s %s %s\n' "$boot" "$pid" "$sig" > "$tmp" &&
+    [ ! -L "$file" ] && [ "$(stat -c '%i:%s:%Y:%Z' "$file")" = "$sig" ] &&
+    mv -f "$tmp" "$mark"
+)
+
 # 安装时不能 source ctl / 配置，也不能先运行包内程序。用管理器提供的工具按
 # ctl 的 core_tree_sha 格式核对内核封印；不写入/修复封印。临时文件不在 core 树内。
 verify_bundled_core() (
@@ -81,7 +114,10 @@ verify_bundled_core() (
   # 分步检查枚举、子命令哈希和排序的退出码，不把不完整的清单当作成功。
   (cd ui && find . -type f -print0) > "$scratch/paths" || exit 1
   [ -s "$scratch/paths" ] || exit 1
-  (cd ui && xargs -0 sha256sum) < "$scratch/paths" > "$scratch/files" || exit 1
+  # standalone ash 能调用的 applet 不一定在 xargs 子进程的 PATH 中。
+  if [ -n "${1:-}" ]; then set -- "$1" sha256sum; else set -- sha256sum; fi
+  (cd ui && xargs -0 "$@") < "$scratch/paths" > "$scratch/files" || exit 1
+  [ -s "$scratch/files" ] || exit 1
   printf 'server %s\nversion %s\n' "$server" "$version" > "$scratch/manifest" || exit 1
   LC_ALL=C sort "$scratch/files" >> "$scratch/manifest" || exit 1
   actual=$(hash_file "$scratch/manifest") || exit 1
@@ -96,8 +132,9 @@ ui_print "*********************************************"
 [ "$ARCH" = "arm64" ] || abort "! 只支持 arm64-v8a 设备（当前：$ARCH）"
 [ "${API:-0}" -ge 24 ] || abort "! 需要 Android 7.0（API 24）及以上"
 
-FREE=$(df -Pk /data 2>/dev/null | awk 'END{print $4+0}')
-if [ "${FREE:-0}" -gt 0 ] && [ "$FREE" -lt 204800 ]; then
+# 区分 df 无可用读数和确实只剩 0 KiB，避免满盘时继续安装。
+FREE=$(df -Pk /data 2>/dev/null | awk 'END{if ($4 ~ /^[0-9]+$/) print $4}')
+if [ -n "$FREE" ] && [ "$FREE" -lt 204800 ]; then
   abort "! /data 空闲不足 200 MB（当前 $((FREE / 1024)) MB）：内核快照、数据库备份和更新都需要空间"
 fi
 if live_pid=$(installed_supervisor_pid 2>/dev/null); then
@@ -114,7 +151,15 @@ for f in module.prop agent2api-ctl service.sh action.sh uninstall.sh libexec/lau
          core/.core-sha256 core/agent2api-server core/ui/index.html; do
   [ ! -L "$MODPATH/$f" ] && [ -f "$MODPATH/$f" ] && [ -s "$MODPATH/$f" ] || abort "! 缺少非空普通文件：$f"
 done
-verify_bundled_core || abort "! 内核内容校验失败，未加载内核，安装中止"
+BB="" APPLETS="" HASH_BB=""
+for b in /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox /data/adb/magisk/busybox; do
+  [ -x "$b" ] && { BB=$b; break; }
+done
+if [ -n "$BB" ]; then
+  APPLETS=$("$BB" --list 2>/dev/null) || APPLETS=""
+  if printf '%s\n' "$APPLETS" | grep -qx sha256sum; then HASH_BB=$BB; fi
+fi
+verify_bundled_core "$HASH_BB" || abort "! 内核内容校验失败，未加载内核，安装中止"
 
 ui_print "- 设置权限"
 set_perm_recursive "$MODPATH" 0 0 0755 0644 || abort "! 无法设置模块权限"
@@ -133,23 +178,19 @@ fi
 ui_print "  ✓ 通过"
 
 ui_print "- 检查隔离运行环境"
-BB=""
-for b in /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox /data/adb/magisk/busybox; do
-  [ -x "$b" ] && { BB=$b; break; }
-done
 MISSING=""
 if [ -n "$BB" ]; then
-  for a in unshare chroot nsenter mount setsid; do
-    "$BB" --list 2>/dev/null | grep -qx "$a" || MISSING="$MISSING $a"
+  for a in unshare chroot mount setsid; do
+    printf '%s\n' "$APPLETS" | grep -qx "$a" || MISSING="$MISSING $a"
   done
 else
   MISSING=" busybox"
 fi
 if [ -z "$MISSING" ]; then
-  ui_print "  ✓ busybox 具备 unshare / chroot / nsenter：支持隔离运行与插件"
+  ui_print "  ✓ busybox 具备隔离启动所需工具；实际运行模式以启动自检为准"
 else
   ui_print "! 缺少：$MISSING"
-  ui_print "  将以兼容模式运行：网关可用，插件进程不可用"
+  ui_print "  可能退回兼容模式（插件进程不可用）；缺少 setsid 时可能无法启动后台服务"
 fi
 
 ui_print "- 准备数据目录 $DATA"
@@ -179,7 +220,10 @@ EOF
   ) || abort "! 无法创建或保护用户配置：$CFG"
   ui_print "  已生成用户配置（首次安装）"
 fi
-rm -f "$DATA/run/stop" || abort "! 无法清除停用标记"
+# 保留正在处理的停止请求。下次 ctl start 会在取得生命周期锁后清除该标记。
+for role in supervisor gateway ticker; do
+  remember_legacy_pid "$DATA/run/$role.pid" 2>/dev/null || :
+done
 
 ui_print ""
 ui_print "✅ 安装完成。重启后新模块生效。"
