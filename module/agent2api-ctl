@@ -432,7 +432,11 @@ writers_quiet() {  # optional excluded supervisor PID, remembered SID(s)
   _scanner=$_lock_pid
   lock_read_stat 1 && [ "$_lock_pid" = 1 ] || return 3
   for _d in /proc/[0-9]*; do
-    _p=${_d##*/}; [ "$_p" != 1 ] || _saw_init=1; [ "$_p" != "$_scanner" ] || _saw_self=1
+    _p=${_d##*/}
+    # Android procfs may expose numeric-prefix helper directories (for example
+    # /proc/8350_reg). Only a complete decimal PID is a process candidate.
+    case $_p in ''|*[!0-9]*) continue ;; esac
+    [ "$_p" != 1 ] || _saw_init=1; [ "$_p" != "$_scanner" ] || _saw_self=1
     lock_read_stat "$_p" && [ "$_lock_pid" = "$_p" ] || { [ ! -d "$_d" ] && continue; return 3; }
     [ "$_lock_start" != dead ] && [ "$_p" != "$_except" ] || continue
     case "$_groups" in *" $_lock_pg "*|*" $_lock_sid "*) return 1 ;; esac

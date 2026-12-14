@@ -290,6 +290,20 @@ class Lifecycle(unittest.TestCase):
         rec "$PIDF" 412 20 "$old"; must_not quiescent; rm "$PIDF"; must quiescent
         ''')
 
+    def test_proc_scan_ignores_numeric_prefix_non_pid_directories(self):
+        self.shell(r'''
+        echo fixture > "$DBF"
+        # Android exposes /proc/8350_reg. The glob /proc/[0-9]* matches it,
+        # but its name is not a PID and it must not count as unobservable.
+        mkdir -p "$P/8350_reg"
+        echo 0x0 > "$P/8350_reg/reg"
+        must quiescent
+        # A true numeric PID candidate with missing stat remains fail-closed.
+        missing_pid=$(( $$ + 1 ))
+        must mkdir -p "$P/$missing_pid/fd"
+        rc=0; quiescent || rc=$?; must test "$rc" = 3
+        ''')
+
     def test_stale_listener_still_requires_complete_writer_scan_and_child_recheck(self):
         self.shell(r'''
         line='0.0.0.0|3065|3065'; echo "$line" > "$LIVEF"; echo stopped > "$STATEF"
