@@ -1027,7 +1027,8 @@ function validStatus(s) {
   for (const k of ['blocked','latest','previous_version','db_backup','dns','mirror','channel','dl_mode']) {
     if (k in s && typeof s[k] !== 'string') return false;
   }
-  if (!['running','stopped','crashloop'].includes(s.state) || typeof s.pid !== 'string' || typeof s.supervisor_pid !== 'string') return false;
+  if (!['running','stopped','crashloop','unknown'].includes(s.state) || typeof s.pid !== 'string' || typeof s.supervisor_pid !== 'string') return false;
+  if (s.state === 'unknown') return !s.running && !s.healthy && !s.pid && !s.supervisor_pid && !s.live_listener_known;
   if (!s.running) return !s.healthy && !s.pid && !s.supervisor_pid && s.state === 'stopped';
   if (s.state === 'stopped' || !/^[1-9]\d*$/.test(s.supervisor_pid) || (s.pid && !/^[1-9]\d*$/.test(s.pid))) return false;
   return !s.healthy || (!!s.pid && s.state === 'running');
@@ -1091,6 +1092,8 @@ async function refresh() {
       if (r.errno !== 0) throw new Error('读取失败（' + r.errno + '）：' + lastLine(r));
       try { next = JSON.parse(r.stdout.trim()); } catch { throw new Error('状态响应不是完整的 JSON'); }
       if (!validStatus(next)) throw new Error('状态字段缺失或进程与健康记录不一致');
+      // An explicit unknown must revoke the previous sample and any pending confirmation.
+      if (next.state === 'unknown') throw new Error('无法确认旧网关及其写入进程已停止。请稍后重试或查看守护日志');
       if (epoch !== statusEpoch || opHidden() || !hasBridge()) return null;
       // A receipt/confirmation is not transferable, even if a later pair happens
       // to return to the original display labels after an observed change (ABA).

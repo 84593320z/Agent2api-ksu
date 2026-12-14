@@ -91,6 +91,37 @@ remember_legacy_pid() (
     mv -f "$tmp" "$mark"
 )
 
+# A v1.7 supervisor can exit cleanly without unlinking launch.conf. Observe
+# that exact file BEFORE reboot, independently of any surviving PID records.
+# Never remove a live record, source its contents, or infer that a writer exited.
+remember_legacy_launch() (
+  umask 077
+  file=$DATA/run/launch.conf; mark=$file.legacy-boot
+  [ -d "$DATA/run" ] && [ ! -L "$DATA/run" ] && [ -f "$file" ] && [ ! -L "$file" ] || exit 1
+  [ ! -L "$mark" ] && { [ ! -e "$mark" ] || [ -f "$mark" ]; } || exit 1
+  sig=$(stat -c '%i:%s:%Y:%Z' "$file") && [ -n "$sig" ] && [ "$(stat -c %s "$file")" -le 64 ] || exit 1
+  IFS= read -r boot < /proc/sys/kernel/random/boot_id || exit 1
+  printf '%s\n' "$boot" | grep -Eq '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' || exit 1
+  IFS= read -r line < "$file" || exit 1
+  # Only the old three-field shape. The controller also validates the IP and port ranges.
+  printf '%s\n' "$line" | grep -Eq '^[0-9a-fA-F:.]+[|][1-9][0-9]{0,4}[|][1-9][0-9]{0,4}$' || exit 1
+  if [ -f "$mark" ] && [ ! -L "$mark" ]; then
+    oldboot= oldsig= oldline= extra=
+    { IFS=' ' read -r oldboot oldsig oldline && ! IFS= read -r extra && [ -z "$extra" ]; } < "$mark" || :
+    if [ -n "$oldboot" ] && [ -n "$oldsig" ] && [ "$oldline" = "$line" ] &&
+       printf '%s\n' "$oldboot" | grep -Eq '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' &&
+       printf '%s %s %s\n' "$oldboot" "$oldsig" "$oldline" | cmp -s - "$mark" &&
+       [ "$oldsig" = "$sig" ] && printf '%s\n' "$line" | cmp -s - "$file" &&
+       [ "$(stat -c '%i:%s:%Y:%Z' "$file")" = "$sig" ]; then exit 0; fi
+  fi
+  tmp=$(mktemp "$mark.XXXXXX") || exit 1
+  trap 'rm -f "$tmp"' 0
+  trap 'exit 1' HUP INT TERM
+  printf '%s %s %s\n' "$boot" "$sig" "$line" > "$tmp" &&
+    printf '%s\n' "$line" | cmp -s - "$file" && [ ! -L "$file" ] &&
+    [ "$(stat -c '%i:%s:%Y:%Z' "$file")" = "$sig" ] && mv -f "$tmp" "$mark"
+)
+
 # 安装时不能 source ctl / 配置，也不能先运行包内程序。用管理器提供的工具按
 # ctl 的 core_tree_sha 格式核对内核封印；不写入/修复封印。临时文件不在 core 树内。
 verify_bundled_core() (
@@ -224,6 +255,7 @@ fi
 for role in supervisor gateway ticker; do
   remember_legacy_pid "$DATA/run/$role.pid" 2>/dev/null || :
 done
+remember_legacy_launch 2>/dev/null || :
 
 ui_print ""
 ui_print "✅ 安装完成。重启后新模块生效。"

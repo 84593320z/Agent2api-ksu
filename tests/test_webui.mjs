@@ -157,6 +157,27 @@ test('polling recovers a failed initial read or missing task head using reads on
   }
 });
 
+test('explicit unknown is a valid fail-closed state, not a corrupt response or a stopped gateway', async () => {
+  const ui = fixture({status:{...stopped(),state:'unknown'}}); await tick();
+  assert.equal(ui.id('heroT').textContent,'网关状态未知');
+  assert.match(ui.id('statusWhy').textContent,/无法确认旧网关及其写入进程已停止/);
+  assert.match(ui.id('lanState').textContent,/实际监听：未知/);
+  assert.equal(ui.id('statusNotice').hidden,false);
+  assert.equal(ui.id('localUrl').textContent,'—');
+  assert.equal(ui.id('panelUrl').textContent,'—');
+  assert.equal(ui.id('btnToggle').textContent,'状态未知');
+  assert.equal(ui.id('btnToggle').disabled,true);
+  assert.equal(ui.id('btnLogRefresh').disabled,false); // observation remains available
+  await assertClosed(ui);
+  ui.status = stopped(); await ui.fire('#staleBanner'); await tick();
+  assert.equal(ui.id('statusNotice').hidden,true);
+  assert.equal(ui.id('btnToggle').textContent,'启动');
+  assert.equal(ui.id('btnToggle').disabled,false);
+  assert.deepEqual(ui.ops,[]);
+  ui.samples.push({...stopped(),state:'unknown',live_listener_known:true});
+  assert.equal(await ui.refresh(),null); assert.match(ui.id('statusWhy').textContent,/记录不一致/);
+});
+
 test('ordinary browser and sync-only manager are preview, not a gateway', async () => {
   for (const bridge of ['none','sync']) {
     const ui = fixture({bridge}); await tick(); await assertClosed(ui); await ui.fire('#staleBanner');
@@ -172,7 +193,8 @@ test('stale even before repaint; failed refresh inside TTL, invalid JSON and inc
   assert.equal(ui.id('btnRestart').disabled,false); await assertClosed(ui); // age check inside handler
   assert.equal(ui.id('lanItem').hidden,true); assert.equal(ui.id('localUrl').textContent,'—');
   assert.equal(ui.id('btnLogRefresh').disabled,false); await ui.fire('#staleBanner'); assert.equal(ui.id('btnRestart').disabled,false);
-  for (const bad of [failed,{stdout:'{"running":'}, { ...running(), healthy:'true' }, { ...stopped(),pid:'22' }, { ...stopped(),healthy:true }]) {
+  for (const bad of [failed,{stdout:'{"running":'}, { ...running(), healthy:'true' }, { ...stopped(),pid:'22' }, { ...stopped(),healthy:true },
+    { ...stopped(),state:'unknown',supervisor_pid:'22' }, { ...running(),state:'unknown' }]) {
     ui.samples.push(bad); assert.equal(await ui.refresh(),null); await assertClosed(ui);
     assert.equal(ui.id('statusNotice').hidden,false); assert.equal(ui.id('updCur').textContent,'—'); await ui.refresh();
   }

@@ -258,6 +258,84 @@ class Lifecycle(unittest.TestCase):
         must read_pid_record "$SUPF"; must test -z "$_rec_boot"
         ''')
 
+    def test_legacy_listener_requires_exact_prior_boot_file_and_clean_exit(self):
+        self.shell(r'''
+        mark=$LIVEF.legacy-boot; old=fedcba98-7654-3210-fedc-ba9876543210
+        stamp() { sig=$(stat -c '%i:%s:%Y:%Z' "$LIVEF"); printf '%s %s %s\n' "$1" "$sig" "$2" > "$mark"; }
+        line='::1|3065|3066'; echo "$line" > "$LIVEF"; echo stopped > "$STATEF"
+        must_not quiescent
+        stamp "$B" "$line"; must_not quiescent
+        stamp broken "$line"; must_not quiescent
+        stamp "$old" '::1|3065|3067'; must_not quiescent
+        stamp "$old" "$line"; must quiescent
+        echo extra >> "$mark"; must_not quiescent; stamp "$old" "$line"
+        mv "$mark" "$D/proof"; ln -s "$D/proof" "$mark"; must_not quiescent
+        rm "$mark"; mv "$D/proof" "$mark"
+        mv "$LIVEF" "$D/original"; echo "$line" > "$LIVEF"; must_not quiescent
+        rm "$LIVEF"; ln -s "$D/original" "$LIVEF"; must_not quiescent; rm "$LIVEF"
+        for bad in '256.0.0.1|3065|3065' '::|0|3065' '::|3065|65536' '::|3065|03065' \
+                   '::|3065|3065|' "400 20 $old|::|3065|3065"; do
+          echo "$bad" > "$LIVEF"; stamp "$old" "$bad"; must_not quiescent
+        done
+        for fmt in '%s' '%s\0\n' '%s\nmore\n'; do
+          printf "$fmt" "$line" > "$LIVEF"; stamp "$old" "$line"; must_not quiescent
+        done
+        echo "$line" > "$LIVEF"; stamp "$old" "$line"; must quiescent
+        for state in running crashloop 'stopped\n' 'stopped\0'; do
+          printf '%b\n' "$state" > "$STATEF"; must_not quiescent
+        done
+        rm "$STATEF"; must_not quiescent; echo stopped > "$STATEF"
+        : > "$READYF"; must_not quiescent; rm "$READYF"
+        ln -s "$D/missing" "$STOPF"; must_not quiescent; rm "$STOPF"
+        rec "$PIDF" 412 20 "$old"; must_not quiescent; rm "$PIDF"; must quiescent
+        ''')
+
+    def test_stale_listener_still_requires_complete_writer_scan_and_child_recheck(self):
+        self.shell(r'''
+        line='0.0.0.0|3065|3065'; echo "$line" > "$LIVEF"; echo stopped > "$STATEF"
+        echo "fedcba98-7654-3210-fedc-ba9876543210 $(stat -c '%i:%s:%Y:%Z' "$LIVEF") $line" > "$LIVEF.legacy-boot"
+        touch "$STOPF"; echo original > "$DBF"; must quiescent
+        proc 410 12 410 410 S agent2api-serve; must_not quiescent
+        proc 410 12 410 410 S sh; printf '%s\0' sh "$MODDIR/libexec/launch.sh" > "$P/410/cmdline"
+        must_not cmd_start; must test -f "$STOPF"
+        rm "$P/410/cmdline"; must_not quiescent; : > "$P/410/cmdline"
+        for file in "$DBF" "$DBF-wal" "$DBF-shm" "$DBF-journal"; do
+          touch "$file"; ln -s "$file" "$P/410/fd/6"; must_not quiescent; rm "$P/410/fd/6"
+        done
+        rmdir "$P/410/fd"; rc=0; quiescent || rc=$?; must test "$rc" = 3
+        must_not cmd_start; must test -f "$STOPF"; mkdir "$P/410/fd"; must quiescent
+        start_detached() { trace handoff; rm "$LIVEF.legacy-boot"; admit_supervisor; }
+        wait_healthy() { nope wait-healthy; }
+        must_not cmd_start; must grep -qx handoff "$D/trace"; must_not db_exists "$SUPF"
+        must test "$(cat "$DBF")" = original; must test "$(cat "$LIVEF")" = "$line"
+        must_not grep -q '^signal' "$D/trace"
+        ''')
+
+    def test_start_rechecks_legacy_listener_after_writer_scan(self):
+        self.shell(r'''
+        old=fedcba98-7654-3210-fedc-ba9876543210; line='0.0.0.0|3065|3065'
+        echo original > "$DBF"; touch "$STOPF"
+        mkdirs() { nope initialize; }; start_detached() { nope detach; }
+        # Model a successful scan that overlaps a change to the original proof.
+        # The second validation must catch it before start removes the stop flag.
+        writers_quiet() {
+          case "$change" in
+            listener) must mv "$LIVEF" "$D/previous"; echo "$line" > "$LIVEF" ;;
+            stamp) echo invalid > "$LIVEF.legacy-boot" ;;
+            state) echo running > "$STATEF" ;;
+          esac
+          trace "scan $change"; return 0
+        }
+        for change in listener stamp state; do
+          echo "$line" > "$LIVEF"; echo stopped > "$STATEF"
+          echo "$old $(stat -c '%i:%s:%Y:%Z' "$LIVEF") $line" > "$LIVEF.legacy-boot"
+          must_not cmd_start; must grep -qx "scan $change" "$D/trace"
+          must test -f "$STOPF"; must_not db_exists "$SUPF"; must_not db_exists "$PIDF"
+          must test "$(cat "$DBF")" = original; must test "$(cat "$LIVEF")" = "$line"
+        done
+        must_not grep -q '^signal' "$D/trace"
+        ''')
+
     def test_modern_pid_record_rejects_nul_bytes_even_when_shell_read_discards_them(self):
         self.shell(r'''
         proc 401 123 401 401 S sh

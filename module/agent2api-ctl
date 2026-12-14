@@ -506,8 +506,30 @@ drain_anchor() {
   [ "$_rec_boot" != "$1" ] || _drain=$_rec_pid
 }
 
+# A clean v1.7 exit can leave host|port|panel behind after unlinking both
+# PIDs. Only exempt the exact launch file seen by the installer on a prior
+# boot. Never use this hint as listener evidence, a PID, or a substitute for
+# the writer scan. Status, start and child admission must be able to repeat it.
+legacy_launch_stale() {
+  local _mark=$LIVEF.legacy-boot _old _rest _sig _host _port _panel
+  db_dir "$DATA" && db_dir "$RUND" && db_file "$LIVEF" && db_file "$_mark" && db_file "$STATEF" || return 1
+  ! db_exists "$SUPF" && ! db_exists "$PIDF" && ! db_exists "$READYF" || return 1
+  if db_exists "$STOPF"; then db_file "$STOPF" || return 1; fi
+  printf 'stopped\n' | cmp -s - "$STATEF" || return 1
+  [ "$(stat -c %s "$LIVEF")" -le 64 ] && [ "$(stat -c %s "$_mark")" -le 192 ] || return 1
+  IFS=' ' read -r _old _rest < "$_mark" && valid_boot_id "$_old" && [ "$_old" != "$1" ] || return 1
+  _sig=$(stat -c '%i:%s:%Y:%Z' "$LIVEF") && [ -n "$_sig" ] || return 1
+  IFS='|' read -r _host _port _panel < "$LIVEF" && is_ip_literal "$_host" &&
+    [ -n "$_port" ] && [ "$_port" = "$(bounded_uint "$_port" 1 65535)" ] &&
+    [ -n "$_panel" ] && [ "$_panel" = "$(bounded_uint "$_panel" 1 65535)" ] || return 1
+  # Byte comparisons also reject extra delimiters, NULs, and torn/multi-line records.
+  printf '%s|%s|%s\n' "$_host" "$_port" "$_panel" | cmp -s - "$LIVEF" &&
+    printf '%s %s %s|%s|%s\n' "$_old" "$_sig" "$_host" "$_port" "$_panel" | cmp -s - "$_mark" &&
+    [ "$(stat -c '%i:%s:%Y:%Z' "$LIVEF")" = "$_sig" ]
+}
+
 quiescent() {  # $1 admitted supervisor; $2 saved SID; $3 unadmitted self to exclude during admission
-  local _except=${1:-} _saved=${2:-} _boot _group _observed _drain
+  local _except=${1:-} _saved=${2:-} _boot _group _observed _drain _legacy_launch=0
   # Missing role paths (or two empty references) cannot prove ownership or absence.
   [ -n "$SUPF" ] && [ -n "$PIDF" ] && [ -n "$TICKF" ] && [ -n "$DBF" ] || return 1
   _boot=$(boot_id) && drain_anchor "$_boot" || return 1
@@ -523,12 +545,16 @@ quiescent() {  # $1 admitted supervisor; $2 saved SID; $3 unadmitted self to exc
   # A dirty legacy run with a lost session anchor could have an unidentified
   # surviving plugin. Do not turn missing evidence into a clean shutdown.
   if [ -z "$_group$_saved$_drain" ] && [ ! -f "$SUPF" ]; then
-    [ -z "$_observed" ] && [ ! -e "$LIVEF" ] && [ ! -L "$LIVEF" ] || return 1
-    if [ -e "$STATEF" ] || [ -L "$STATEF" ]; then
+    [ -z "$_observed" ] || return 1
+    if [ -e "$LIVEF" ] || [ -L "$LIVEF" ]; then
+      legacy_launch_stale "$_boot" || return 1
+      _legacy_launch=1
+    elif [ -e "$STATEF" ] || [ -L "$STATEF" ]; then
       [ -f "$STATEF" ] && [ ! -L "$STATEF" ] && [ "$(cat "$STATEF")" = stopped ] || return 1
     fi
   fi
-  writers_quiet "${_except:-${3:-}}" "$_group" "$_saved" "$_drain"
+  writers_quiet "${_except:-${3:-}}" "$_group" "$_saved" "$_drain" || return $?
+  [ "$_legacy_launch" = 0 ] || legacy_launch_stale "$_boot"
 }
 
 # Lock order: update (if needed) -> lifecycle -> core -> config (if needed).
@@ -1952,6 +1978,7 @@ cmd_supervise() {
       lock_drop core; signal_ref TERM "$GW $_gw_id" || :; wait "$GW" 2>/dev/null
       sup_log '❌ 无法登记网关代际；拒绝继续启动'; return 1
     fi
+    rm -f "$LIVEF.legacy-boot" 2>/dev/null || :
     pid_identity_live "$GW" "$_gw_id" && echo "$A2A_OOM_ADJ" > "/proc/$GW/oom_score_adj" 2>/dev/null
     echo running > "$STATEF"
     lock_drop core
@@ -2258,7 +2285,7 @@ cmd_stop() {
       _left=$(remaining_ms "$_end") || break; [ "$_left" -gt 0 ] || break; sleep 0.1
     done
     if [ "$_ok" = 1 ]; then
-      echo stopped > "$STATEF" && rm -f "$LIVEF" "$READYF" "$PIDF" "$TICKF" "$SUPF" && rm -f "$RUND/draining.sid" || _ok=0
+      echo stopped > "$STATEF" && rm -f "$LIVEF" "$LIVEF.legacy-boot" "$READYF" "$PIDF" "$TICKF" "$SUPF" && rm -f "$RUND/draining.sid" || _ok=0
     fi
     lock_drop core
   fi

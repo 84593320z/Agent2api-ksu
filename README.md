@@ -2,13 +2,15 @@
 
 基于 [aimod-cc/Agent2API](https://github.com/aimod-cc/Agent2API)（AGPL-3.0）打包的 Android arm64 Root 模块，提供独立 glibc 隔离运行环境、KernelSU WebUI 管理面板及在线热更新能力。
 
-**模块 v1.8** 随附 [Agent2API v3.6.9 正式版](https://github.com/aimod-cc/Agent2API/releases/tag/v3.6.9)。ARM64 服务端与上游发布包逐字节相同。219 个界面文件中，216 个保持原样，另 3 个调整了移动缓存、插件主题消息和移动端配色。详见[来源与改动清单](module/core/UPSTREAM-NOTICE)。
+**模块 v1.8.1** 随附 [Agent2API v3.6.9 正式版](https://github.com/aimod-cc/Agent2API/releases/tag/v3.6.9)。ARM64 服务端与上游发布包逐字节相同。219 个界面文件中，216 个保持原样，另 3 个调整了移动缓存、插件主题消息和移动端配色。详见[来源与改动清单](module/core/UPSTREAM-NOTICE)。
+
+**从 v1.7 升级后卡在“网关状态未知”**：如果 v1.8 开机日志显示拒绝启动，且已确认旧服务退出，可备份后直接覆盖安装 v1.8.1 并重启手机。无需卸载、清数据或手动删除运行记录。安装器会记录旧版监听文件的内容、文件信息和本次开机标识；重启后，控制器复核该记录、停止状态、进程及数据库占用。若仍无法确认停写，管理页会保留日志和重试入口，并禁用写操作和访问地址。
 
 ## 安装与升级
 
 1. 适用于 Android 7.0（API 24）及以上的 arm64 设备。安装器要求 `/data` 至少有 200 MiB 可用空间。已有数据库还需为快照和内核切换预留额外空间。
 2. 升级前先用管理页停止网关，确认已停止后，独立备份私有数据目录 `/data/adb/agent2api`。其中包含账号和密钥，请妥善保管备份。
-3. 核对 `agent2api-ksu-v1.8.zip.sha256` 后，在 KernelSU、APatch 或 Magisk 管理器中安装 `agent2api-ksu-v1.8.zip` 并重启设备。源码归档仅供开发和复核。
+3. 核对 `agent2api-ksu-v1.8.1.zip.sha256` 后，在 KernelSU、APatch 或 Magisk 管理器中安装 `agent2api-ksu-v1.8.1.zip` 并重启设备。源码归档仅供开发和复核。
 4. 打开管理页检查实际运行版本、健康状态和监听端口。关闭了开机自启的设备需要手动启动。首次安装默认只在本机监听 `127.0.0.1:3065`，请先在本机面板注册管理员，再按需配置局域网访问。
 
 升级保留已有用户配置。模块仅在备份条件满足且目标未被屏蔽时自动切换到更新的内核，保留更高版本。已在线升级到同版本的设备会核对服务端摘要，匹配后才使用模块附带的界面。后续在线更新由模块管理，默认仅提醒正式版更新。
@@ -41,10 +43,10 @@ python3 -m unittest discover -v -s tests -p 'test_*.py'
 A2A_TEST_BUSYBOX="$(command -v busybox)" python3 -m unittest discover -v -s tests -p 'test_*.py'
 node --test tests/*.mjs
 node scripts/webui-smoke.mjs            # 没有 Chrome 时明确跳过；CI 使用 --required
-python3 scripts/verify-module.py --tag v1.8 --build dist
-python3 scripts/verify-module.py --tag v1.8 --verify-zip dist/agent2api-ksu-v1.8.zip
+python3 scripts/verify-module.py --tag v1.8.1 --build dist
+python3 scripts/verify-module.py --tag v1.8.1 --verify-zip dist/agent2api-ksu-v1.8.1.zip
 # 有已下载且经可信来源校验的上游发布包时，再核对内核与完整 UI 来源：
-python3 scripts/verify-module.py --tag v1.8 --upstream-archive /path/to/agent2api-server-linux-arm64.tar.gz
+python3 scripts/verify-module.py --tag v1.8.1 --upstream-archive /path/to/agent2api-server-linux-arm64.tar.gz
 ```
 
 构建器会核对内核树摘要，生成 ZIP 和配套 `.sha256`，然后重新打开 ZIP，复核文件清单、权限、压缩方法和每个文件的内容。`--upstream-archive` 会流式读取本地官方归档，核对压缩包摘要、服务端和完整 UI 清单，检查差异是否仅限已列明的三个文件。此过程不会将归档内容写入磁盘或执行其中的程序。

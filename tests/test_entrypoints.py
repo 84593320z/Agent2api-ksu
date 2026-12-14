@@ -159,9 +159,72 @@ esac
         proc_boot.write_text('12345678-1234-5678-abcd-123456789abc\n')
         self.assertIn('✅ 安装完成', fixture.install(ok=True))
         self.assertEqual(mark.read_text(), first_attestation)
+        legacy_live = run / 'launch.conf'
+        legacy_live.write_text('0.0.0.0|3065|3065\n')
+        self.assertIn('✅ 安装完成', fixture.install(ok=True))
+        live_mark = Path(str(legacy_live) + '.legacy-boot')
+        first_live_mark = live_mark.read_text()
+        self.assertEqual(first_live_mark.split()[0], '12345678-1234-5678-abcd-123456789abc')
+        self.assertEqual(' '.join(first_live_mark.split()[2:]), '0.0.0.0|3065|3065')
+        self.assertIn('✅ 安装完成', fixture.install(ok=True))
+        self.assertEqual(live_mark.read_text(), first_live_mark)
+        legacy_live.write_text('127.0.0.1|3070|3071\n')
+        self.assertIn('✅ 安装完成', fixture.install(ok=True))
+        self.assertEqual(live_mark.read_text().split()[0], '12345678-1234-5678-abcd-123456789abc')
+        self.assertEqual(' '.join(live_mark.read_text().split()[2:]), '127.0.0.1|3070|3071')
+        # A later reinstall after reboot must preserve the pre-reboot
+        # attestation; re-stamping it now would erase the only evidence that
+        # this launch.conf was observed before the reboot.
+        preserved = live_mark.read_text()
+        proc_boot.write_text('abcdef01-2345-6789-abcd-0123456789ab\n')
+        self.assertIn('✅ 安装完成', fixture.install(ok=True))
+        self.assertEqual(live_mark.read_text(), preserved)
+
+    def run_controller(self, body):
+        from test_lifecycle import FUNCTIONS, MOD, PRE
+        base = self.fixture.base
+        script = FUNCTIONS.replace('$D/mock-data/', '$D/data/') + '\n' + PRE + body
+        result = subprocess.run(SHELL, input=script, text=True, capture_output=True, timeout=15,
+                                env=dict(PATH=os.defpath, LC_ALL='C', ASH_STANDALONE='1', D=str(base),
+                                         P=str(base / 'proc'), MODDIR=str(MOD)), cwd=base)
+        trace = (base / 'trace').read_text()
+        self.assertEqual(result.returncode, 0, (trace, result.stderr))
+        self.assertNotRegex(trace, r'(?m)^(ASSERT|FORBIDDEN|signal)')
+
+    def test_upgrade_from_stopped_17_with_reused_ticker_and_leftover_listener(self):
+        # v1.7 on_term removes supervisor/gateway PIDs but leaves launch.conf.
+        fixture = self.fixture
+        run = fixture.data / 'run'
+        run.mkdir(parents=True)
+        boot = fixture.base / 'proc/sys/kernel/random/boot_id'
+        boot.parent.mkdir(parents=True)
+        boot.write_text('abcdef01-2345-6789-abcd-0123456789ab\n')
+        (run / 'state').write_text('stopped\n')
+        (run / 'stop').touch()
+        (run / 'ticker.pid').write_text('9554\n')
+        (run / 'launch.conf').write_text('0.0.0.0|3065|3065\n')
+        fixture.install(ok=True)
+        self.run_controller(r'''
+        proc 9554 765 101 101 S ThreadPoolForeg
+        echo sentinel > "$DBF"; echo wal > "$DBF-wal"
+        status_observe; must test "$_state" = unknown; must_not cmd_start
+        must test -f "$STOPF"; must_not test -e "$SUPF"
+        echo fedcba98-7654-3210-fedc-ba9876543210 > "$P/sys/kernel/random/boot_id"
+        status_observe; must test "$_state" = stopped
+        must test -f "$STOPF"; must test "$(cat "$LIVEF")" = '0.0.0.0|3065|3065'
+        live_config_load ''; must test "$A2A_LIVE_KNOWN" = false
+        ln -s "$DBF-wal" "$P/9554/fd/8"; must_not cmd_start; must test -f "$STOPF"
+        rm "$P/9554/fd/8"
+        start_detached() {
+          must test -d "$D/held-lifecycle"; must_not test -d "$D/held-core"
+          must_not test -e "$STOPF"; must admit_supervisor
+        }
+        wait_healthy() { must test "$(owned_ref "$SUPF")" = "$$ 20"; }
+        must cmd_start; must test -s "$SUPF"; must_not test -e "$PIDF"
+        must test "$(cat "$DBF")/$(cat "$DBF-wal")" = sentinel/wal
+        ''')
 
     def test_installed_records_with_reused_pids_and_open_wal(self):
-        from test_lifecycle import FUNCTIONS, MOD, PRE
         fixture = self.fixture
         run = fixture.data / 'run'
         run.mkdir(parents=True)
@@ -172,7 +235,7 @@ esac
             (run / (role + '.pid')).write_text(f'{pid}\n')
         fixture.install(ok=True)
         # Use the very same files and inodes, with simulated procfs and no real signals.
-        script = FUNCTIONS.replace('$D/mock-data/', '$D/data/') + '\n' + PRE + r'''
+        self.run_controller(r'''
         for p in 401 402 403; do proc "$p" 777 "$p" "$p"; done
         must_not quiescent
         echo fedcba98-7654-3210-fedc-ba9876543210 > "$P/sys/kernel/random/boot_id"
@@ -184,11 +247,7 @@ esac
         rm "$P/402/fd/8"; must quiescent
         mv "$PIDF" "$D/old-pid"; echo 402 > "$PIDF"; must_not quiescent
         must_not grep -q '^signal' "$D/trace"
-        '''
-        result = subprocess.run(SHELL, input=script, text=True, capture_output=True, timeout=15,
-                                env=dict(PATH=os.defpath, LC_ALL='C', ASH_STANDALONE='1', D=str(fixture.base),
-                                          P=str(fixture.base / 'proc'), MODDIR=str(MOD)), cwd=fixture.base)
-        self.assertEqual(result.returncode, 0, ((fixture.base / 'trace').read_text(), result.stderr))
+        ''')
 
 
 if __name__ == '__main__':
