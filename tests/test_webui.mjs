@@ -178,6 +178,26 @@ test('explicit unknown is a valid fail-closed state, not a corrupt response or a
   assert.equal(await ui.refresh(),null); assert.match(ui.id('statusWhy').textContent,/记录不一致/);
 });
 
+test('unknown status explains the observation without enabling writes or echoing untrusted text', async () => {
+  const ui = fixture(); await tick();
+  for (const [state_reason, message, extra] of [
+    ['db_open', /仍有进程打开了数据库/], ['fd_list', /无法完整列出/], ['fd_target', /复查后仍无法识别/],
+    ['fd_changed', /文件列表发生变化/], ['core_lock', /内核锁/], ['records', /运行记录/, {pid:'22'}],
+    ['supervisor_pending', /守护进程已登记/, {running:true, supervisor_pid:'11'}],
+    ['proc_changed', /进程发生变化/], ['db_identity', /数据库文件身份/],
+    ['unexpected-private-text', /无法确认旧网关/], [42, /记录不一致/]
+  ]) {
+    ui.samples.push({...stopped(),state:'unknown',state_reason,...extra});
+    assert.equal(await ui.refresh(),null);
+    assert.match(ui.id('statusWhy').textContent,message);
+    assert.doesNotMatch(ui.id('statusWhy').textContent,/unexpected-private-text/);
+    await assertClosed(ui);
+  }
+  ui.samples.push({...stopped(),state_reason:'db_open'});
+  assert.equal(await ui.refresh(),null); await assertClosed(ui);
+  assert.deepEqual(ui.ops,[]);
+});
+
 test('ordinary browser and sync-only manager are preview, not a gateway', async () => {
   for (const bridge of ['none','sync']) {
     const ui = fixture({bridge}); await tick(); await assertClosed(ui); await ui.fire('#staleBanner');
@@ -367,9 +387,11 @@ test('a click that discovers its previous diagnostic never reruns it or leaves a
 });
 
 test('a failed read invalidates an open confirmation even if a later snapshot looks identical', async () => {
-  const ui = fixture(); await tick(); const answer = deferred(); ui.answers.push(answer.promise);
-  const click = ui.fire('#btnToggle'); ui.samples.push(failed); await ui.refresh(); await ui.refresh();
-  answer.resolve(yes); await click; assert.deepEqual(ui.ops,[]);
+  for (const sample of [failed, {...stopped(), state:'unknown', state_reason:'proc_changed'}]) {
+    const ui = fixture(); await tick(); const answer = deferred(); ui.answers.push(answer.promise);
+    const click = ui.fire('#btnToggle'); ui.samples.push(sample); await ui.refresh(); await ui.refresh();
+    answer.resolve(yes); await click; assert.deepEqual(ui.ops,[]);
+  }
 });
 
 test('terminal readback queues behind a pre-existing read; reports explicit pending, not a guessed failure', async () => {

@@ -82,5 +82,9 @@ jobs:
         run: |
           zip="agent2api-ksu-${GITHUB_REF_NAME}.zip"
           sha256sum -- "$zip" | cmp - "$zip.sha256"
+          flags=()
+          if [[ $GITHUB_REF_NAME == *-* ]]; then
+            flags+=(--prerelease --latest=false)
+          fi
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "$GITHUB_REF_NAME" --generate-notes "$zip" "$zip.sha256"
+            --title "$GITHUB_REF_NAME" --generate-notes "${flags[@]}" "$zip" "$zip.sha256"

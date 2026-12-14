@@ -66,6 +66,14 @@ cores() {
   printf before > "$DBF"; backup_db_for "$Z"; printf displaced > "$DBF"
 }
 held() { test -d "$RUND/$1.held" || forbidden "outside-$1"; }
+# Drain the entire reply before checking its header. A grep -q pipeline can
+# close on the first line and kill the shell before it drops the fixture lock.
+expect_status() {
+  cmd_uiop status "$1" > "$BOX/status"
+  [ ! -d "$RUND/uiop.held" ]
+  IFS= read -r header < "$BOX/status"
+  [ "$header" = "V2 $2 $1${3:+ $3}" ]
+}
 '''
 
 
@@ -151,7 +159,53 @@ class Integration(unittest.TestCase):
         cmd_status_json
         '''))
         self.assertFalse(s['running'])
-        self.assertNotEqual(s['state'], 'stopped')
+        self.assertEqual((s['state'], s['state_reason']), ('unknown', 'db_open'))
+
+    def test_unknown_status_has_reason_but_never_claims_live_listener(self):
+        s = json.loads(self.run_sh(r'''
+        online; echo transitional > "$STATEF"; cmd_status_json
+        '''))
+        self.assertEqual(s['state'], 'unknown')
+        self.assertEqual(s['state_reason'], 'supervisor_pending')
+        self.assertTrue(s['running'])
+        self.assertFalse(s['healthy'] or s['live_listener_known'])
+        self.assertEqual((s['live_url_host'], s['live_port'], s['live_panel_port']), ('', '', ''))
+        self.assertEqual((s['port'], s['panel_port']), ('3099', '3100'))
+
+    def test_text_status_does_not_reopen_a_listener_after_unknown(self):
+        for change, reason in [('echo transitional > "$STATEF"', 'supervisor_pending'),
+                               ('rm "$SUPF"', 'records')]:
+            with self.subTest(reason=reason):
+                text = self.run_sh('online; ' + change + '; health() { forbidden probe; }; cmd_status')
+                self.assertIn('网关状态未知（' + reason + '）', text)
+                self.assertNotIn('http://', text)
+                self.assertNotIn('✅ 运行中', text)
+        text = self.run_sh('online; cmd_status')
+        self.assertIn('http://127.0.0.2:3065/v1', text)
+        self.assertIn('http://127.0.0.2:3066/', text)
+
+    def test_probe_cannot_keep_a_stale_running_state(self):
+        for change in ('proc 402 99 401; rec "$PIDF" 402 99', 'rm "$SUPF"',
+                       'echo transitional > "$STATEF"', 'touch "$STOPF"'):
+            with self.subTest(change=change):
+                setup = 'online; health() { ' + change + '; return 0; }; '
+                s = json.loads(self.run_sh(setup + 'cmd_status_json'))
+                self.assertEqual((s['state'], s['state_reason']), ('unknown', 'proc_changed'))
+                self.assertFalse(s['running'] or s['healthy'] or s['live_listener_known'])
+                self.assertEqual((s['supervisor_pid'], s['pid'], s['live_port'], s['live_url_host']), ('', '', '', ''))
+                text = self.run_sh(setup + 'cmd_status')
+                self.assertIn('网关状态未知（proc_changed）', text)
+                self.assertNotIn('http://', text)
+
+    def test_description_needs_a_confirmed_launch(self):
+        self.assertIn('http://127.0.0.2:3065/v1', self.run_sh('online; desc_running'))
+        for fault in ('echo transitional > "$STATEF"', 'rm "$READYF"', 'rm "$SUPF"',
+                      'proc 402 7 711', 'touch "$STOPF"'):
+            with self.subTest(fault=fault):
+                desc = self.run_sh('online; ' + fault + '; desc_running')
+                self.assertIn('未确认', desc)
+                self.assertNotIn('http://', desc)
+                self.assertNotIn('✅ 运行中', desc)
 
     def test_marker_only_cleanup_blocks_sync_backup_and_launch(self):
         # Neither old outer flag exists. An ambiguous legacy restore/failed DONE
@@ -248,9 +302,9 @@ signal -USR1 401' ]; for l in update lifecycle core; do [ ! -d "$RUND/$l.held" ]
         echo restart > "$UIOP/cmd"; echo 1700000000 > "$UIOP/start"; : > "$UIOP/out"; : > "$UIOP/v2"; : > "$UIOP/guarded"
         echo 410 > "$UIOP/pid"; proc 410 99 410 unrelated; mkdir "$UIOP/action.held"
         uiop_launch() { forbidden replay; }; (cmd_uiop submit "$new" "$id" stop) && exit 80; [ "$?" = 3 ]
-        cmd_uiop status "$id" | grep -q '^V2 RUNNING '; rmdir "$UIOP/action.held"
-        cmd_uiop status "$id" | grep -q '^V2 LOST '; echo 75 > "$UIOP/rc"
-        cmd_uiop status "$id" | grep -q '^V2 DONE .* 75$'; [ "$(cmd_uiop poll)" = NONE ]
+        expect_status "$id" RUNNING; rmdir "$UIOP/action.held"
+        expect_status "$id" LOST; echo 75 > "$UIOP/rc"
+        expect_status "$id" DONE 75; [ "$(cmd_uiop poll)" = NONE ]
         ''')
 
     def test_worker_lease_is_held_by_the_command_and_preserves_pending_75(self):
@@ -261,7 +315,7 @@ signal -USR1 401' ]; for l in update lifecycle core; do [ ! -d "$RUND/$l.held" ]
 printf 'fixture pending\n'; exit 75
 ACTION
         uiop_launch() { :; }; cmd_uiop submit "$id" - restart >/dev/null
-        (cmd_uiop_run "$id" restart) || exit 81; cmd_uiop status "$id" | grep -q '^V2 DONE .* 75$'
+        (cmd_uiop_run "$id" restart) || exit 81; expect_status "$id" DONE 75
         [ "$(cmd_uiop poll)" = NONE ]; [ "$(cat "$UIOP/out")" = 'fixture pending' ]
         ''')
 
@@ -273,7 +327,7 @@ ACTION
 ACTION
         uiop_launch() { :; }; cmd_uiop submit "$id" - update v3.6.9 >/dev/null
         ! uiop_write_args update v3.6.9 --ui || exit 81
-        (cmd_uiop_run "$id" update v3.6.9) || exit 82; cmd_uiop status "$id" | grep -q '^V2 DONE .* 0$'
+        (cmd_uiop_run "$id" update v3.6.9) || exit 82; expect_status "$id" DONE 0
         ''')
 
     def test_no_busybox_registered_ticker_rotates_without_install_or_stop(self):

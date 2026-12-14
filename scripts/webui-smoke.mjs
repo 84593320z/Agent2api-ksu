@@ -105,6 +105,10 @@ function beforeLoad(origin) {
   const ctl = 'sh /data/adb/modules/agent2api/agent2api-ctl ';
   const replies = new Map([[ctl + 'status-json', JSON.stringify(status)], [ctl + 'uiop status', 'V2 NONE -'],
     [ctl + 'log 300', 'INFO fixture gateway ready'], [ctl + 'supervisor-log 200', 'INFO fixture supervisor ready']]);
+  state.pending = pending => replies.set(ctl + 'status-json', JSON.stringify(pending ? {
+    ...status, state: 'unknown', state_reason: 'supervisor_pending', healthy: false,
+    live_listener_known: false, live_url_host: '', live_port: '', live_panel_port: ''
+  } : status));
   const gate = new Promise(resolve => { state.release = resolve; }); // inspect the cold, in-flight read first
   function refused() { state.errors.push('unexpected bridge request'); throw Error('fixture refused bridge request'); }
   window.ksu = Object.freeze({ exec: refused, spawn(command, args, options, handle) {
@@ -176,6 +180,17 @@ async function exercise(width, mock) {
   await until(() => text('#logOut').includes(mock ? 'fixture gateway ready' : '浏览器预览'), 'missing gateway log/preview notice');
   if (!mock) check(['#btnLogRefresh', '#btnLogCopy', '#btnLogExport'].every(s => one(s).disabled), 'preview log actions enabled');
   layout('logs'); clean();
+  if (mock && width === 360) {
+    // A successful bridge read can still revoke a previously healthy sample.
+    state.pending(true); visit('home');
+    await until(() => text('#statusWhy').includes('守护进程已登记'), 'missing pending status reason', 9000);
+    closed(); layout('home'); check(text('#heroT') === '网关状态未知', 'pending classified as stopped');
+    state.pending(false); one('#staleBanner').click();
+    await until(() => !one('#btnToggle').disabled && text('#localUrl') === 'http://127.0.0.1:3100/v1',
+      'retry did not restore the verified snapshot');
+    check(!visible(one('#statusNotice')), 'stale notice survived recovery');
+    visit('logs');
+  }
   if (mock && width === 412) {
     // Let one ordinary polling cycle fail after a good snapshot. Don't invoke refresh() or any action.
     state.offline = true; visit('home');

@@ -415,11 +415,12 @@ record_quiet() {  # file, current boot; outputs _observed (also retain a dead le
 # recognizable unrecorded legacy launchers and open DB inodes. No HTTP/port probe
 # proves quiescence. All destructive callers hold core. Run inline, not in $(...).
 writers_quiet() {  # optional excluded supervisor PID, remembered SID(s)
-  local _except=$1 _d _p _cmd _fd _db _lock_pid _lock_start _lock_ppid _lock_pg _lock_sid _lock_comm
+  local _except=$1 _d _p _cmd _db _lock_pid _lock_start _lock_ppid _lock_pg _lock_sid _lock_comm
   shift
   # 0 = quiet, 1 = positive writer/session evidence, 3 = unobservable. BOTH
   # nonzero results deny all offline work; unknown is not an empty FD table.
-  local _groups=" $* " _saw_init=0 _saw_self=0 _listing _script _scanner
+  local _groups=" $* " _saw_init=0 _saw_self=0 _script _scanner
+  _quiet_reason=db_identity
   set --
   for _db in "$DBF" "$DBF-wal" "$DBF-shm" "$DBF-journal"; do
     [ ! -L "$_db" ] || return 3
@@ -428,6 +429,7 @@ writers_quiet() {  # optional excluded supervisor PID, remembered SID(s)
     set -- "$@" "$_db"
   done
   # In a subshell $$ still names the parent. Read our actual procfs identity.
+  _quiet_reason=proc_stat
   lock_read_stat self || return 3
   _scanner=$_lock_pid
   lock_read_stat 1 && [ "$_lock_pid" = 1 ] || return 3
@@ -437,13 +439,15 @@ writers_quiet() {  # optional excluded supervisor PID, remembered SID(s)
     # /proc/8350_reg). Only a complete decimal PID is a process candidate.
     case $_p in ''|*[!0-9]*) continue ;; esac
     [ "$_p" != 1 ] || _saw_init=1; [ "$_p" != "$_scanner" ] || _saw_self=1
+    _quiet_reason=proc_stat
     lock_read_stat "$_p" && [ "$_lock_pid" = "$_p" ] || { [ ! -d "$_d" ] && continue; return 3; }
     [ "$_lock_start" != dead ] && [ "$_p" != "$_except" ] || continue
+    _quiet_reason=old_session
     case "$_groups" in *" $_lock_pg "*|*" $_lock_sid "*) return 1 ;; esac
     case "$_lock_comm" in
       agent2api-serv*) return 1 ;;
       *sh|busybox|toybox|ld-linux*|unshare|chroot|setsid|nsenter)
-        _cmd=$(tr '\0' '\n' 2>/dev/null < "$_d/cmdline") || { [ ! -d "$_d" ] && continue; return 3; }
+        _cmd=$(tr '\0' '\n' 2>/dev/null < "$_d/cmdline") || { [ ! -d "$_d" ] && continue; _quiet_reason=proc_cmd; return 3; }
         # launch.sh is generic. Recognize our absolute argument (including
         # unshare/busybox wrappers), or the same script in a mount alias.
         # An unrelated path still goes through the complete DB inode check.
@@ -471,32 +475,118 @@ $SUP_REF") ;; *) return 1 ;; esac ;;
         esac ;;
     esac
     [ "$#" -gt 0 ] || continue
-    [ -r "$_d/fd" ] && [ -x "$_d/fd" ] || { [ ! -d "$_d" ] && continue; return 3; }
-    for _fd in "$_d"/fd/[0-9]*; do
-      if [ ! -L "$_fd" ]; then
-        # glob() briefly opens its own fd directory. Once closed, a command
-        # substitution can reuse that number for a pipe, falsely reporting a
-        # persistent unreadable entry. Never skip an open FD or a failed glob.
-        if [ "$_p" = "$_scanner" ] && [ ! -e "$_fd" ]; then
-          case ${_fd##*/} in ''|*[!0-9]*) ;; *) continue ;; esac
-        fi
-        # An unexpanded glob may mean EACCES, not zero descriptors. Only
-        # re-enumerate on this slow path (including a concurrently closed FD).
-        _listing=$(ls -1 "$_d/fd" 2>/dev/null) || { [ ! -d "$_d" ] && continue; return 3; }
-        [ -z "$_listing" ] && continue
-        [ "$_fd" != "$_d/fd/[0-9]*" ] || return 3
-        case "
+    writer_fds_quiet "$_d" "$_lock_start" "$_scanner" "$@" || return $?
+  done
+  # An unexpanded/filtered directory listing is not an empty process table.
+  _quiet_reason=proc_stat
+  [ "$_saw_init:$_saw_self" = '1:1' ] || return 3
+  _quiet_reason=
+}
+
+# Even a fully readable first pass can miss a new number or a close/reopen
+# in an already checked slot. Re-expand the glob and check targets again in
+# the same process generation. This is bounded observation, not a kernel lock.
+writer_fds_quiet() {  # proc directory, start tick, scanner PID, DB paths
+  local _dir=$1 _birth=$2 _self=$3 _pid=${1##*/} _pass _fd_rescan
+  local _lock_pid _lock_start _lock_ppid _lock_pg _lock_sid _lock_comm
+  shift 3
+  # Retain the (at most four) checked DB paths while the walk uses its own
+  # positional parameters for the glob. Do not concatenate an ever-growing
+  # string of numbers for every fd in every process on the fast path.
+  local _main=$1 _aux1=$2 _aux2=$3 _aux3=$4
+  _quiet_reason=fd_list
+  [ -r "$_dir/fd" ] && [ -x "$_dir/fd" ] || { [ ! -d "$_dir" ] && return 0; return 3; }
+  for _pass in 1 2; do
+    _fd_rescan=0
+    writer_fd_walk "$_dir"/fd/[0-9]* || return $?
+    _quiet_reason=proc_changed
+    lock_read_stat "$_pid" || { [ ! -d "$_dir" ] && return 0; return 3; }
+    [ "$_lock_pid:$_lock_start" = "$_pid:$_birth" ] || return 3
+    # An unmatched glob followed by a successful empty ls already supplied
+    # two observations. Avoid forking twice for every empty kernel thread.
+    case $_fd_rescan:$_pass in empty:*) return 0 ;; 1:2) _quiet_reason=fd_changed; return 3 ;; esac
+  done
+  return 0
+}
+
+# Called inline from writer_fds_quiet; the parameters pin this pass's glob.
+writer_fd_walk() {
+  local _fd _db _fd_snapshot=
+  for _fd do
+    if [ "$_fd" = "$_dir/fd/[0-9]*" ]; then
+      # EACCES must not be interpreted as an empty table. Also check any
+      # newly listed DB holder before allowing a retry of a changed table.
+      _fd_rescan=empty
+    else
+      case ${_fd##*/} in ''|*[!0-9]*) _quiet_reason=fd_list; return 3 ;; esac
+      if [ -L "$_fd" ] && [ -e "$_fd" ]; then
+        for _db in "$_main" "$_aux1" "$_aux2" "$_aux3"; do
+          [ -n "$_db" ] || break
+          [ ! "$_fd" -ef "$_db" ] || { _quiet_reason=db_open; return 1; }
+        done
+        continue
+      fi
+      # glob() briefly opens our own fd directory. A command substitution
+      # would itself reuse its just-closed number for a pipe.
+      if [ "$_pid" = "$_self" ] && [ ! -L "$_fd" ] && [ ! -e "$_fd" ]; then continue; fi
+      _fd_snapshot=$*
+    fi
+    writer_fd_recheck "$_dir" "$_birth" "$_fd" "$_main" "$_aux1" "$_aux2" "$_aux3" || return $?
+  done
+  return 0
+}
+
+# A re-listed number is neither proof of a writer nor a permanent read error.
+# Match the captured target by device AND inode; a failed lookup is not a
+# mismatch. Never follow an old descriptor number into a different process.
+writer_fd_recheck() {  # proc directory, start tick, descriptor, DB paths
+  local _dir=$1 _birth=$2 _fd=$3 _pid=${1##*/} _listing _try _entry _db _identity _listed _newfd
+  local _lock_pid _lock_start _lock_ppid _lock_pg _lock_sid _lock_comm
+  shift 3
+  for _try in 1 2 3; do
+    _quiet_reason=fd_list
+    _listing=$(ls -1 "$_dir/fd" 2>/dev/null) || { [ ! -d "$_dir" ] && return 0; return 3; }
+    _quiet_reason=proc_changed
+    lock_read_stat "$_pid" || { [ ! -d "$_dir" ] && return 0; return 3; }
+    [ "$_lock_pid:$_lock_start" = "$_pid:$_birth" ] || return 3
+    for _listed in $_listing; do
+      case $_listed in ''|*[!0-9]*) _quiet_reason=fd_list; return 3 ;; esac
+      case " $_fd_snapshot " in *" $_dir/fd/$_listed "*) continue ;; esac
+      # This number appeared after the pass snapshot. A live target matching
+      # any database-family inode is a positive writer; otherwise ask the
+      # caller for one complete pass over the new set.
+      _newfd=$_dir/fd/$_listed
+      if [ -L "$_newfd" ] && [ -e "$_newfd" ]; then
+        for _db do
+          [ -n "$_db" ] || break
+          [ ! "$_newfd" -ef "$_db" ] || { _quiet_reason=db_open; return 1; }
+        done
+      fi
+      _quiet_reason=fd_changed
+      _fd_rescan=1
+    done
+    case "
 $_listing
 " in *"
 ${_fd##*/}
-"*) return 3 ;; *) continue ;; esac
-      fi
-      [ -e "$_fd" ] || { [ ! -L "$_fd" ] && continue; return 3; }
-      for _db do [ ! "$_fd" -ef "$_db" ] || return 1; done
+"*) ;; *) return 0 ;; esac
+    _quiet_reason=fd_target
+    [ -L "$_fd" ] && _entry=$(stat -Lc '%d:%i' "$_fd" 2>/dev/null) || continue
+    writer_identity_valid "$_entry" || return 3
+    for _db do
+      [ -n "$_db" ] || break
+      _quiet_reason=db_identity
+      [ ! -L "$_db" ] && [ -f "$_db" ] && _identity=$(stat -Lc '%d:%i' "$_db" 2>/dev/null) &&
+        writer_identity_valid "$_identity" || return 3
+      [ "$_entry" != "$_identity" ] || { _quiet_reason=db_open; return 1; }
     done
+    return 0
   done
-  # An unexpanded/filtered directory listing is not an empty process table.
-  [ "$_saw_init:$_saw_self" = '1:1' ] || return 3
+  return 3
+}
+
+writer_identity_valid() {
+  case $1 in ''|:*|*:|*:*:*|*[!0-9:]*) return 1 ;; *:*) return 0 ;; *) return 1 ;; esac
 }
 
 # Keep a *non-signallable* session anchor across a failed/interrupted stop: an
@@ -534,6 +624,7 @@ legacy_launch_stale() {
 
 quiescent() {  # $1 admitted supervisor; $2 saved SID; $3 unadmitted self to exclude during admission
   local _except=${1:-} _saved=${2:-} _boot _group _observed _drain _legacy_launch=0
+  _quiet_reason=records
   # Missing role paths (or two empty references) cannot prove ownership or absence.
   [ -n "$SUPF" ] && [ -n "$PIDF" ] && [ -n "$TICKF" ] && [ -n "$DBF" ] || return 1
   _boot=$(boot_id) && drain_anchor "$_boot" || return 1
@@ -551,6 +642,7 @@ quiescent() {  # $1 admitted supervisor; $2 saved SID; $3 unadmitted self to exc
   if [ -z "$_group$_saved$_drain" ] && [ ! -f "$SUPF" ]; then
     [ -z "$_observed" ] || return 1
     if [ -e "$LIVEF" ] || [ -L "$LIVEF" ]; then
+      _quiet_reason=legacy_listener
       legacy_launch_stale "$_boot" || return 1
       _legacy_launch=1
     elif [ -e "$STATEF" ] || [ -L "$STATEF" ]; then
@@ -558,7 +650,30 @@ quiescent() {  # $1 admitted supervisor; $2 saved SID; $3 unadmitted self to exc
     fi
   fi
   writers_quiet "${_except:-${3:-}}" "$_group" "$_saved" "$_drain" || return $?
-  [ "$_legacy_launch" = 0 ] || legacy_launch_stale "$_boot"
+  if [ "$_legacy_launch" = 1 ]; then
+    _quiet_reason=legacy_listener
+    legacy_launch_stale "$_boot" || return 1
+  fi
+  _quiet_reason=
+}
+
+# A new number during the final recheck requires a new complete observation,
+# not an exemption. Retry only this transition, once,
+# within the original startup locks. Never repeat start or retry a DB hit.
+start_quiet() {
+  local _result
+  if quiescent "$@"; then return 0; else _result=$?; fi
+  [ "$_result:$_quiet_reason" = 3:fd_changed ] || return "$_result"
+  quiescent "$@"
+}
+
+# Unlike the parent, a supervisor must never consume an existing stop flag.
+supervisor_start_quiet() {
+  _quiet_reason=stop_requested
+  ! db_exists "$STOPF" || return 1
+  start_quiet "$@" || return $?
+  if db_exists "$STOPF"; then _quiet_reason=stop_requested; return 1; fi
+  return 0
 }
 
 # Lock order: update (if needed) -> lifecycle -> core -> config (if needed).
@@ -567,6 +682,7 @@ quiescent() {  # $1 admitted supervisor; $2 saved SID; $3 unadmitted self to exc
 # Never delegate a DB switch to a legacy supervisor which lacks the drain gate.
 observe_lifecycle() {
   local _rec_pid _rec_start _rec_boot _observed _gw _lock_pid _lock_start _lock_ppid _lock_pg _lock_sid _lock_comm
+  _quiet_reason=records
   _super=$(owned_ref "$SUPF") || _super=
   if [ -n "$_super" ]; then
     if read_pid_record "$SUPF" && [ ! -e "$STOPF" ]; then
@@ -581,8 +697,10 @@ observe_lifecycle() {
         gateway_in_session "$_gw" "$_super" && return 0
       elif record_quiet "$PIDF" "$_rec_boot"; then return 0; fi
     fi
+  elif [ "${1:-}" = existing ]; then
+    start_quiet && return 0
   elif quiescent; then return 0; fi
-  echo '无法确认旧网关及其写入进程已停止，或旧版守护进程仍在运行；保留现场，拒绝切换/启动。' >&2
+  echo "无法确认旧网关及其写入进程已停止，或旧版守护进程仍在运行；保留现场，拒绝切换/启动。检查项：${_quiet_reason:-records}" >&2
   return 1
 }
 # Before admission create only the directories needed for serialization, never
@@ -1273,8 +1391,14 @@ newer_note() {
     echo " · 🆕 可更新到 $_l$(latest_cached_pre && echo '（预发布）')"
   fi
 }
+# Used after startup and by update reminders. A supervisor alone does not
+# attest to the gateway: pin both generations before reading the listener.
 desc_running() {
-  live_listener_load
+  local _sref _gref
+  _sref=$(owned_ref "$SUPF") && _gref=$(owned_ref "$PIDF") &&
+    live_listener_load "$_gref" && supervisor_ready "$_gref" && status_same_launch || {
+      echo '⚠️ 网关运行状态未确认 · 进入管理页查看'; return 0
+    }
   _d="✅ 运行中 · 内核 v$(core_version)"
   [ "$(cat "$MODEF" 2>/dev/null)" = legacy ] && _d="$_d（兼容模式：插件不可用）"
   if [ "$A2A_LIVE_KNOWN" != true ]; then echo "$_d · 当前监听未确认$(newer_note)"; return; fi
@@ -1860,9 +1984,11 @@ admit_supervisor() {
   local _lock_pid _lock_start _lock_ppid _lock_pg _lock_sid _lock_comm _rc=1
   # Parent start holds lifecycle, NOT core, until acknowledgement/readiness.
   # Direct/late _supervise also goes through core, and never clears a stop intent.
+  _quiet_reason=core_lock
   lock_take core 120 || return 1
-  if [ ! -e "$STOPF" ] && quiescent '' '' "$$" && lock_read_stat self &&
-     [ "$_lock_pid:$_lock_pg:$_lock_sid" = "$$:$$:$$" ] && [ "$_lock_start" != dead ] && SUP_BOOT=$(boot_id); then
+  if supervisor_start_quiet '' '' "$$" && lock_read_stat self &&
+     [ "$_lock_pid:$_lock_pg:$_lock_sid" = "$$:$$:$$" ] && [ "$_lock_start" != dead ] && SUP_BOOT=$(boot_id) &&
+     ! db_exists "$STOPF"; then
     SUP_REF="$$ $_lock_start"
     atomic_record "$SUPF" "$SUP_REF $SUP_BOOT" && rm -f "$RUND/draining.sid" && _rc=0
   fi
@@ -1903,9 +2029,9 @@ reap_gateway() {
 }
 
 supervisor_offline_take() {
-  lock_take core "$1" || return 1
-  [ ! -e "$STOPF" ] && quiescent "$$" && return 0
-  lock_drop core; sup_log '无法确认写入进程已退出；未修改内核或数据库'; return 1
+  lock_take core "$1" || { sup_log '无法获取内核锁（core_lock）'; return 1; }
+  supervisor_start_quiet "$$" && return 0
+  lock_drop core; sup_log "未通过停写检查（${_quiet_reason:-records}）；未修改内核或数据库"; return 1
 }
 
 run_detached() { "$@" </dev/null >> "$SUPLOG" 2>&1 & }
@@ -1920,7 +2046,7 @@ cmd_supervise() {
   lifecycle_rundir || return 1
   local _unverified_digest='' _new_guard=''
   fails=0; KICK=0; GW=; _gw_id=; _last_ready_digest=
-  admit_supervisor || { sup_log '❌ 无法确认旧实例已经停止或登记新会话；未启动'; return 1; }
+  admit_supervisor || { sup_log "❌ 无法确认旧实例已经停止或登记新会话；未启动（${_quiet_reason:-registration}）"; return 1; }
   mkdirs || return 1
   trap on_term TERM INT
   trap on_wake USR1
@@ -1931,7 +2057,7 @@ cmd_supervise() {
     if pending_transaction_present; then sup_log '检测到待处理事务；跳过初始内核同步'
     else sync_core || sup_log '❌ 初始内核同步失败'; fi
     lock_drop core
-  else sup_log "❌ 内核同步锁获取失败"; fi
+  else sup_log '跳过初始内核同步'; fi
   start_ticker || sup_log '⚠️ 缺少 setsid，无法启动定时器'
   while [ ! -f "$STOPF" ]; do
     load_env
@@ -1950,7 +2076,9 @@ cmd_supervise() {
       core_active_recover && core_dir_valid "$ACTIVE" || { lock_drop core; sup_nap 30; continue; }
     fi
     _cs=$(db_hash "$ACTIVE/agent2api-server")
-    if [ -z "$_cs" ] || ! quiescent "$$" || ! backup_db_for "$_cs"; then
+    _quiet_reason=
+    if [ -z "$_cs" ] || ! supervisor_start_quiet "$$" || ! backup_db_for "$_cs"; then
+      sup_log "启动前备份检查未通过（${_quiet_reason:-backup}）"
       update_desc '⚠️ 未能确认停写并校验数据库备份 · 网关保持停止'; lock_drop core; sup_nap 30; continue
     fi
     # Cheap display hint only; never read this to authorize recovery. A .next
@@ -1964,7 +2092,8 @@ cmd_supervise() {
     logcheckpoint=$(log_begin_launch "$logmarker") || { logcheckpoint=; sup_log "⚠️ 无法记录本轮日志边界；不从旧日志推断退出原因"; }
     # Long hashing/copying need not imply continued absence. Do not overwrite
     # the last evidence of an old PID (or release the registered child) on doubt.
-    if [ -e "$STOPF" ] || pending_transaction_present || ! quiescent "$$"; then
+    if pending_transaction_present || ! supervisor_start_quiet "$$"; then
+      sup_log "网关登记前检查未通过（${_quiet_reason:-transaction}）"
       lock_drop core; sup_nap 30; continue
     fi
     if ! guard_first_launch "$_cs"; then
@@ -2155,6 +2284,9 @@ cmd_ticker() {
 # ── 子命令 ───────────────────────────────────────────────────────────────────
 addr_line() {
   live_listener_load
+  print_live_address
+}
+print_live_address() {
   if [ "$A2A_LIVE_KNOWN" != true ]; then echo '当前监听未确认；不从配置推断访问地址。'; return; fi
   echo "本机 API http://$(live_url_host):${A2A_LIVE_PORT}/v1 · 面板 http://$(live_url_host):$A2A_LIVE_PANEL_PORT/"
   if live_lan_enabled; then _ip=$(lan_ip); [ -n "$_ip" ] && echo "局域网 API http://$(format_host "$_ip"):${A2A_LIVE_PORT}/v1"; fi
@@ -2204,19 +2336,38 @@ wait_healthy() {  # seconds, old GW ref, expected SUP ref (empty on fresh start)
   echo '未确认启动：守护进程已停止、改变或未登记。' >&2; return 1
 }
 
+stop_stamp() {
+  if db_exists "$STOPF"; then db_file "$STOPF" && stat -c '%i:%s:%Y:%Z' "$STOPF"
+  else echo absent; fi
+}
+
+start_stop_unchanged() {
+  local _after_stop
+  _after_stop=$(stop_stamp) && [ "$_after_stop" = "$1" ] && return 0
+  echo '检查期间停止标记发生变化；取消启动（stop_requested）。' >&2
+  return 1
+}
+
 cmd_start() {
-  local _super _rc=0
+  local _super _rc=0 _before_stop
   lifecycle_rundir || die "无法创建运行目录"
   load_env
   lifecycle_core_take || die "已有启动 / 停止操作正在进行"
+  _before_stop=$(stop_stamp) || { lifecycle_core_drop; echo '无法核实停止标记；未启动。' >&2; return 1; }
   observe_lifecycle existing || { lifecycle_core_drop; return 1; }
   if [ -n "$_super" ]; then
     lifecycle_core_drop
     wait_healthy 3 '' "$_super" || return $?
     echo "已在运行（守护进程 PID ${_super%% *}）"; return 0
   fi
-  mkdirs && preflight || { lifecycle_core_drop; return 1; }
-  rm -f "$STOPF" "$FORCEL" || { lifecycle_core_drop; return 1; }
+  # A stop during the scan must veto even initialization. Check once more
+  # after preflight; never unlink a stop file if there was none on entry.
+  start_stop_unchanged "$_before_stop" && mkdirs && preflight &&
+    start_stop_unchanged "$_before_stop" || { lifecycle_core_drop; return 1; }
+  if [ "$_before_stop" != absent ]; then
+    rm -f "$STOPF" || { lifecycle_core_drop; return 1; }
+  fi
+  rm -f "$FORCEL" && ! db_exists "$STOPF" || { lifecycle_core_drop; return 1; }
   # _supervise has its own admission check under core. Do NOT hold core while
   # waiting for it. lifecycle keeps other external observers out of the handoff.
   lock_drop core
@@ -2322,51 +2473,82 @@ status_blocked() {
 # which the UI fails closed on. Capture generations, not bare numbers.
 status_observe() {
   _sref=$(owned_ref "$SUPF") || _sref=; _gref=$(owned_ref "$PIDF") || _gref=
-  _s=${_sref%% *}; _g=${_gref%% *}; _state=unknown
+  _s=${_sref%% *}; _g=${_gref%% *}; _state=unknown; _state_reason=
   if [ -n "$_s" ]; then
-    case "$(db_text "$STATEF")" in running) _state=running ;; crashloop) _state=crashloop ;; esac
-  elif [ -z "$_g" ] && [ -d "$RUND" ] && lock_take core 0; then
-    quiescent && _state=stopped
+    case "$(db_text "$STATEF")" in running) _state=running ;; crashloop) _state=crashloop ;; *) _state_reason=supervisor_pending ;; esac
+  elif [ -n "$_g" ] || [ ! -d "$RUND" ]; then _state_reason=records
+  elif lock_take core 0; then
+    if quiescent; then _state=stopped; else _state_reason=${_quiet_reason:-records}; fi
     lock_drop core
+  else _state_reason=core_lock
   fi
 }
-cmd_status() {
+
+# Recheck the saved references, not just the numeric PIDs. The state file can
+# change independently of either process, including during an HTTP probe.
+status_same_launch() {
+  gateway_in_session "$_gref" "$_sref" && [ "$(owned_ref "$PIDF")" = "$_gref" ] &&
+    [ "$(owned_ref "$SUPF")" = "$_sref" ] && [ "$(db_text "$STATEF")" = running ] && ! db_exists "$STOPF"
+}
+
+# Both status formats must report the same observation. Do not rediscover
+# a listener after an unknown state or splice a new launch onto an old probe.
+status_snapshot() {
   load_env
   status_observe
+  _health_rc=3; A2A_LIVE_KNOWN=false
+  if [ "$_state" = running ]; then
+    if [ -z "$_gref" ]; then
+      _state=unknown; _state_reason=supervisor_pending
+    elif gateway_in_session "$_gref" "$_sref" && ! db_exists "$STOPF"; then
+      _health_rc=0; public_health 2 '' "$_gref" || _health_rc=$?
+      live_listener_load "$_gref"
+      # An owned HTTP API can be healthy without a confirmed panel listener.
+      if [ "$_health_rc" = 0 ] && [ "$A2A_LIVE_KNOWN" != true ]; then
+        gateway_owns_port "$_gref" "$A2A_LIVE_PORT" "$A2A_LIVE_HOST" || _health_rc=$?
+      fi
+      status_same_launch || _state_reason=proc_changed
+    else
+      _state_reason=proc_changed
+    fi
+    if [ "$_state_reason" = proc_changed ]; then
+      # Never let the UI authorize an action using an invalidated observation.
+      _state=unknown; _sref=; _gref=; _s=; _g=
+      _health_rc=3; A2A_LIVE_KNOWN=false
+    fi
+  fi
+  # live_config_load defaults to the saved settings for internal probes.
+  # They are not evidence of a live bind and must not populate live_* fields.
+  if [ "$A2A_LIVE_KNOWN" != true ]; then
+    A2A_LIVE_HOST=; A2A_LIVE_PORT=; A2A_LIVE_PANEL_PORT=
+  fi
+}
+
+cmd_status() {
+  status_snapshot
   echo "模块版本：$(module_version)"
   echo "内核版本：v$(core_version)$(newer_note)"
-  if [ -n "$_s" ]; then
-    if [ -n "$_gref" ] && public_health 2 '' "$_gref"; then echo "状态：✅ 运行中（守护 $_s / 网关 ${_g:-?}）"
-    elif [ "$?" = 3 ]; then echo "状态：⚠️ 网关就绪状态无法核实（$_state），不据此判定服务故障"
+  if [ "$_state" = unknown ]; then echo "状态：⚠️ 网关状态未知（$_state_reason）"
+  elif [ -n "$_s" ]; then
+    if [ "$_health_rc" = 0 ]; then echo "状态：✅ 运行中（守护 $_s / 网关 ${_g:-?}）"
+    elif [ "$_health_rc" = 3 ]; then echo "状态：⚠️ 网关就绪状态无法核实（$_state），不据此判定服务故障"
     else echo "状态：⚠️ 守护进程在，但健康检查未通过（$_state）"; fi
     case "$(cat "$MODEF" 2>/dev/null)" in
       chroot) echo "运行方式：隔离根目录（插件可用；内核由模块管理）" ;;
       legacy) echo "运行方式：⚠️ 兼容模式（插件不可用；内核由模块管理）"
               [ -f "$FORCEL" ] && echo "          原因：隔离根模式下连续启动失败。运行 probe-root 查看详情" ;;
     esac
-  elif [ "$_state" = stopped ]; then echo "状态：⏹ 已停止"
-  else echo "状态：⚠️ 未确认停止，可能存在旧的写入进程"; fi
+  else echo "状态：⏹ 已停止"; fi
   echo "监听配置：${AGENT2API_HOST}:${AGENT2API_PROXY_PORT}${AGENT2API_PANEL_PORT:+（面板 :$AGENT2API_PANEL_PORT）}（局域网访问：$(lan_enabled && echo 开 || echo 关)）"
-  addr_line
+  print_live_address
   _stamp=$(status_backup_time) && echo "数据库备份：$_stamp（当前内核首次启动前；恢复时重新校验）"
   echo "数据目录（敏感，仅显示路径）：$HOMED"
   echo "日志：$LOG"
 }
 
 cmd_status_json() {
-  load_env
-  status_observe; _h=false; _up=0
-  # 状态查询保留进程/版本信息的输出时间；IPv6 通配时可能串行探测两次。
-  if [ -n "$_s" ] && [ -n "$_g" ] && [ "$_state" = running ] && public_health 2 '' "$_gref"; then _h=true; fi
-  # A restart during the probe must not splice the health of A onto the
-  # addresses of B. All live fields below use this one pinned observation.
-  if gateway_in_session "$_gref" "$_sref" && [ "$(owned_ref "$SUPF")" = "$_sref" ]; then
-    live_listener_load "$_gref"
-    # A positively probed API can be healthy even when the panel is unknown.
-    if [ "$_h" = true ] && [ "$A2A_LIVE_KNOWN" != true ]; then
-      gateway_owns_port "$_gref" "$A2A_LIVE_PORT" "$A2A_LIVE_HOST" && [ "$(owned_ref "$PIDF")" = "$_gref" ] || _h=false
-    fi
-  else live_listener_load ''; _h=false; fi
+  status_snapshot; _h=false; _up=0
+  [ "$_health_rc" != 0 ] || _h=true
   [ -n "$_g" ] && [ -f "$PIDF" ] && _up=$(( $(now) - $(stat -c %Y "$PIDF" 2>/dev/null || now) ))
   _plugins=0
   for _p in "$HOMED"/plugins/*/; do
@@ -2381,6 +2563,7 @@ cmd_status_json() {
   printf '"running":%s,' "$([ -n "$_s" ] && echo true || echo false)"
   printf '"healthy":%s,' "$_h"
   printf '"state":%s,' "$(json_str "$_state")"
+  printf '"state_reason":%s,' "$(json_str "$_state_reason")"
   printf '"mode":%s,' "$(json_str "$([ -n "$_s" ] && { _mode=$(db_text "$MODEF"); case $_mode in chroot|legacy) echo "$_mode" ;; esac; })")"
   printf '"updating":%s,' "$(lock_busy update && echo true || echo false)"
   printf '"supervisor_pid":%s,' "$(json_str "$_s")"
@@ -2408,7 +2591,7 @@ cmd_status_json() {
   printf '"transaction_pending":%s,' "$(pending_transaction_present && echo true || echo false)"
   printf '"live_port":%s,' "$(json_str "$A2A_LIVE_PORT")"
   printf '"live_panel_port":%s,' "$(json_str "$A2A_LIVE_PANEL_PORT")"
-  printf '"live_url_host":%s,' "$(json_str "$(live_url_host)")"
+  printf '"live_url_host":%s,' "$(json_str "$([ "$A2A_LIVE_KNOWN" = true ] && live_url_host)")"
   printf '"live_lan":%s,' "$(live_lan_enabled && echo true || echo false)"
   printf '"pending_restart":%s,' "$(live_pending_restart && echo true || echo false)"
   printf '"http_proxy_set":%s,' "$([ -n "$A2A_HTTP_PROXY" ] && echo true || echo false)"
@@ -3481,8 +3664,8 @@ case "$1" in
   doctor)         cmd_doctor ;;
   uiop)           shift; cmd_uiop "$@" ;;
   _uiop_run)      shift; cmd_uiop_run "$@" ;;
-  desc)           load_env; status_observe; if [ -n "$_s" ]; then update_desc "$(desc_running)"
-                  elif [ "$_state" = stopped ]; then update_desc "$(desc_stopped)"; else update_desc '⚠️ 未确认旧网关已停止'; fi ;;
+  desc)           load_env; status_observe; if [ "$_state" = running ]; then update_desc "$(desc_running)"
+                  elif [ "$_state" = stopped ]; then update_desc "$(desc_stopped)"; else update_desc '⚠️ 网关运行状态未确认 · 进入管理页查看'; fi ;;
   _supervise)     cmd_supervise ;;
   _ticker)        load_env; cmd_ticker "$2" ;;
   *)              sed -n '3,19p' "$SELF" | sed 's/^# \{0,1\}//'; exit 1 ;;

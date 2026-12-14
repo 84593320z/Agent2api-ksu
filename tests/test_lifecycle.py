@@ -337,16 +337,35 @@ class Lifecycle(unittest.TestCase):
             listener) must mv "$LIVEF" "$D/previous"; echo "$line" > "$LIVEF" ;;
             stamp) echo invalid > "$LIVEF.legacy-boot" ;;
             state) echo running > "$STATEF" ;;
+            stop) : > "$STOPF" ;;
           esac
           trace "scan $change"; return 0
         }
-        for change in listener stamp state; do
+        for change in listener stamp state stop; do
           echo "$line" > "$LIVEF"; echo stopped > "$STATEF"
           echo "$old $(stat -c '%i:%s:%Y:%Z' "$LIVEF") $line" > "$LIVEF.legacy-boot"
+          [ "$change" != stop ] || rm "$STOPF"
           must_not cmd_start; must grep -qx "scan $change" "$D/trace"
           must test -f "$STOPF"; must_not db_exists "$SUPF"; must_not db_exists "$PIDF"
           must test "$(cat "$DBF")" = original; must test "$(cat "$LIVEF")" = "$line"
         done
+        must_not grep -q '^signal' "$D/trace"
+        ''')
+
+    def test_stop_during_preflight_or_supervisor_admission_is_preserved(self):
+        self.shell(r'''
+        start_detached() { nope detach; }; mkdirs() { :; }
+        echo keep > "$FORCEL"
+        preflight() { echo new > "$D/request"; must mv -f "$D/request" "$STOPF"; }
+        for initial in absent present; do
+          must rm -f "$STOPF"; [ "$initial" = absent ] || echo old > "$STOPF"
+          must_not cmd_start; must test "$(cat "$STOPF")" = new
+          must test "$(cat "$FORCEL")" = keep
+          must_not test -e "$D/held-core"; must_not test -e "$D/held-lifecycle"
+        done
+        must rm "$STOPF"; writers_quiet() { : > "$STOPF"; }
+        must_not admit_supervisor; must test "$_quiet_reason" = stop_requested
+        must test -f "$STOPF"; must_not db_exists "$SUPF"; must_not test -e "$D/held-core"
         must_not grep -q '^signal' "$D/trace"
         ''')
 
