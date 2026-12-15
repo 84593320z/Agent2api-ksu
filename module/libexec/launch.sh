@@ -51,6 +51,17 @@ mkd() {
 }
 log() { echo "[launch] $*"; }
 
+# proc files normally have stat size zero. Read the whole table, validate its
+# records, and distinguish zero matches from an unreadable/empty table.
+probe_mount_count() {  # mountinfo, root, private|self|init
+  LC_ALL=C awk -v r="$2" -v ns="$3" '
+    $1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/ || $3 !~ /^[0-9]+:[0-9]+$/ || NF < 10 || $(NF-3) != "-" { bad=1; next }
+    $5=="/" { root=1 }
+    ns=="private" { for (i=7; i<NF-3; i++) if ($i ~ /^(shared|master|propagate_from):/) n++; next }
+    $5 == r || index($5,r "/") == 1 || (ns=="init" && $(NF-1)=="a2a-root") { n++ }
+    END { if (!NR || bad || (!root && (ns=="private" || (ns=="init" && !n)))) exit 1; print n+0 }' "$1" 2>/dev/null
+}
+
 SAFE=0
 PROBE=${A2A_PROBE:-0}
 
@@ -82,16 +93,14 @@ case "$R" in /data/adb/agent2api/run/?*) ;; *) legacy "隔离根路径异常：$
 # ── 安全闸 1：必须已身处新的挂载命名空间 ─────────────────────────────────────────
 ME=$(readlink /proc/self/ns/mnt 2>/dev/null)
 INIT=$(readlink /proc/1/ns/mnt 2>/dev/null)
-if [ -z "$ME" ] || [ "$ME" = "$A2A_PARENT_NS" ] || [ "$ME" = "$INIT" ]; then
-  legacy "未进入独立挂载命名空间"
+if [ -z "$ME" ] || [ -z "$INIT" ] || [ -z "$A2A_PARENT_NS" ] || [ "$ME" = "$A2A_PARENT_NS" ] || [ "$ME" = "$INIT" ]; then
+  legacy "未能确认已进入独立挂载命名空间"
 fi
 
 # ── 安全闸 2：挂载传播必须是 private（busybox unshare 默认就会改，这里再做一次并核对）──
 bb mount --make-rprivate / 2>/dev/null
-[ -r /proc/self/mountinfo ] || legacy "读不到 /proc/self/mountinfo，无法确认挂载不会外泄"
-if grep -q ' shared:' /proc/self/mountinfo; then
-  legacy "挂载传播没能改成 private（为免影响系统，不做任何挂载）"
-fi
+_prop=$(probe_mount_count /proc/self/mountinfo / private) || legacy "无法核实 /proc/self/mountinfo，不搭建隔离根"
+[ "$_prop" = 0 ] || legacy "挂载传播没能改成 private（为免影响系统，不搭建隔离根）"
 SAFE=1
 
 # ── 最小根：tmpfs ──────────────────────────────────────────────────────────────
@@ -151,40 +160,56 @@ if [ $? -ne 0 ] || printf '%s' "$_out" | grep -q 'not found'; then
 fi
 bb chroot "$R" "$A2A_BB" true 2>/dev/null || legacy "隔离根里执行不了 busybox"
 
-if [ "$PROBE" = 1 ]; then
-  for p in "$A2A_HOME"/plugins/*/*/*.wasm; do
-    case "$p" in */current/*) continue ;; esac
-    [ -f "$p" ] || continue
-    if [ -s "$p" ]; then
-      echo "PROBE_PLUGIN_OK ${p#$A2A_HOME/plugins/} (wasm)"
-    else
-      echo "PROBE_PLUGIN_FAIL ${p#$A2A_HOME/plugins/} (empty)"
+probe_plugins() {
+  local _p _name _out _why _rc=0 _any=0
+  for _p in "$A2A_HOME"/plugins/*/*/*.wasm "$A2A_HOME"/plugins/*/*/bin/* "$A2A_HOME"/runtimes/bun/*/*/bun; do
+    case "$_p" in "$A2A_HOME"/plugins/*/current/*) continue ;; esac
+    [ -f "$_p" ] || [ -L "$_p" ] || continue
+    _any=1; _name=${_p#"$A2A_HOME"/}; _name=${_name#plugins/}
+    # File names are data, not additional lines of the probe protocol.
+    _name=$(printf '%s' "$_name" | tr '\r\n' '??')
+    case "$_p" in
+      "$A2A_HOME"/plugins/*/*/bin/*)
+        if [ -f "$_p" ] && [ ! -x "$_p" ]; then printf 'PROBE_PLUGIN_SKIP %s (不是可执行文件)\n' "$_name"; continue; fi ;;
+      *.wasm)
+        if [ -f "$_p" ] && [ -r "$_p" ] && [ -s "$_p" ]; then printf 'PROBE_PLUGIN_SKIP %s (WASM 文件非空，未验证运行时加载)\n' "$_name"
+        else printf 'PROBE_PLUGIN_FAIL %s (WASM 文件缺失、不可读或为空)\n' "$_name"; _rc=1; fi
+        continue ;;
+    esac
+    if [ ! -f "$_p" ] || [ ! -r "$_p" ] || [ ! -s "$_p" ] || [ ! -x "$_p" ]; then _why='文件缺失、为空、不可读或不可执行'
+    elif _out=$(bb chroot "$R" /lib/ld-linux-aarch64.so.1 --list "$_p" 2>&1); then
+      case "$_out" in
+        *'not found'*) _why='缺少依赖' ;;
+        *[![:space:]]*) printf 'PROBE_PLUGIN_OK %s\n' "$_name"; continue ;;
+        *) printf 'PROBE_PLUGIN_UNKNOWN %s (加载器没有返回依赖信息)\n' "$_name"; _rc=1; continue ;;
+      esac
+    else _why="加载器退出码 $?"
     fi
+    printf 'PROBE_PLUGIN_FAIL %s (%s)\n' "$_name" "$_why"; _rc=1
   done
-  for p in "$A2A_HOME"/plugins/*/*/bin/*; do
-    case "$p" in */current/*) continue ;; esac
-    [ -f "$p" ] && [ -x "$p" ] || continue
-    if bb chroot "$R" /lib/ld-linux-aarch64.so.1 --list "$p" 2>&1 | grep -q 'not found'; then
-      echo "PROBE_PLUGIN_FAIL ${p#$A2A_HOME/plugins/}"
-    else
-      echo "PROBE_PLUGIN_OK ${p#$A2A_HOME/plugins/}"
-    fi
-  done
-  for rt in "$A2A_HOME"/runtimes/bun/*/*/bun; do
-    [ -f "$rt" ] && [ -x "$rt" ] || continue
-    if bb chroot "$R" /lib/ld-linux-aarch64.so.1 --list "$rt" 2>&1 | grep -q 'not found'; then
-      echo "PROBE_PLUGIN_FAIL runtimes/${rt#$A2A_HOME/runtimes/}"
-    else
-      echo "PROBE_PLUGIN_OK runtimes/${rt#$A2A_HOME/runtimes/}"
-    fi
-  done
+  [ "$_any" = 1 ] || echo 'PROBE_PLUGIN_SKIP 未找到可检查的插件或 bun 运行时'
+  return "$_rc"
+}
+
+probe_diagnostics() {  # core loader output, self mountinfo, init mountinfo
+  local _rc=0 _n
+  case "$1" in *[![:space:]]*) echo PROBE_CORE_OK ;; *) echo PROBE_CORE_UNKNOWN; _rc=1 ;; esac
+  probe_plugins || _rc=1
   if bb --list 2>/dev/null | grep -qx nslookup; then
-    if bb chroot "$R" "$A2A_BB" nslookup api.github.com > /dev/null 2>&1; then echo PROBE_DNS_OK; else echo PROBE_DNS_FAIL; fi
-  fi
-  echo "PROBE_MOUNTS $(grep -c " $R" /proc/self/mountinfo)"
-  if grep -q 'a2a-root' /proc/1/mountinfo 2>/dev/null; then echo PROBE_LEAK; else echo PROBE_NOLEAK; fi
-  echo PROBE_OK
-  exit 0
+    if bb chroot "$R" "$A2A_BB" nslookup api.github.com >/dev/null 2>&1; then echo PROBE_DNS_OK; else echo PROBE_DNS_FAIL; fi
+  else echo PROBE_DNS_SKIP; fi
+  if _n=$(probe_mount_count "$2" "$R" self) && [ "$_n" -gt 0 ]; then echo "PROBE_MOUNTS $_n"
+  else echo PROBE_MOUNTS_UNKNOWN; _rc=1; fi
+  if ! _n=$(probe_mount_count "$3" "$R" init); then echo PROBE_LEAK_UNKNOWN; _rc=1
+  elif [ "$_n" -gt 0 ]; then echo PROBE_LEAK; _rc=1
+  else echo PROBE_NOLEAK; fi
+  [ "$_rc" = 0 ] && echo PROBE_OK
+  return "$_rc"
+}
+
+if [ "$PROBE" = 1 ]; then
+  probe_diagnostics "$_out" /proc/self/mountinfo /proc/1/mountinfo
+  exit $?
 fi
 
 # ── 进入隔离根，直接 exec 官方内核 ─────────────────────────────────────────────

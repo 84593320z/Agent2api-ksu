@@ -1,17 +1,28 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title data-i18n="Agent2API · 登录">Agent2API · 登录</title>
   <script>
+    // 与主面板一致的防闪烁主题与缩放引导：桌面端默认跟随系统，网页端保持深色默认。
     (function () {
-      var mode = 'system';
-      try { mode = localStorage.getItem('workbuddy-desktop-theme') || 'system'; } catch (e) {}
+      var isDesktop = !!(window.workbuddyDesktop && window.workbuddyDesktop.platform && window.workbuddyDesktop.platform !== 'web');
+      var mode = isDesktop ? 'system' : 'dark';
+      try {
+        var saved = localStorage.getItem('workbuddy-desktop-theme');
+        if (saved === 'light' || saved === 'dark' || saved === 'system') mode = saved;
+      } catch (e) {}
       document.documentElement.dataset.theme = mode;
       var dark = mode === 'dark'
         || (mode === 'system' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
       document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
+      try {
+        var zoom = Number(localStorage.getItem('workbuddy-desktop-zoom'));
+        if (isFinite(zoom) && zoom >= 80 && zoom <= 130 && window.workbuddyDesktop && window.workbuddyDesktop.setZoom) {
+          window.workbuddyDesktop.setZoom(zoom / 100);
+        }
+      } catch (e) {}
     })();
   </script>
   <script>
@@ -40,12 +51,15 @@
       }
       document.documentElement.lang = locale;
       if (locale === 'zh-Hans') return; // 简体无词典：查不到即显示简体原文
-      // 登录页只用到 login（标题 / 卡片文案 / 验证状态）与 accounts（「账号」）
-      // 两个域。标记告诉 i18n.js「词典已注入」，否则它会按 manifest 把主面板
-      // 二十多份词典（约 700 KB）再拉一遍 —— 登录页的首屏就白等一截。
+      // 桌面壳内（本地资源零网络耗时）直接加载合并词典，覆盖标题栏与远端登录文案；
+      // 网页端仅加载 login 与 accounts 两个分域词典，避免首屏拉取整份主面板词典。
       window.__WB_I18N_INJECTED = true;
-      document.write('<script src="i18n/' + locale + '/login.js"><\/script>');
-      document.write('<script src="i18n/' + locale + '/accounts.js"><\/script>');
+      if (window.workbuddyDesktop && window.workbuddyDesktop.platform && window.workbuddyDesktop.platform !== 'web') {
+        document.write('<script src="i18n/combined/' + locale + '.js"><\/script>');
+      } else {
+        document.write('<script src="i18n/' + locale + '/login.js"><\/script>');
+        document.write('<script src="i18n/' + locale + '/accounts.js"><\/script>');
+      }
     })();
   </script>
   <!-- 组件库产物（ui-kit + Tailwind，由 ui-islands 构建）：与主面板同一份。
@@ -63,9 +77,7 @@
       box-sizing: border-box;
       min-height: 100vh;
       display: flex;
-      align-items: center;
-      justify-content: center;
-      padding: 24px;
+      flex-direction: column;
       font: 14px/1.6 var(--ui-font-sans, system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif);
       color: var(--ui-foreground);
       /* 顶部主色光晕 + 页面底色：原独立页那层深蓝渐变的等价物，取值改走令牌 */
@@ -73,10 +85,23 @@
         color-mix(in srgb, var(--ui-primary) 26%, var(--ui-background)) 0%,
         var(--ui-background) 55%);
     }
-    /* 挂载点自身不生成盒子：卡片直接作为 body 的 flex 子项参与居中（与主面板的 .island
-       同一手法）—— 中间多一层 div 的话，卡片的 min(400px,100%) 会按那一层的收缩宽度
-       计算，窄窗口下就偏了 */
-    #login-app { display: contents; }
+    body.has-titlebar {
+      height: 100vh;
+      overflow: hidden;
+    }
+    /* 登录内容区占满标题栏下方的剩余高度并水平垂直居中；flex-direction: column 下
+       width: 100% 保证卡片的 min(400px,100%) 始终以视口宽度为基准而不收缩偏移 */
+    #login-app {
+      flex: 1 1 auto;
+      width: 100%;
+      min-height: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      box-sizing: border-box;
+      overflow-y: auto;
+    }
     panel-captcha { display: flex; justify-content: center; }
     #submit { margin-top: 20px; }
   </style>
@@ -100,6 +125,8 @@
   <script>
     (function () {
       'use strict';
+      // 桌面远端模式由 React 登录岛（RemoteLoginPage）完整接管，不走下面的本机/网页内联脚本。
+      if (window.workbuddyDesktop && window.workbuddyDesktop.target) return;
       var $ = function (id) { return document.getElementById(id); };
       var tip = $('mode-tip');
       var errorEl = $('error');
@@ -150,39 +177,77 @@
           if (!state || !Number.isInteger(state.port) || state.port < 1 || state.port > 65535) throw new Error('gateway');
           return 'http://127.0.0.1:' + state.port;
         }) : Promise.resolve('');
+      function emitNetStatus(ok, reason) {
+        try {
+          window.dispatchEvent(new CustomEvent('wb:network-status', {
+            detail: { ok: ok === true, reason: reason || '' },
+          }));
+        } catch (e) {}
+      }
       function panelFetch(path, options) {
-        return gatewayReady.then(function (base) { return fetch(base + path, options); });
+        return gatewayReady.then(function (base) {
+          return fetch(base + path, options).then(function (resp) {
+            if (resp.status === 502 || resp.status === 503 || resp.status === 504) {
+              return resp.clone().text().then(function (txt) {
+                var isJson = false;
+                try { JSON.parse(txt); isJson = true; } catch (e) {}
+                emitNetStatus(isJson, isJson ? '' : 'HTTP ' + resp.status);
+                return resp;
+              });
+            }
+            emitNetStatus(true);
+            return resp;
+          }, function (err) {
+            if (!options || !options.signal || !options.signal.aborted) {
+              emitNetStatus(false, err && err.message ? err.message : '');
+            }
+            throw err;
+          });
+        }, function (err) {
+          emitNetStatus(false, err && err.message ? err.message : '');
+          throw err;
+        });
       }
 
-      // 宿主中转可能剥离 Set-Cookie/Cookie。协议与 pinned server 一致：
-      // 第一次只返回 data.token；第二次以 expect 参数比对该 cookie 并返回
-      // data.roundtrip。只有明确的 boolean true 才允许纯 cookie 登录；任何
-      // 缺字段、非成功 HTTP 响应或 JSON 错误都安全回退到请求体令牌模式。
+      // fnOS docker 管理页这类宿主中转入口会把 Set-Cookie/Cookie 掐掉。
+      // 服务端种**两枚**探针 cookie（`/api/panel/cookie-probe` 连打
+      // 两发，第二发两枚都读得回 = roundtrip:true）。探测通过 → 纯 cookie
+      // 会话：登录请求不带任何标记，响应体没有令牌（与直连旧行为一致，
+      // JS 读不到任何令牌）；失败 → 登录请求带 x-panel-auth-mode: body，
+      // 令牌才进响应体，存 localStorage 走头部回退。探测测的是本环境的
+      // 真实传输，不猜代理行为 —— 哪天中转把 cookie 修好了会自动回归。
+      // 为什么必须是**两枚**：登录响应下发两条 Set-Cookie（access + refresh），
+      // 探针要和它同形才预测得了。单枚探针在那台中转上是**通过**的（值比对
+      // 对得上），登录却弹回 —— 它把两条拼成一条逗号分隔的，`Path=/` 因此
+      // 降级成一个名叫 `path` 的 cookie（回带名单里 path|domain|max-age|
+      // expires|session|version 那几项就是碎片），新会话没按 `/` 存进罐子。
       var headerMode = !!desktop;
+      // 探针改**值比对**：cookie 按主机算、不分端口 —— 从 fnOS（:5666）中转
+      // 进来时，浏览器会把直连 :3065 时存下的**旧探针**一起带上；只判「有没
+      // 有」会被它骗成「通道完好」（实测弹回登录页）。所以第一发记住服务端
+      // 刚发的值，第二发用 ?expect= / ?expect-b= 让服务端比对 —— 旧探针的值
+      // 对不上才算不通。两发都用 POST：与登录同动词，防中转按方法区别对待 Set-Cookie。
       var probeDone = desktop
         ? Promise.resolve()
         : panelFetch('/api/panel/cookie-probe?step=1', { method: 'POST', cache: 'no-store' })
-        .then(function (resp) {
-          if (!resp || !resp.ok) throw new Error('cookie probe');
-          return resp.json();
-        })
+        .then(function (resp) { return resp.json(); })
         .then(function (payload) {
           var data = payload && payload.data;
           var issued = data && data.token;
-          if (typeof issued !== 'string' || !issued) throw new Error('cookie probe token');
+          var issuedB = data && data.tokenB;
+          // 少一枚就按不通处理：服务端只发两枚，缺一枚说明响应被动过（或页面
+          // 是旧版缓存），这种环境下不敢把会话全押在 cookie 上
+          if (!issued || !issuedB) return { roundtrip: false };
           return panelFetch('/api/panel/cookie-probe?step=2'
-            + '&expect=' + encodeURIComponent(issued),
-            { method: 'POST', cache: 'no-store' }).then(function (resp) {
-              if (!resp || !resp.ok) throw new Error('cookie probe');
-              return resp.json();
-            });
+            + '&expect=' + encodeURIComponent(issued)
+            + '&expect-b=' + encodeURIComponent(issuedB),
+            { method: 'POST', cache: 'no-store' }).then(function (resp) { return resp.json(); });
         })
         .then(function (payload) {
           var data = payload && payload.data;
-          if (!data || typeof data.roundtrip !== 'boolean') throw new Error('cookie probe result');
-          headerMode = data.roundtrip !== true;
+          headerMode = !!(data && !data.roundtrip);
         })
-        .catch(function () { headerMode = true; }); // 不确定时选择有请求体令牌的可用路径
+        .catch(function () { headerMode = true; }); // 探测都发不出去：按中转处理，保登录可用
 
       // 已登录（access 会话有效）→ 直接进面板；401 → 留在本页。
       // 手里存有令牌就带上：中转环境 cookie 缺席，服务端靠这个头认会话。
@@ -264,10 +329,10 @@
             } else {
               var msg = res.payload && res.payload.error;
               if (msg && typeof msg === 'object') msg = msg.message;
-              errorEl.textContent = msg || t('第三方登录票据校验失败，请重试');
+              errorEl.textContent = msg || '第三方登录票据校验失败，请重试';
             }
           }).catch(function () {
-            errorEl.textContent = t('无法连接网关完成登录验证');
+            errorEl.textContent = '无法连接网关完成登录验证';
           });
           return;
         }
@@ -307,45 +372,53 @@
       });
 
       var statusKnown = false;
-      var statusReady = Promise.all([
-        panelFetch('/api/panel/status', { cache: 'no-store' }).then(function (response) {
-          if (!response.ok) throw new Error('status');
-          return response.json();
-        }),
-        gatewayReady,
-      ]).then(function (result) {
-        var data = result[0] && result[0].data;
-        if (!data || typeof data.registered !== 'boolean') throw new Error('status');
-        isSetup = !data.registered;
-        tip.textContent = isSetup
-          ? t('首次使用：创建一个管理员账号，用于登录此面板')
-          : t('请输入管理员账号与密码');
-        button.textContent = isSetup ? t('创建账号并进入面板') : t('登录');
-        if (isSetup) $('password').placeholder = t('设置密码（至少 8 位）');
-        captchaRequired = data.captchaEnabled !== false;
-        widget.style.display = captchaRequired ? '' : 'none';
-        if (data.captchaError) {
-          errorEl.textContent = data.captchaError;
+      function loadPanelStatus() {
+        return Promise.all([
+          panelFetch('/api/panel/status', { cache: 'no-store' }).then(function (response) {
+            if (!response.ok) throw new Error('status');
+            return response.json();
+          }),
+          gatewayReady,
+        ]).then(function (result) {
+          var data = result[0] && result[0].data;
+          if (!data || typeof data.registered !== 'boolean') throw new Error('status');
+          isSetup = !data.registered;
+          tip.textContent = isSetup
+            ? '首次使用：创建一个管理员账号，用于登录此面板'
+            : '请输入管理员账号与密码';
+          button.textContent = isSetup ? '创建账号并进入面板' : '登录';
+          if (isSetup) $('password').placeholder = '设置密码（至少 8 位）';
+          captchaRequired = data.captchaEnabled !== false;
+          widget.style.display = captchaRequired ? '' : 'none';
+          if (data.captchaError) {
+            errorEl.textContent = data.captchaError;
+            widget.setState('error');
+            return;
+          }
+          if (data.captchaProvider && data.captchaProvider !== 'altcha' && data.captchaProvider !== 'turnstile') throw new Error('provider');
+          widget.configure({
+            captchaEnabled: captchaRequired,
+            captchaProvider: data.captchaProvider || 'altcha',
+            turnstileSiteKey: data.turnstileSiteKey,
+            gatewayBase: result[1],
+          });
+          var oauth = data.oauth || {};
+          if (!isSetup && oauthSection && (oauth.google || oauth.github)) {
+            oauthSection.style.display = '';
+            if (oauthGoogleBtn) oauthGoogleBtn.style.display = oauth.google ? '' : 'none';
+            if (oauthGithubBtn) oauthGithubBtn.style.display = oauth.github ? '' : 'none';
+          }
+          statusKnown = true;
+        }).catch(function () {
+          tip.textContent = t('无法读取登录验证设置，请刷新页面重试');
           widget.setState('error');
-          return;
-        }
-        if (data.captchaProvider && data.captchaProvider !== 'altcha' && data.captchaProvider !== 'turnstile') throw new Error('provider');
-        widget.configure({
-          captchaEnabled: captchaRequired,
-          captchaProvider: data.captchaProvider || 'altcha',
-          turnstileSiteKey: data.turnstileSiteKey,
-          gatewayBase: result[1],
         });
-        var oauth = data.oauth || {};
-        if (!isSetup && oauthSection && (oauth.google || oauth.github)) {
-          oauthSection.style.display = '';
-          if (oauthGoogleBtn) oauthGoogleBtn.style.display = oauth.google ? '' : 'none';
-          if (oauthGithubBtn) oauthGithubBtn.style.display = oauth.github ? '' : 'none';
+      }
+      var statusReady = loadPanelStatus();
+      window.addEventListener('wb:backend-reconnected', function () {
+        if (!statusKnown) {
+          statusReady = loadPanelStatus();
         }
-        statusKnown = true;
-      }).catch(function () {
-        tip.textContent = t('无法读取登录验证设置，请刷新页面重试');
-        widget.setState('error');
       });
 
       async function doSubmit(username, password) {
@@ -380,7 +453,7 @@
             var data = result.payload && result.payload.data;
             var hasTokens = data && typeof data.accessToken === 'string' && data.accessToken
               && typeof data.refreshToken === 'string' && data.refreshToken;
-            if (headerMode && hasTokens) {
+            if (hasTokens) {
               storePanelTokens(data.accessToken, data.refreshToken, data.expiresIn);
               // 桌面形态：令牌同时交给壳（加密落盘），之后每个管理请求由壳自动
               // 带上 —— 浏览器 localStorage 在 tauri:// 下也读得到，但壳重启后
@@ -410,12 +483,12 @@
           // 后端的错误信封是 {success:false, error:"账号或密码不正确"}，error
           // 是字符串；也兼容 {message:"…"} 形态的对象
           if (detail && typeof detail === 'object') detail = detail.message;
-          errorEl.textContent = detail || t('请求失败，请重试');
+          errorEl.textContent = detail || '请求失败，请重试';
           button.disabled = false;
           captchaPayload = null; // payload 是一次性的：失败后重新验证
           if (captchaRequired) widget.reset();
         }).catch(function () {
-          errorEl.textContent = t('无法连接网关');
+          errorEl.textContent = '无法连接网关';
           button.disabled = false;
           captchaPayload = null;
           if (captchaRequired) widget.reset();
@@ -451,7 +524,7 @@
           if (!res.ok || !res.payload || !res.payload.data || !res.payload.data.authorizeUrl) {
             var msg = res.payload && res.payload.error;
             if (msg && typeof msg === 'object') msg = msg.message;
-            throw new Error(msg || t('无法发起第三方登录'));
+            throw new Error(msg || '无法发起第三方登录');
           }
           currentState = res.payload.data.state;
           var authUrl = res.payload.data.authorizeUrl;
@@ -467,7 +540,7 @@
               oauthBusy = false;
               if (oauthGoogleBtn) oauthGoogleBtn.disabled = false;
               if (oauthGithubBtn) oauthGithubBtn.disabled = false;
-              errorEl.textContent = t('第三方登录超时，请重试');
+              errorEl.textContent = '第三方登录超时，请重试';
               return;
             }
             panelFetch('/api/panel/oauth/poll?state=' + encodeURIComponent(currentState), { cache: 'no-store' })
@@ -490,14 +563,14 @@
                       oauthBusy = false;
                       if (oauthGoogleBtn) oauthGoogleBtn.disabled = false;
                       if (oauthGithubBtn) oauthGithubBtn.disabled = false;
-                      errorEl.textContent = t('换取登录会话失败，请重试');
+                      errorEl.textContent = '换取登录会话失败，请重试';
                     }
                   });
                 } else {
                   oauthBusy = false;
                   if (oauthGoogleBtn) oauthGoogleBtn.disabled = false;
                   if (oauthGithubBtn) oauthGithubBtn.disabled = false;
-                  errorEl.textContent = (data && data.error) || t('第三方登录失败');
+                  errorEl.textContent = (data && data.error) || '第三方登录失败';
                 }
               }).catch(function () {});
           }, 1200);
@@ -505,7 +578,7 @@
           oauthBusy = false;
           if (oauthGoogleBtn) oauthGoogleBtn.disabled = false;
           if (oauthGithubBtn) oauthGithubBtn.disabled = false;
-          errorEl.textContent = (err && err.message) || t('无法发起第三方登录');
+          errorEl.textContent = (err && err.message) || '无法发起第三方登录';
         });
       }
 
@@ -518,7 +591,7 @@
         var username = $('username').value.trim();
         var password = $('password').value;
         if (!username || !password) {
-          errorEl.textContent = t('请填写账号与密码');
+          errorEl.textContent = '请填写账号与密码';
           return;
         }
         if (captchaRequired && !captchaPayload) {

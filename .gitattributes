@@ -1,0 +1,6 @@
+# Android scripts and metadata must have the same bytes on Windows and Linux.
+* text=auto eol=lf
+# The payload seal covers the exact bytes, including vendor assets.
+module/core/** -text
+module/core/agent2api-server binary
+module/runtime/** binary

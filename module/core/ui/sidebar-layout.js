@@ -124,6 +124,8 @@
    * 时会作为「新菜单」补进默认位置。不需要额外迁移。
    */
   const dynamicMenus = new Map();
+  // 首份清单之前，只保留布局里的插件键，不把它们当作可见菜单。
+  let dynamicMenusReady = false;
 
   /** 插件页面的菜单键前缀（与内置页不会撞） */
   const PLUGIN_PREFIX = 'plugin:';
@@ -143,8 +145,9 @@
    * （每轮轮询都重画会让用户正在拖动的项闪烁）。
    */
   function setDynamicMenus(pages) {
+    if (!Array.isArray(pages)) return false;
     const next = new Map();
-    for (const page of Array.isArray(pages) ? pages : []) {
+    for (const page of pages) {
       if (!page || typeof page.key !== 'string' || !page.key) continue;
       if (!isPluginKey(page.key)) continue;
       next.set(page.key, {
@@ -159,6 +162,7 @@
         plugin: true,
       });
     }
+    dynamicMenusReady = true; // 明确的空数组也是一份清单
     // 集合是否变化：键集合相同且 label / url / 归属组都一致才算没变
     let changed = next.size !== dynamicMenus.size;
     if (!changed) {
@@ -265,7 +269,7 @@
    * 补回默认位置（见 `normalizeLayout` 的补位逻辑）。
    */
   const isMenuKey = value => typeof value === 'string'
-    && (MENU_BY_KEY.has(value) || dynamicMenus.has(value));
+    && (MENU_BY_KEY.has(value) || dynamicMenus.has(value) || (!dynamicMenusReady && isPluginKey(value)));
   const isFixedMenu = key => MENU_BY_KEY.get(key)?.fixed === true;
   /** 菜单项（内置或插件页；都没有 = undefined） */
   const menuOf = key => MENU_BY_KEY.get(key) || dynamicMenus.get(key);
@@ -371,6 +375,23 @@
     return { groups, hidden };
   }
 
+  // 缓存不可读写时，设置页与远端同步仍须给渲染层提供同一份布局。
+  let memoryLayout = null;
+  let memoryOnly = false;
+  function cachedLayoutText() {
+    if (!memoryOnly) {
+      try { memoryLayout = localStorage.getItem(STORAGE_KEY); } catch { memoryOnly = true; }
+    }
+    return memoryLayout;
+  }
+
+  function cacheLayoutText(text) {
+    memoryLayout = text;
+    if (!memoryOnly) {
+      try { localStorage.setItem(STORAGE_KEY, text); } catch { memoryOnly = true; }
+    }
+  }
+
   /**
    * 读**缓存**里的布局；任何异常（无缓存 / 坏 JSON）都退回默认布局。
    *
@@ -392,7 +413,7 @@
    */
   function readLayout() {
     try {
-      const text = localStorage.getItem(STORAGE_KEY);
+      const text = cachedLayoutText();
       if (!text) return normalizeLayout(defaultLayout());
       return normalizeLayout(JSON.parse(text));
     } catch {
@@ -412,11 +433,7 @@
    */
   function writeLayout(layout) {
     const normalized = normalizeLayout(layout);
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(normalized));
-    } catch {
-      /* 存不下只影响下次启动，不影响本次会话 */
-    }
+    cacheLayoutText(JSON.stringify(normalized));
     pushToServer(normalized);
   }
 
@@ -482,29 +499,20 @@
     const raw = remote && typeof remote === 'object' ? remote.layout : undefined;
 
     // 库里没存过：把本机缓存上行（老用户迁移），之后以库为准
-    if (!raw || typeof raw !== 'object') {
+    if (raw === null) {
       pushToServer(readLayout());
       return false;
     }
+    if (!raw || typeof raw !== 'object' || !Array.isArray(raw.groups)) return false;
 
     const incoming = normalizeLayout(raw);
     const incomingText = JSON.stringify(incoming);
-    let cachedText = null;
-    try {
-      cachedText = localStorage.getItem(STORAGE_KEY);
-    } catch {
-      cachedText = null;
-    }
     // 比较的是「规整后的文本」而不是原始文本：库里那份可能来自旧版本
     // （缺新菜单），规整会补位 —— 那种情况下缓存也该跟着更新，否则
     // 每次启动都要重算一遍补位。
-    if (cachedText === incomingText) return false;
+    if (cachedLayoutText() === incomingText) return false;
 
-    try {
-      localStorage.setItem(STORAGE_KEY, incomingText);
-    } catch {
-      /* 写不进缓存也仍然派事件：本次会话按库里的那份渲染 */
-    }
+    cacheLayoutText(incomingText);
     window.dispatchEvent(new CustomEvent('wb:sidebar-layout'));
     return true;
   }
@@ -527,7 +535,7 @@
 
   /** 组内可见（未被单独隐藏）的菜单数 */
   function visibleCount(group, hidden) {
-    return group.items.filter(key => hidden.indexOf(key) < 0).length;
+    return group.items.filter(key => menuOf(key) && hidden.indexOf(key) < 0).length;
   }
 
   /* ─── 变更（全部返回新对象，不改入参；无变化返回 null）────────── */
