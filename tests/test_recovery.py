@@ -15,6 +15,8 @@ import subprocess
 import tempfile
 import unittest
 
+from fixture_shell import fixture_shell
+
 ROOT = Path(__file__).resolve().parents[1]
 CTL = (ROOT / 'module/agent2api-ctl').read_text()
 DEFS = CTL[CTL.index('\nmkd() {'):CTL.index('\ncase "$1" in\n  start)')]
@@ -137,7 +139,7 @@ class Recovery(unittest.TestCase):
         prepare = {'offline': ':', 'supervisor': 'admit_supervisor', 'gateway': 'fixture_gateway'}[processes]
         # A fixture setup error must not satisfy a test expecting a refusal (rc 1).
         script = f'. "$LIBRARY" && fixture_procfs || exit 90\n{prepare} || exit 91\n{code}'
-        res = subprocess.run(['sh', '-c', script], cwd=self.p, env=env, text=True, capture_output=True, timeout=45)
+        res = subprocess.run([*fixture_shell(env), '-c', script], cwd=self.p, env=env, text=True, capture_output=True, timeout=45)
         self.assertFalse((self.p / 'unexpected').exists(), 'Unexpected signal or HTTP request')
         if res.returncode != rc:
             log = self.p / 'data/log'
@@ -189,6 +191,133 @@ class Recovery(unittest.TestCase):
         self.assertEqual(family(self.home), live)
         self.sh('backup_db_for "$Z" && db_backup_valid "$Z"')
         self.assertEqual(family(self.nxt), live)
+
+    def prepare_upgrade(self, live, *, pending=True):
+        put(self.home, live)
+        self.sh('install_core_dir "$FIX/1" "$ACTIVE" && core_dir_valid "$ACTIVE" "$A" && db_backup_preflight')
+        if pending:
+            self.stage.parent.mkdir()
+            shutil.copytree(self.p / '2', self.stage)
+            self.sh('atomic_record "$PENDF" "$STAGE/core"')
+
+    def test_hot_update_rechecks_wal_after_shutdown_before_replacing_active(self):
+        live = self.database()
+        self.prepare_upgrade(live)
+        live[NAMES[1]] = bytes(1024 * 1024)
+        put(self.home, live)
+        self.sh('A2A_DB_BACKUP_MAX_MB=1; finish_pending_transaction', rc=1)
+        self.sh('core_dir_valid "$ACTIVE" "$A" && core_dir_valid "$ACTIVE.old" "$Z" && db_file "$PENDF" && ! db_exists "$DBB.next"')
+        self.assertEqual(family(self.home), live)
+        self.sh('finish_pending_transaction && ! pending_transaction_present && core_dir_valid "$ACTIVE" "$Z" && '
+                'core_dir_valid "$ACTIVE.old" "$A" && db_backup_valid "$Z" && [ "$(db_text "$DBB.next/.base")" = "$A" ]')
+        self.assertEqual(family(self.nxt), live)
+
+    def test_bundle_rechecks_actual_free_space_after_copy_and_preserves_prior(self):
+        live = self.database()
+        self.prepare_upgrade(live, pending=False)
+        self.sh(r'''
+            BUNDLED=$FIX/2
+            free_kb() { if [ -s "$ACTIVE.tmp.$$/.core-sha256" ]; then echo 204813; else echo 204817; fi; }
+            db_backup_preflight || exit 94
+            sync_core
+        ''', rc=1)
+        self.sh('core_dir_valid "$ACTIVE" "$A" && core_dir_valid "$ACTIVE.old" "$Z" && ! db_exists "$DBB.next"')
+        self.sh('BUNDLED=$FIX/2; sync_core && core_dir_valid "$ACTIVE" "$Z" && db_backup_valid "$Z"')
+        self.assertEqual((self.nxt / '.base').read_text().strip(), self.a)
+        self.assertEqual(family(self.nxt), live)
+
+    def test_pending_update_never_replaces_an_existing_verified_recovery_point(self):
+        saved, live = self.database(2), self.database(3)
+        self.snapshot(saved)
+        self.prepare_upgrade(live)
+        self.sh('db_copy_family() { exit 99; }; finish_pending_transaction && core_dir_valid "$ACTIVE" "$Z" && '
+                '! db_exists "$PENDF" && db_backup_valid "$Z"')
+        self.sh('launch_unverified "$Z" && guard_first_launch "$Z" && release_failed_launch "$Z" 2 1 && launch_unverified "$Z"')
+        self.sh('auto_rollback failed-retry', processes='supervisor', rc=1)
+        self.assertEqual(family(self.nxt), saved)
+        self.assertEqual(family(self.home), live)
+
+    def test_pending_update_reuses_identical_verified_point_without_veto(self):
+        live = self.database(2, 3)
+        self.snapshot(live)
+        self.prepare_upgrade(live)
+        self.sh('db_copy_family() { exit 99; }; finish_pending_transaction && core_dir_valid "$ACTIVE" "$Z" && '
+                '! launch_unverified "$Z" && ! pending_transaction_present && db_backup_valid "$Z"')
+        self.assertEqual(family(self.nxt), live)
+
+    def test_reused_image_without_proven_base_cannot_authorize_auto_restore(self):
+        live = self.database(2)
+        put(self.home, live)
+        self.sh('mkdir "$DBB.tmp" && db_copy_family "$DBB.tmp" "$Z" unknown && mv "$DBB.tmp" "$DBB.next"')
+        self.prepare_upgrade(live)
+        self.sh('guard_first_launch() { return 1; }; finish_pending_transaction', rc=1)
+        self.sh('core_dir_valid "$ACTIVE" "$A" && db_file "$PENDF" && finish_pending_transaction && '
+                'core_dir_valid "$ACTIVE" "$Z" && launch_unverified "$Z" && db_backup_valid "$Z"')
+        self.assertEqual(family(self.home), live)
+
+    def test_unpublished_upgrade_snapshot_is_not_reused_if_old_core_runs_again(self):
+        self.prepare_upgrade(self.database(2), pending=False)
+        self.sh('BUNDLED=$FIX/2; mv() { if [ "$1" = "$ACTIVE" ] && [ "$2" = "$ACTIVE.old" ]; then exit 73; fi; command mv "$@"; }; sync_core', rc=73)
+        self.sh('core_dir_valid "$ACTIVE" "$A" && ! db_exists "$DBB.next" && db_slot_valid "$DBB.tmp"')
+        later = self.database(7)
+        put(self.home, later)
+        self.sh('BUNDLED=$FIX/2; sync_core && db_backup_valid "$Z"')
+        self.assertEqual(family(self.nxt), later)
+
+    def test_upgrade_interruption_before_snapshot_publication_keeps_pending_on_retry(self):
+        live = self.database(3, 5)
+        self.prepare_upgrade(live)
+        self.sh('mv() { if [ "$1" = "$DBB.tmp" ] && [ "$2" = "$DBB.next" ]; then return 1; fi; command mv "$@"; }; finish_pending_transaction', rc=1)
+        self.sh('core_dir_valid "$ACTIVE" "$Z" && core_dir_valid "$ACTIVE.old" "$A" && db_file "$PENDF" && ! db_exists "$DBB.next"')
+        self.sh('finish_pending_transaction && db_backup_valid "$Z" && ! pending_transaction_present && '
+                '[ "$(db_text "$DBB.next/.base")" = "$A" ]')
+        self.assertEqual(family(self.nxt), live)
+
+    def test_unpromoted_candidate_uses_verified_good_even_without_previous(self):
+        (self.core / 'previous').rename(self.p / 'unused')
+        self.sh('rollback_target && [ "$_rb_dir:$_rb_version" = "$GOOD:1.0.0" ] && cmd_rollback')
+        self.checked_keep({})
+        self.sh('cmd_rollback', rc=1)
+        self.sh('BUNDLED=$FIX/2; ! rollback_target && sync_core && core_dir_valid "$ACTIVE" "$A" && [ "$(status_blocked)" = 2.0.0 ]')
+
+    def test_unpromoted_candidate_never_skips_good_for_older_previous(self):
+        self.sh('echo 0.7.0 > "$PREV/VERSION" && core_tree_sha "$PREV" > "$PREV/.core-sha256" && '
+                'core_dir_valid "$PREV" && rollback_target && [ "$_rb_version" = 1.0.0 ] && cmd_rollback')
+        self.checked_keep({})
+
+    def test_promoted_candidate_uses_previous_and_rejects_return_to_blocked_build(self):
+        self.sh('install_core_dir "$ACTIVE" "$GOOD" && rollback_target && [ "$_rb_dir" = "$PREV" ] && cmd_rollback')
+        self.checked_keep({})
+        self.sh('cmd_rollback', rc=1)
+        self.sh('! rollback_target && [ "$(status_blocked)" = 2.0.0 ] && core_dir_valid "$ACTIVE" "$A"')
+        self.sh('backup_db_for "$A" && snapshot_good "$A" "$GWREF" && core_dir_valid "$GOOD" "$A" && '
+                'core_dir_valid "$PREV" "$Z" && ! rollback_target', processes='gateway', http=200)
+        self.sh('cmd_rollback', rc=1)
+        self.sh('[ "$(status_blocked)" = 2.0.0 ] && core_dir_valid "$ACTIVE" "$A"')
+        self.checked_keep({})
+
+    def test_missing_predecessor_evidence_and_repeated_tree_are_not_rollbacks(self):
+        (self.core / 'active.old').rename(self.p / 'unwitnessed')
+        self.sh('cmd_rollback', rc=1)
+        self.assert_rollback_not_started({})
+        self.sh('install_core_dir "$ACTIVE" "$GOOD" && install_core_dir "$ACTIVE" "$PREV" && ! rollback_target')
+        self.sh('cmd_rollback', rc=1)
+        self.assert_rollback_not_started({})
+
+    def test_manual_copy_crash_reclaims_private_scratch_and_quarantines_legacy(self):
+        self.sh('cp() { command cp "$@" || exit 97; exit 74; }; cmd_rollback', rc=74)
+        self.assertTrue((self.stage.parent / 'x/agent2api-server').exists())
+        stranded = self.stage.parent / 'core.tmp.1234'
+        stranded.mkdir()
+        (stranded / 'unrecognised').write_bytes(b'preserve')
+        self.sh('cmd_rollback')
+        self.checked_keep({})
+        self.assertEqual((self.core / '.interrupted-core.tmp.1234/unrecognised').read_bytes(), b'preserve')
+
+    def test_invalid_legacy_scratch_or_restore_marker_stays_in_place(self):
+        self.sh('mkdir -p "$STAGE/core.tmp.notes" && ! clear_staging_area && db_dir "$STAGE/core.tmp.notes" && '
+                'mv "$STAGE/core.tmp.notes" "$STAGE/core.tmp.234" && touch "$STAGE/core.tmp.234/.db-restore-for" && '
+                '! clear_staging_area && db_file "$STAGE/core.tmp.234/.db-restore-for"')
 
     def test_same_release_selects_bundled_ui_only_for_the_exact_verified_binary(self):
         bundle = self.p / '2'
@@ -486,7 +615,8 @@ class Recovery(unittest.TestCase):
         put(self.home, new)
         self.queue()
         k = lambda members: [(len(v)+1023)//1024 for v in members.values()]
-        required = MARGIN + sum(k(saved)) + sum(k(new)) + max(k(saved))
+        # No return slot: include an immutable second copy of the incoming image.
+        required = MARGIN + 2 * sum(k(saved)) + sum(k(new)) + max(k(saved))
         self.sh('finish_pending_transaction', rc=1, space=required-1)
         self.assertFalse(self.txn.exists())
         self.assertEqual((self.active / 'VERSION').read_text().strip(), '2.0.0')
@@ -671,7 +801,10 @@ class Recovery(unittest.TestCase):
         saved, new = self.database(), self.database(8)
         self.snapshot(saved)
         put(self.home, new)
+        blocked = self.core / 'blocked'
+        blocked.write_text('9.1.1\n')
         self.sh('mv() { if [ "$3" = "$PENDDB" ]; then return 1; fi; command mv "$@"; }; cmd_rollback --with-db', rc=1)
+        self.assertEqual(blocked.read_text(), '9.1.1\n')
         self.assertFalse(self.pending.exists())
         self.assertTrue((self.run / 'pending-db.new').read_text().startswith('db2 intent stage '))
         self.assertFalse(self.txn.exists())
@@ -680,6 +813,19 @@ class Recovery(unittest.TestCase):
         self.assertEqual(family(self.home), new)
         self.sh('! pending_transaction_present && cmd_rollback --with-db')
         self.checked_restore(saved, new)
+        self.assertEqual(blocked.read_text(), '2.0.0\n')
+
+    def test_keep_publication_failure_preserves_block_then_replays_committed_intent(self):
+        blocked = self.core / 'blocked'
+        blocked.write_text('9.1.1\n')
+        self.sh('mv() { if [ "$3" = "$PENDF" ]; then return 1; fi; command mv "$@"; }; cmd_rollback', rc=1)
+        self.assertEqual(blocked.read_text(), '9.1.1\n')
+        self.sh('db_barrier() { [ ! -f "$PENDF" ]; }; cmd_rollback', rc=1)
+        self.assertTrue((self.run / 'pending-core').is_file())
+        self.assertEqual(blocked.read_text(), '9.1.1\n')
+        self.sh('finish_pending_transaction && finish_pending_transaction')
+        self.checked_keep({})
+        self.assertEqual(blocked.read_text(), '2.0.0\n')
 
     def test_done_after_flag_cleanup_resumes_cleanup_not_restore(self):
         saved, displaced = self.database(3), self.database(6)

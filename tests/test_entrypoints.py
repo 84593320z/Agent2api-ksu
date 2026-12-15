@@ -12,6 +12,7 @@ SHELL = [BB, 'sh'] if BB else ['/bin/sh']
 STUBS = r'''
 getprop() { echo 1; }
 sleep() { :; }
+tail() { [ "${FAIL_TRIM:-0}" = 0 ] && command tail "$@"; }
 sh() {
   [ "$1" -ef ./agent2api-ctl ] || return 96
   shift
@@ -19,7 +20,7 @@ sh() {
   case "$1" in
     get) echo "${AUTO-1}"; return "${GET_RC:-0}" ;;
     is-running) return "${CHECK_RC:-1}" ;;
-    start|stop) echo "$1 called"; return "${OP_RC:-0}" ;;
+    start|stop) [ ! -f verbose ] || cat verbose; echo "$1 called"; return "${OP_RC:-0}" ;;
     status|desc) return "${STATUS_RC:-0}" ;;
     *) return 97 ;;
   esac
@@ -27,7 +28,22 @@ sh() {
 '''
 
 
-class Entries(unittest.TestCase):
+class EntryRunner(unittest.TestCase):
+    def entry(self, name, calls, *, rc=0, prefix='', **settings):
+        # Both entry and installer fixtures use a private data tree and a fake ctl.
+        source = (MODULE / name).read_text(encoding='utf-8')
+        source = source.replace('/data/adb/agent2api', '"$TEST_DATA"').replace('/system/bin/log', './logcat')
+        trace = self.base / 'calls'
+        trace.write_bytes(b'')
+        env = dict(PATH=os.defpath, LC_ALL='C', ASH_STANDALONE='1', TEST_DATA=str(self.data), **settings)
+        result = subprocess.run([*SHELL, '-c', STUBS + source, prefix + name], cwd=self.base,
+                                env=env, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, rc, (result.stdout, result.stderr))
+        self.assertEqual(trace.read_text().splitlines(), calls)
+        return result
+
+
+class Entries(EntryRunner):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix='a2a-entry-')
         self.addCleanup(tmp.cleanup)
@@ -36,18 +52,6 @@ class Entries(unittest.TestCase):
         self.data.mkdir()
         self.ctl = self.base / 'agent2api-ctl'
         self.ctl.write_bytes(b'exit 96\n')
-
-    def entry(self, name, calls, *, rc=0, prefix='', **settings):
-        # All paths here are relative to the fixture. The real ctl is never executed.
-        source = (MODULE / name).read_text(encoding='utf-8')
-        source = source.replace('/data/adb/agent2api', './private').replace('/system/bin/log', './logcat')
-        trace = self.base / 'calls'
-        trace.write_bytes(b'')
-        env = dict(PATH=os.defpath, LC_ALL='C', ASH_STANDALONE='1', **settings)
-        result = subprocess.run([*SHELL, '-c', STUBS + source, prefix + name], cwd=self.base,
-                                env=env, capture_output=True, timeout=10)
-        self.assertEqual(result.returncode, rc, (result.stdout, result.stderr))
-        self.assertEqual(trace.read_text().splitlines(), calls)
 
     def test_action_distinguishes_stopped_from_failed_query_and_keeps_operation_rc(self):
         self.entry('action.sh', ['is-running', 'start', 'status'], OP_RC='75', rc=75)
@@ -71,6 +75,27 @@ class Entries(unittest.TestCase):
         log.unlink()
         log.mkdir()
         self.entry('service.sh', calls, OP_RC='7', rc=7, prefix='./')
+
+    def test_boot_log_is_bounded_without_retrying_start(self):
+        log = self.data / 'logs/boot.log'
+        log.parent.mkdir()
+        log.write_bytes(b'old-entry\n' * 10000)
+        self.entry('service.sh', ['get A2A_AUTOSTART', 'start'], OP_RC='9', rc=9)
+        self.assertLessEqual(log.stat().st_size, 65536)
+        self.assertIn('start exit=9', log.read_text())
+        (self.base / 'verbose').write_bytes(b'x' * 90000)
+        self.entry('service.sh', ['get A2A_AUTOSTART', 'start'])
+        self.assertLessEqual(log.stat().st_size, 65536)
+        self.assertIn('start exit=0', log.read_text())
+        self.assertEqual(log.stat().st_mode & 0o777, 0o600)
+
+    def test_trim_failure_after_start_does_not_retry_or_change_exit_code(self):
+        log = self.data / 'logs/boot.log'
+        log.parent.mkdir()
+        log.write_bytes(b'x' * 65536)
+        result = self.entry('service.sh', ['get A2A_AUTOSTART', 'start'], FAIL_TRIM='1', OP_RC='7', rc=7)
+        self.assertIn('无法限制', result.stderr.decode())
+        self.assertFalse(list(log.parent.glob('.boot.log.*')))
 
     def test_uninstall_requires_successful_stop_and_explicit_purge(self):
         saved = self.data / 'saved'
@@ -99,12 +124,14 @@ class Entries(unittest.TestCase):
 
 
 @unittest.skipUnless(os.name == 'posix', 'installer fixture uses POSIX utilities')
-class InstallLifecycle(unittest.TestCase):
+class InstallLifecycle(EntryRunner):
     def setUp(self):
         import test_packaging
         self.fixture = test_packaging.Installer()
         self.addCleanup(self.fixture.doCleanups)
         self.fixture.setUp()
+        self.base = self.fixture.root
+        self.data = self.fixture.data
 
     def test_zero_free_space_is_not_an_unknown_reading(self):
         fixture = self.fixture
@@ -121,6 +148,34 @@ class InstallLifecycle(unittest.TestCase):
         marker.touch()
         self.fixture.install(ok=True)
         self.assertTrue(marker.exists())
+
+    def test_successful_reinstall_clears_old_purge_decision_but_failed_install_does_not(self):
+        fixture = self.fixture
+        fixture.install(ok=True)
+        marker = fixture.data / '.purge-on-uninstall'
+        marker.touch()
+        for failure in ('perm', 'chmod-0600'):
+            with self.subTest(failure=failure):
+                fixture.install(failure)
+                self.assertTrue(marker.exists())
+        output = fixture.install(ok=True)
+        self.assertFalse(marker.exists())
+        self.assertIn('废止上一次安装遗留的卸载清除决定', output)
+
+    def test_failed_uninstall_then_reinstall_requires_fresh_purge_consent(self):
+        self.fixture.install(ok=True)
+        marker = self.data / '.purge-on-uninstall'
+        marker.touch()
+        self.entry('uninstall.sh', ['stop'], OP_RC='5', rc=5)
+        self.assertTrue(marker.exists())
+        self.fixture.install(ok=True)
+        saved = self.data / 'home/new-data'
+        saved.write_bytes(b'new after reinstall')
+        self.entry('uninstall.sh', ['stop'])
+        self.assertEqual(saved.read_bytes(), b'new after reinstall')
+        marker.touch()
+        self.entry('uninstall.sh', ['stop'])
+        self.assertFalse(self.data.exists())
 
     def test_ui_hash_batch_calls_manager_applet_when_available(self):
         bb = self.fixture.base / 'data/adb/ksu/bin/busybox'

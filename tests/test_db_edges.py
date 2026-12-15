@@ -11,6 +11,8 @@ import subprocess
 import tempfile
 import unittest
 
+from fixture_shell import fixture_shell
+
 ROOT = Path(__file__).resolve().parents[1]
 MOD = ROOT / 'module'
 SOURCE = (MOD / 'agent2api-ctl').read_text()
@@ -69,7 +71,7 @@ class DBEdges(unittest.TestCase):
     def sh(self, body, status=0):
         env = dict(PATH=os.defpath, LC_ALL='C', F=str(self.f), MODDIR=str(MOD), LIBRARY=str(self.lib),
                    HOME=str(self.f), TMPDIR=str(self.f / 'tmp'))
-        p = subprocess.run(['/bin/sh', '-c', '. "$LIBRARY" || exit 97\n' + body], cwd=self.f,
+        p = subprocess.run([*fixture_shell(env), '-c', '. "$LIBRARY" || exit 97\n' + body], cwd=self.f,
                            capture_output=True, text=True, env=env, timeout=60)
         log = self.f / 'log'
         self.assertEqual(p.returncode, status, f'{body}\n{p.stdout}{p.stderr}\n{log.read_text() if log.exists() else ""}')
@@ -150,11 +152,78 @@ class DBEdges(unittest.TestCase):
                 'A2A_DB_BACKUP_MAX_MB=2; finish_pending_transaction; db_backup_valid "$b"; cmp "$DBF" "$F/input"; '
                 '[ "$(stat -c %s "$DBF-wal")" = 1048576 ]')
 
+    def test_shared_disk_peak_rejects_before_intent_and_tracks_actual_allocations(self):
+        self.sh(r'''
+        modern; stage B; size_kb=$(db_kb "$DBF")
+        dd if=/dev/zero of="$DBF" bs=1024 count="$size_kb" 2>/dev/null
+        # Current, incoming, largest install temp and missing return family.
+        initial=$((204800+4*size_kb-1))
+        free_kb() {
+          avail=$initial
+          [ ! -s "$HOMED/.db-restore/.image" ] || avail=$((avail-size_kb))
+          [ ! -s "$DBB.old/.return-seed" ] || avail=$((avail-size_kb))
+          echo "$avail"
+        }
+        ! db_restore_budget "$DBB.next" "$GOOD" || exit 81
+        ! db_begin_restore "$c" "$STAGE/core" || exit 81
+        [ ! -e "$PENDDB" ]; [ ! -e "$HOMED/.db-restore" ]; core_dir_valid "$ACTIVE" "$c"
+        initial=$((initial+1)); db_begin_restore "$c" "$STAGE/core"
+        initial=$((initial-1)); ! finish_pending_transaction || exit 81
+        [ -s "$PENDDB" ]; [ ! -e "$HOMED/.db-restore" ]; core_dir_valid "$ACTIVE" "$c"
+        initial=$((initial+1)); finish_pending_transaction
+        cmp "$F/input" "$DBF"; db_backup_valid "$b"; ! pending_transaction_present
+        ''')
+
+    def test_existing_return_slot_requires_no_seed_budget(self):
+        self.sh(r'''
+        printf historical > "$DBF"; backup_db_for "$b"; mv "$DBB.next" "$DBB"
+        modern; stage B; k=$(db_kb "$DBF"); printf replaced > "$DBF"
+        space=$((204800+2*k)); free_kb() { [ "$1" = "$HOMED" ] && echo "$space"; }
+        ! db_begin_restore "$c" "$STAGE/core" || exit 81; [ ! -e "$PENDDB" ]
+        space=$((space+1)); db_restore_budget "$DBB.next" "$GOOD"
+        db_begin_restore "$c" "$STAGE/core"; finish_pending_transaction
+        [ "$(cat "$DBB/agent2api.db")" = historical ]; cmp "$F/input" "$DBF"; ! pending_transaction_present
+        ''')
+
+    def test_sealed_return_scratch_not_charged_or_copied_twice(self):
+        self.sh(r'''
+        modern; stage B; size_kb=$(db_kb "$DBF"); printf displaced > "$DBF"
+        db_begin_restore "$c" "$STAGE/core"
+        # Pressure appeared after reserving the old family, before the seed.
+        free_kb() { if [ -f "$HOMED/.db-restore/.image" ]; then echo $((204800+3*size_kb-1)); else echo 900000; fi; }
+        ! finish_pending_transaction || exit 81
+        [ -s "$HOMED/.db-restore/.image" ]; [ ! -e "$DBB.old" ]; [ ! -e "$DBB.return.tmp" ]
+        free_kb() { echo $((204800+3*size_kb)); }
+        mv() { if [ "$1" = "$DBB.return.tmp" ]; then return 1; fi; command mv "$@"; }
+        ! finish_pending_transaction || exit 81; [ -s "$DBB.return.tmp/.image" ]
+        stat -c %i "$DBB.return.tmp/agent2api.db" > "$F/seed-inode"
+        ''')
+        self.sh(r'''
+        db_copy_family() { forbidden duplicate-copy; }
+        free_kb() { echo $((204800+2*$(db_kb "$F/input"))); }
+        finish_pending_transaction; seed=$(db_snapshot_for "$b")
+        [ "$(stat -c %i "$seed/agent2api.db")" = "$(cat "$F/seed-inode")" ]
+        cmp "$F/input" "$DBF"; ! pending_transaction_present
+        ''')
+
     def test_seed_before_switch_separate_fs_pressure_and_exact_bytes(self):
-        self.sh('cp "$F/input" "$DBF"; echo wal > "$DBF-wal"; echo shm > "$DBF-shm"; backup_db_for "$c"; '
-                'rm "$DBF-wal" "$DBF-shm"; printf small > "$DBF"; stage B; db_begin_restore "$c" "$STAGE/core"; '
-                'free_kb() { if [ "$1" = "$CORED" ]; then echo 4; else echo 900000; fi; }; '
-                '! finish_pending_transaction || exit 81; core_dir_valid "$ACTIVE" "$c"; [ "$(cat "$DBF")" = small ]; [ -f "$PENDDB" ]')
+        self.sh(r'''
+        cp "$F/input" "$DBF"; echo wal > "$DBF-wal"; echo shm > "$DBF-shm"; backup_db_for "$c"
+        rm "$DBF-wal" "$DBF-shm"; printf small > "$DBF"; stage B
+        stat() {
+          if [ "$2" = %d ]; then
+            case $3 in "$CORED") echo "$fixture_device";; "$HOMED") echo 7;; *) return 1;; esac
+          else command stat "$@"; fi
+        }
+        free_kb() { if [ "$1" = "$CORED" ]; then echo "$disk_core"; else echo "$disk_home"; fi; }
+        k=$(db_kb "$F/input"); disk_home=$((204800+2*k+3)); disk_core=$((204800+k+2))
+        fixture_device=unknown; ! db_begin_restore "$c" "$STAGE/core" || exit 81; [ ! -e "$PENDDB" ]
+        fixture_device=8; disk_core=$((disk_core-1)); ! db_begin_restore "$c" "$STAGE/core" || exit 81; [ ! -e "$PENDDB" ]
+        disk_core=$((disk_core+1)); disk_home=$((disk_home-1)); ! db_begin_restore "$c" "$STAGE/core" || exit 81; [ ! -e "$PENDDB" ]
+        disk_home=$((disk_home+1)); db_begin_restore "$c" "$STAGE/core"
+        disk_core=4; ! finish_pending_transaction || exit 81; core_dir_valid "$ACTIVE" "$c"
+        [ "$(cat "$DBF")" = small ]; [ -f "$PENDDB" ]; [ ! -e "$HOMED/.db-restore" ]
+        ''')
         self.sh('apply_pending_source() { return 1; }; ! finish_pending_transaction || exit 81; '
                 'seed=$(db_snapshot_for "$b"); original=$(db_snapshot_for "$c"); '
                 'for n in agent2api.db agent2api.db-wal agent2api.db-shm; do cmp "$seed/$n" "$original/$n"; '
@@ -162,6 +231,70 @@ class DBEdges(unittest.TestCase):
                 '[ "$(db_text "$seed/.base")" = unknown ]; [ -s "$HOMED/.db-restore/.return-id" ]')
         self.sh('free_kb() { if [ "$1" = "$CORED" ]; then echo 4; else echo 900000; fi; }; '
                 'finish_pending_transaction; backup_db_for "$b"; cmp "$DBF" "$F/input"; ! pending_transaction_present')
+
+    def test_before_seal_interruption_reclaims_only_owned_unpublished_scratch(self):
+        self.sh(r'''
+        modern; stage B; printf displaced > "$DBF"; db_begin_restore "$c" "$STAGE/core"
+        p=$HOMED/.db-restore-stage
+        mv() {
+          if [ "$1" = "$p/.image.tmp" ]; then
+            [ "$(stat -c %s "$1")" = 65 ] && [ ! -e "$p/.image" ] || exit 95
+            : > "$1"; return 1
+          fi
+          command mv "$@"
+        }
+        ! finish_pending_transaction || exit 81
+        [ -f "$p/.image.tmp" ]; [ ! -s "$p/.image.tmp" ]; [ ! -e "$p/.image" ]; [ -s "$PENDDB" ]
+        ''')
+        self.sh(r'''
+        p=$HOMED/.db-restore-stage; touch "$p/.operator-note"
+        ! finish_pending_transaction || exit 81; [ -f "$p/.operator-note" ]; rm "$p/.operator-note"
+        mv "$p/.image.tmp" "$F/partial"; ln -s "$F/input" "$p/.image.tmp"
+        ! finish_pending_transaction || exit 81; [ -L "$p/.image.tmp" ]; rm "$p/.image.tmp"
+        mv "$F/partial" "$p/.image.tmp"; cp "$p/.txn" "$F/claim"; echo 1-2-3 > "$p/.txn"
+        ! finish_pending_transaction || exit 81; [ -f "$p/.image.tmp" ]; [ "$(cat "$DBF")" = displaced ]
+        cp "$F/claim" "$p/.txn"; finish_pending_transaction; cmp "$DBF" "$F/input"
+        set -- "$HOMED"/.db-replaced.*; [ "$#" = 1 ]; [ "$(cat "$1/agent2api.db")" = displaced ]
+        [ ! -e "$1/.image.tmp" ]; [ ! -e "$p" ]; ! pending_transaction_present
+        ''')
+
+    def test_corrupt_published_before_seal_is_never_rebuilt(self):
+        self.sh(r'''
+        modern; stage B; printf displaced > "$DBF"; db_begin_restore "$c" "$STAGE/core"
+        mv() { command mv "$@" || return 1; if [ "$2" = "$HOMED/.db-restore-stage/.image" ]; then : > "$2"; return 1; fi; }
+        ! finish_pending_transaction || exit 81
+        ''')
+        self.sh(r'''
+        p=$HOMED/.db-restore-stage; db_copy_family() { forbidden untrusted-reseed; }
+        for attempt in 1 2; do
+          ! finish_pending_transaction || exit 81; [ -f "$p/.image" ]; [ ! -s "$p/.image" ]
+          [ -f "$PENDDB" ]; [ ! -e "$HOMED/.db-restore" ]; [ "$(cat "$p/agent2api.db")" = displaced ]
+          [ "$(cat "$DBF")" = displaced ]; core_dir_valid "$ACTIVE" "$c"
+        done
+        ''')
+
+    def test_copy_never_writes_directly_into_a_published_slot(self):
+        self.sh(r'''
+        cp "$F/input" "$DBF"
+        for slot in "$DBB" "$DBB.old" "$DBB.next"; do
+          mkdir "$slot"; ! db_copy_family "$slot" "$c" unknown || exit 81; rmdir "$slot"
+        done
+        ''')
+
+    def test_interrupted_return_and_backup_seals_do_not_publish_partial_slots(self):
+        self.sh(r'''
+        cp "$F/input" "$DBF"
+        mv() { if [ "$1" = "$DBB.tmp/.image.tmp" ]; then printf short > "$1"; return 1; fi; command mv "$@"; }
+        ! backup_db_for "$c" || exit 81; [ ! -e "$DBB.next" ]; [ -f "$DBB.tmp/.image.tmp" ]
+        ''')
+        self.sh(r'''
+        backup_db_for "$c"; printf displaced > "$DBF"; stage B; db_begin_restore "$c" "$STAGE/core"
+        mv() { if [ "$1" = "$DBB.return.tmp/.image.tmp" ]; then : > "$1"; return 1; fi; command mv "$@"; }
+        ! finish_pending_transaction || exit 81; [ -f "$DBB.return.tmp/.image.tmp" ]; [ ! -e "$DBB.old" ]
+        core_dir_valid "$ACTIVE" "$c"; [ "$(cat "$DBF")" = displaced ]
+        ''')
+        self.sh('finish_pending_transaction; db_backup_valid "$b"; db_backup_valid "$c"; cmp "$DBF" "$F/input"; '
+                '[ ! -e "$DBB.return.tmp" ]; ! pending_transaction_present')
 
     def test_interrupted_return_seed_ambiguous_stage_preserved_then_verified_resume(self):
         self.sh('modern; stage B; printf small > "$DBF"; db_begin_restore "$c" "$STAGE/core"; '

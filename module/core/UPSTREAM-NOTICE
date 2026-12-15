@@ -1,6 +1,8 @@
-MODIFICATION NOTICE (2026-12-13): The ARM64 server is the unmodified Agent2API v3.6.9 binary. The bundled UI contains 219 files. 216 match the upstream archive, including the complete login page. Local changes in the other three files are included as source:
-- ui/app.js sends theme updates to the active plugin frame at the gateway origin.
-- ui/sw.js scopes mobile cache cleanup and lookup, keeps asynchronous writes alive, skips redirected responses, handles unavailable caches and shows a bilingual offline message.
+MODIFICATION NOTICE (2026-12-15): The ARM64 server is the unmodified Agent2API v3.6.9 binary. The bundled UI contains 219 files. 214 match the upstream archive, including the complete login page. Local changes in the other five files are included as source:
+- ui/app.js sends theme updates to the active plugin frame at the gateway origin, uses in-memory preferences when storage fails and defers plugin page restoration until menus and layout settle.
+- ui/index.html tolerates unavailable browser storage during theme and zoom initialization.
+- ui/sidebar-layout.js preserves pending plugin layout entries and keeps a memory fallback for unavailable browser storage.
+- ui/sw.js scopes mobile cache cleanup and lookup, keeps asynchronous writes alive, skips redirected responses, checks the required shell before retiring old caches and shows a bilingual message if the shell is incomplete offline. Registration is unchanged.
 - ui/m/mobile.css defines --fc-line, --fc-text-dim and --fc-text-muted using existing theme variables.
 
 Release: https://github.com/aimod-cc/Agent2API/releases/tag/v3.6.9

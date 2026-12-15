@@ -5,6 +5,8 @@ CTL="$MODDIR/agent2api-ctl"
 DATA=/data/adb/agent2api
 LOGD="$DATA/logs"
 BOOTLOG="$LOGD/boot.log"
+# 按字节保留最新 64 KiB，包含最近一次启动的退出码。
+BOOTLOG_MAX=65536
 
 until [ "$(getprop sys.boot_completed)" = "1" ]; do sleep 3; done
 sleep 5   # 留点时间给网络栈
@@ -17,6 +19,18 @@ make_dir() {
 regular_or_missing() {
   [ ! -L "$1" ] && { [ ! -e "$1" ] || [ -f "$1" ]; }
 }
+trim_bootlog() (
+  regular_or_missing "$BOOTLOG" || exit 1
+  [ -e "$BOOTLOG" ] || exit 0
+  bytes=$(stat -c %s "$BOOTLOG") || exit 1
+  [ "$bytes" -le "$BOOTLOG_MAX" ] && exit 0
+  umask 077
+  trimmed=$(mktemp "$LOGD/.boot.log.XXXXXX") || exit 1
+  trap 'rm -f "$trimmed"' 0
+  trap 'exit 1' HUP INT TERM
+  tail -c "$BOOTLOG_MAX" "$BOOTLOG" > "$trimmed" &&
+    regular_or_missing "$BOOTLOG" && mv -f "$trimmed" "$BOOTLOG"
+)
 boot_warn() {
   printf 'Agent2API: %s\n' "$*" >&2
   [ ! -x /system/bin/log ] || /system/bin/log -p w -t Agent2API "boot: $*" || :
@@ -35,7 +49,8 @@ case "$autostart" in
 esac
 
 # 先打开并试写日志；一旦调用了 controller，即使后续日志写入失败也不重试。
-if make_dir "$DATA" && make_dir "$LOGD" && regular_or_missing "$BOOTLOG"; then
+# 修剪失败时走无日志路径，但仍只调用一次 controller。
+if make_dir "$DATA" && make_dir "$LOGD" && trim_bootlog; then
   saved_umask=$(umask)
   umask 077
   started=0 recorded=0
@@ -50,6 +65,7 @@ if make_dir "$DATA" && make_dir "$LOGD" && regular_or_missing "$BOOTLOG"; then
   umask "$saved_umask"
   if [ "$started" = 1 ]; then
     [ "$recorded" = 1 ] || boot_warn "无法写入 $BOOTLOG；agent2api-ctl start exit=$rc"
+    trim_bootlog || boot_warn "无法限制 $BOOTLOG 大小"
     exit "$rc"
   fi
 fi

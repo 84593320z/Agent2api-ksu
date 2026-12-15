@@ -9,6 +9,7 @@ const script = html.split('<script>')[1].split('</script>')[0];
 const web = new vm.Script(script, { filename: 'module/webroot/index.html:inline' });
 const foreign = 'f'.repeat(32), nextTurn = () => new Promise(r => setImmediate(r));
 const done = (id, cmd, out = 'mine', rc = 0) => `V2 DONE ${id} ${rc}\n${cmd}\n4\n${out}`;
+const rollback = `rollback --if-core ${'b'.repeat(64)}`;
 let serial = 0;
 function view(handler, storage = new Map(), session = new Map()) {
   const window = new EventTarget(), document = new EventTarget(), timers = new Map();
@@ -90,16 +91,16 @@ test('explicit no-start is different from missing/unbound ack or absent metadata
       if (verb === 'status' && !x) return answer('V2 NONE -');
       if (verb === 'submit') { id = x; return answer('V2 BUSY ' + (rejected ? x : foreign), 3); }
       assert.equal(x, id);
-      if (verb === 'status') return answer(appear ? done(id, 'rollback') : 'V2 STALE ' + id);
+      if (verb === 'status') return answer(appear ? done(id, rollback) : 'V2 STALE ' + id);
       assert.equal(verb, 'clear-if'); answer('V2 CLEARED ' + id);
     });
-    const r = await v.run('rollback');
+    const r = await v.run(rollback);
     assert.equal(r.rc, rejected ? null : -2);
     assert.deepEqual(v.calls.map(x => x[0]), rejected ? ['status', 'submit'] : ['status', 'submit', 'status', 'status']);
     if (!rejected) {
       appear = true; await v.resume();
       assert.deepEqual(v.calls.slice(-2), [['status', id], ['clear-if', id]]);
-      assert.equal(v.reports[0].name, 'rollback'); assert.equal(v.reports[0].out, 'mine');
+      assert.equal(v.reports.at(-1).name, 'rollback'); assert.equal(v.reports.at(-1).out, 'mine');
     }
   }
 });
@@ -107,7 +108,8 @@ test('explicit no-start is different from missing/unbound ack or absent metadata
 test('never paints, returns or clears foreign LAN/update/rollback results', async () => {
   for (const [args, wrong, changeId] of [
     ['lan on', 'lan off', true], ['lan on', 'lan on', true], ['lan on', 'lan off', false],
-    ["update 'v3.6.2'", 'update v3.6.1', false], ['rollback', 'rollback --with-db', false],
+    ["update 'v3.6.2'", 'update v3.6.1', false], [rollback, 'rollback --with-db', false],
+    [rollback, 'rollback', false], [rollback, `rollback --if-core ${'c'.repeat(64)}`, false],
   ]) {
     const output = [];
     const v = view(([verb, x], answer) => {
@@ -135,7 +137,8 @@ test('clear raced a new generation: no unconditional fallback', async () => {
 
 test('no preflight support or invalid input: no native mutation, no v1 fallback', async () => {
   const v = view(([verb], answer) => { assert.equal(verb, 'status'); answer('用法：uiop start|poll|clear', 1); });
-  for (const cmd of ['update v1;bad', 'lan on\nstop', 'rollback --force', 'set secret value', 'update --auto', 'start extra']) {
+  for (const cmd of ['update v1;bad', 'lan on\nstop', 'rollback --force', 'set secret value', 'update --auto', 'start extra',
+    'rollback', 'rollback --with-db', rollback.slice(0,-1), rollback+'a', `rollback --if-core ${'A'.repeat(64)}`]) {
     assert.equal((await v.run(cmd)).rc, null);
   }
   assert.equal(v.calls.length, 0); assert.equal((await v.run('start')).rc, null);
@@ -227,4 +230,49 @@ test('both resume paths keep ownership and defer clear until actual async termin
     release(); await p; assert.equal(v.busy(),false); assert.equal(v.reports[0].rc,75);
     assert.deepEqual(v.calls.at(-1),['clear-if',id]); assert.equal(storage.get('a2a.uiop.v2'),'');
   }
+});
+
+test('first submission keeps its ticket until terminal readback and presentation, even for rc 75', async () => {
+  const storage = new Map(), slot = 'a2a.uiop.v2'; let id, release;
+  const v = view(([verb,x], answer) => {
+    if (verb === 'status') return answer(x ? done(id,'restart','pending',75) : 'V2 NONE -');
+    if (verb === 'submit') { id = x; return answer('V2 STARTED '+x); }
+    assert.equal(verb,'clear-if'); assert.equal(x,id);
+    assert.equal(v.reports.length,1); assert.equal(v.reports[0].rc,75);
+    assert.equal(storage.get(slot),id+'\nrestart'); answer('V2 CLEARED '+id);
+  },storage);
+  v.holdRead(new Promise(r => { release = r; }));
+  const pending = v.run('restart'); await nextTurn();
+  assert.equal(v.busy(),true); assert.equal(storage.get(slot),id+'\nrestart'); assert.deepEqual(v.reports,[]);
+  assert.deepEqual(v.calls.map(c => c[0]),['status','submit','status']);
+  await v.resume(); assert.equal(await v.run('restart'),null);
+  release(); const r = await pending;
+  assert.equal(r.rc,75); assert.equal(v.reports.length,1); assert.equal(v.reports[0].resumed,false);
+  assert.equal(v.busy(),false); assert.equal(storage.get(slot),'');
+  assert.deepEqual(v.calls.map(c => c[0]),['status','submit','status','clear-if']);
+});
+
+test('a stored legacy rollback is readable but never grants a new restore offer', async () => {
+  for (const cmd of ['rollback','rollback --with-db']) {
+    const id = '4'.repeat(32), slot = 'a2a.uiop.v2';
+    const v = view(([verb,x], answer) => {
+      assert.equal(x,id);
+      if (verb === 'status') return answer(done(id,cmd,'old result',2));
+      assert.equal(verb,'clear-if'); answer('V2 CLEARED '+id);
+    },new Map([[slot,id+'\n'+cmd]]));
+    await v.resume(); assert.equal(v.reports[0].out,'old result'); assert.equal(v.reports[0].rc,2);
+    assert.deepEqual(v.calls,[['status',id],['clear-if',id]]); assert.equal(v.storage.get(slot),'');
+  }
+});
+
+test('UNKNOWN without a readable generation preserves the original ticket until confirmed', async () => {
+  const id = '5'.repeat(32), slot = 'a2a.uiop.v2'; let available = false;
+  const v = view(([verb,x], answer) => {
+    assert.equal(x,id);
+    if (verb === 'status') return answer(available ? done(id,'restart') : 'V2 UNKNOWN -');
+    assert.ok(available); assert.equal(verb,'clear-if'); answer('V2 CLEARED '+id);
+  },new Map([[slot,id+'\nrestart']]));
+  await v.resume(); assert.equal(v.reports[0].rc,-2); assert.equal(v.storage.get(slot),id+'\nrestart');
+  available = true; await v.resume(); assert.equal(v.reports.at(-1).rc,0); assert.equal(v.storage.get(slot),'');
+  assert.deepEqual(v.calls,[['status',id],['status',id],['status',id],['clear-if',id]]);
 });

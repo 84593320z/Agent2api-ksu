@@ -22,6 +22,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+          fetch-depth: ${{ github.ref_type == 'tag' && '0' || '1' }}
 
       - name: Ensure the shell and SQLite test suites can run
         run: |
@@ -51,7 +52,7 @@ jobs:
       - name: Verify source, build ZIP and verify packaged bytes
         run: |
           args=()
-          if [[ $GITHUB_REF_TYPE == tag ]]; then args=(--tag "$GITHUB_REF_NAME"); fi
+          if [[ $GITHUB_REF_TYPE == tag ]]; then args=(--tag "$GITHUB_REF_NAME" --release-check); fi
           python3 scripts/verify-module.py --build "$RUNNER_TEMP/module-dist" "${args[@]}"
 
       - name: Upload verified ZIP and SHA-256

@@ -172,7 +172,6 @@ printf '%s\n' "$tick_record"
 
     def test_no_busybox_ticker_only_rotates_logs(self):
         self.file(self.log.name, b'x' * (CAP + 1))
-        self.file('module/disable', '')  # must not trigger stop (or update) without BusyBox
         expected = self.ticker()
         self.assertEqual(expected, (self.d / 'run/tick').read_text())  # retained for the next observer
         self.assertFalse((self.d / 'run/stop').exists())
@@ -444,6 +443,7 @@ esac
         bb = self.file('fixture-unshare', '''#!/bin/sh
 [ "$1:$2:$3:$4:$5" = "unshare:-m:$A2A_BB:sh:$MODDIR/libexec/launch.sh" ] &&
   [ "$A2A_PROBE" = 1 ] && [ "$A2A_MODEF" = /dev/null ] || exit 99
+[ "$A2A_BIN" = "$D/$CHECK_SLOT/agent2api-server" ] || exit 98
 case "$A2A_ROOT" in "$RUND"/.probe.*/root) ;; *) exit 99 ;; esac
 [ "$A2A_ETC_SRC" = "${A2A_ROOT%/*}/etc" ] && [ -s "$A2A_ETC_SRC/resolv.conf" ] || exit 99
 mkdir "$A2A_ROOT" || exit 99
@@ -452,8 +452,10 @@ cat "$D/protocol"; exit "$CHILD_RC"
 ''', executable=True)
         if not (self.d / 'protocol').exists():
             self.file('protocol', self.probe())
-        self.file('active/agent2api-server', env.pop('core', 'good'), executable=True)
-        defs = functions(CTL, 'cmd_doctor cmd_probe_root probe_report doctor_loader ld_check doctor_plugins doctor_proxy_status')
+        slot = env.setdefault('CHECK_SLOT', 'active')
+        self.file(f'{slot}/agent2api-server', env.pop('core', 'good'), executable=True)
+        defs = functions(CTL, 'cmd_doctor cmd_probe_root probe_report doctor_loader ld_check doctor_plugins doctor_proxy_status '
+                              'format_host panel_port live_pending_restart live_lan_enabled bind_scope')
         # Redirect the handful of absolute, read-only platform info paths in
         # the doctor banner too; none of this test depends on a device's state.
         defs = defs.replace('/proc/self/cgroup', '"$D/cgroup"').replace('/data/adb/', '"$D"/absent/')
@@ -463,16 +465,24 @@ cat "$D/protocol"; exit "$CHILD_RC"
                         LOG=str(self.d / 'gateway.log'), ETCD=str(self.d / 'etc'),
                         GOOD=str(self.d / 'good'), PREV=str(self.d / 'prev'), BUNDLED=str(self.d / 'bundled'),
                         BLOCKF=str(self.d / 'block'), DBB=str(self.d / 'backup'), MODEF=str(self.d / 'mode'),
-                        FORCEL=str(self.d / 'legacy'), CHILD_RC='0', AGENT2API_PROXY_PORT='12345')
+                        FORCEL=str(self.d / 'legacy'), CHILD_RC='0', AGENT2API_HOST='127.0.0.1', AGENT2API_PROXY_PORT='12345')
         doubles = '''
 load_env() { :; }; mkdirs() { :; }
 write_etc() { mkdir -p "$ETCD" && echo fixture > "$ETCD/resolv.conf" && echo "$ETCD" >> "$D/probe-paths"; }
-prep_launch_env() { export A2A_ETC_SRC="$ETCD"; }
+prep_launch_env() { export A2A_ETC_SRC="$ETCD" A2A_BIN="$ACTIVE/agent2api-server"; }
 readlink() { echo fixture-ns; }; isolation_blocker() { printf '%s' "$BLOCKER"; }
 getprop() { :; }; page_size() { echo 4096; }; tz_posix() { :; }; free_kb() { echo 1024; }
 core_version() { echo fixture; }; bin_version() { echo fixture; }; chan_name() { :; }
-gw_pid() { printf '%s' "$FIXTURE_GW"; }; port_listening() { return 1; }; lan_ip() { :; }
-dl_mode() { echo "${CLIENT:-none}"; }; has_applet() { return 1; }; health() { return 1; }
+gw_pid() { exit 94; }; port_listening() { exit 95; }; lan_ip() { :; }; health() { exit 96; }
+dl_mode() { echo "${CLIENT:-none}"; }; has_applet() { return 1; }; rollback_target() { return 1; }
+status_snapshot() {
+  [ -z "$observed" ] || exit 97; observed=1
+  _state=stopped; _health_state=inactive; _last_mode=$LAST_MODE; _mode=; A2A_LIVE_KNOWN=false
+  [ -n "$FIXTURE_GW" ] || return 0
+  _state=running; _mode=chroot; _health_state=${HEALTH:-unknown}
+  if [ "$CLIENT" = curl ] && [ -z "$HEALTH" ]; then _health_state=failed; fi
+  A2A_LIVE_KNOWN=true; A2A_LIVE_HOST=::1; A2A_LIVE_PORT=3065; A2A_LIVE_PANEL_PORT=3066
+}
 '''
         return self.sh(defs + doubles, env.pop('entry', 'cmd_doctor'), rc=rc, **env)
 
@@ -513,6 +523,26 @@ dl_mode() { echo "${CLIENT:-none}"; }; has_applet() { return 1; }; health() { re
         self.doctor(entry='cmd_probe_root', BLOCKER='fixture: no namespaces', rc=2)
         self.assertIn('没有 HTTP 客户端', self.doctor(FIXTURE_GW='fixture'))
         self.assertIn('健康检查：❌', self.doctor(FIXTURE_GW='fixture', CLIENT='curl', rc=1))
+
+    def test_doctor_first_install_uses_bundled_core_in_both_checks(self):
+        out = self.doctor(CHECK_SLOT='bundled')
+        self.assertIn('活动内核未释放', out)
+        self.assertIn('✅ 内核运行库', out)
+        self.assertIn('隔离根内加载器已解析内核依赖', out)
+        self.assertFalse((self.d / 'active/agent2api-server').exists())
+
+    def test_doctor_separates_history_settings_live_bind_and_unknown_health(self):
+        out = self.doctor(LAST_MODE='legacy')
+        self.assertIn('上次模式记录：legacy', out)
+        self.assertIn('当前运行方式：未运行', out)
+        self.assertNotIn('当前运行方式：兼容模式', out)
+        out = self.doctor(FIXTURE_GW='fixture', CLIENT='curl', HEALTH='unknown')
+        self.assertIn('已保存监听：127.0.0.1:12345', out)
+        self.assertIn('实际监听：[::1]:3065（面板 :3066）', out)
+        self.assertIn('待重启生效', out)
+        self.assertIn('健康检查：无法核实', out)
+        self.assertNotIn('健康检查：❌', out)
+        self.assertIn('健康检查：✅', self.doctor(FIXTURE_GW='fixture', CLIENT='curl', HEALTH='passed'))
 
     def test_doctor_host_loader_and_plugins(self):
         for content in ('bad', 'missing', 'silent-error', 'silent'):

@@ -426,7 +426,7 @@ button.mini{cursor:pointer}
   <div class="card">
     <div class="item disabled" aria-disabled="true" tabindex="-1" data-dd="channel"><div class="tx"><div class="t">更新通道</div><div class="s" id="s-channel">只接收正式版</div></div><div class="val" id="v-channel">—</div>
       <svg class="updown" viewBox="0 0 12 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6 6 2.5 9.5 6M2.5 10 6 13.5 9.5 10"/></svg></div>
-    <div class="item disabled" aria-disabled="true" tabindex="-1" data-dd="autoupd"><div class="tx"><div class="t">自动更新</div><div class="s">每 6 小时检查一次，新版本起不来会自动回滚</div></div><div class="val" id="v-autoupd">—</div>
+    <div class="item disabled" aria-disabled="true" tabindex="-1" data-dd="autoupd"><div class="tx"><div class="t">自动更新</div><div class="s">启用后每 6 小时检查一次。确认启动失败且停写和备份条件满足时，才会尝试回滚。</div></div><div class="val" id="v-autoupd">—</div>
       <svg class="updown" viewBox="0 0 12 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6 6 2.5 9.5 6M2.5 10 6 13.5 9.5 10"/></svg></div>
     <div class="item disabled" aria-disabled="true" tabindex="-1" data-dd="autohour" id="hourItem"><div class="tx"><div class="t">自动安装时段</div><div class="s">只在这个时段内安装，避免打断使用</div></div><div class="val" id="v-autohour">—</div>
       <svg class="updown" viewBox="0 0 12 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6 6 2.5 9.5 6M2.5 10 6 13.5 9.5 10"/></svg></div>
@@ -748,9 +748,11 @@ const opTicketSlot = 'a2a.uiop.v2';
 const requestId = s => typeof s === 'string' && /^[a-f0-9]{32}$/.test(s);
 const opId = s => requestId(s) || (typeof s === 'string' && /^[a-zA-Z0-9]{6}$/.test(s));
 const rollbackRestore = /^rollback --with-db-if ([0-9a-f]{32}) ([0-9a-f]{64})$/;
+const rollbackIfCore = /^rollback --if-core ([0-9a-f]{64})$/;
 function opCommand(s) {
   if (typeof s !== 'string' || /[\r\n]/.test(s)) return null;
   if (/^(start|stop|restart|check-update|doctor|probe-root|lan (on|off)|rollback( --with-db)?)$/.test(s)) return s;
+  if (rollbackIfCore.test(s)) return s;
   if (rollbackRestore.test(s)) return s;
   // The update button supplies q(tag). Accept only a literal token, not shell syntax.
   const m = /^update ('?)(v[0-9][a-zA-Z0-9.-]{0,78})\1$/.exec(s);
@@ -782,7 +784,7 @@ function opCall(verb, ...args) {
   if (!['submit', 'status', 'clear-if', 'rollback-plan'].includes(verb) || !args.every(s => typeof s === 'string' && /^[a-zA-Z0-9.-]+$/.test(s))) throw Error('无效的后台任务参数');
   return sh(CTL + ' uiop ' + [verb, ...args].join(' '), 3500);
 }
-let opSerial = 0, opVisibility = 0, pageAway = false, lastHandled = '';
+let opSerial = 0, opVisibility = 0, pageAway = false, lastHandled = '', opRetryCount = 0, opRetryAfter = 0;
 const opHidden = () => document.hidden || pageAway;
 window.addEventListener('pagehide', () => { pageAway = true; ++opVisibility; invalidate('已离开页面，需重新读取状态'); });
 window.addEventListener('pageshow', () => { if (pageAway) { pageAway = false; if (!opHidden() && !opActive) reconnect(); } });
@@ -806,7 +808,9 @@ async function pollOp(id) {
   if (!m || (m[3] !== undefined) !== (m[1] === 'DONE') || +m[3] > 255) return invalid;
   const [, state, found, rc] = m;
   if (!opId(found) && !(found === '-' && (state === 'NONE' || state === 'UNKNOWN'))) return invalid;
-  if (id && found !== id) return { state: 'STALE', id, out: '' }; // no foreign payload
+  // UNKNOWN may have no readable generation. Preserve the pinned ticket until
+  // a confirmed replacement or terminal reply; never consume foreign output.
+  if (id && found !== id && state !== 'UNKNOWN') return { state: 'STALE', id, out: '' };
   if (state === 'NONE' || state === 'STALE' || state === 'UNKNOWN') {
     if (lines.slice(1).some(line => line !== '') || (state === 'STALE' && !id)) return invalid;
     return { state, id: found, out: '' };
@@ -834,8 +838,8 @@ function noteTaskHead(p) {
 async function runOp(args, opts = {}) {
   if (opActive) { toast('还有操作在进行中，请稍候'); return null; }
   const cmd = opCommand(args), epoch = opVisibility;
-  // Bare --with-db is readable in old receipts, never a WebUI submission.
-  if (!cmd || cmd === 'rollback --with-db' || opHidden()) return { rc: null, out: '本次操作未开始。' };
+  // Legacy rollback commands are readable in receipts, never WebUI submissions.
+  if (!cmd || cmd === 'rollback' || cmd === 'rollback --with-db' || opHidden()) return { rc: null, out: '本次操作未开始。' };
   opActive = true; ++opSerial;
   let ui;
   try {
@@ -849,12 +853,12 @@ async function runOp(args, opts = {}) {
     const restore = rollbackRestore.exec(cmd);
     if (restore) {
       if (head.id !== restore[1] ||
-          !(head.state === 'NONE' || (head.state === 'DONE' && head.cmd === 'rollback' && head.rc === 2))) {
+          !(head.state === 'NONE' || (head.state === 'DONE' && head.cmd === opts.rollbackSource && rollbackIfCore.test(head.cmd) && head.rc === 2))) {
         return { rc: null, out: '回滚任务已变化或无法核实，未提交数据库恢复。' };
       }
       // The generation protects against another WebUI submit. Re-read the visible
       // pair too: CLI/config changes need not publish a new uiop generation.
-      if (!intentGuard || !await refresh() || !intentGuard()) return { rc: null, out: '版本或备份已变化或无法核实，未提交数据库恢复。' };
+      if (!intentGuard || !await refresh(true) || !intentGuard()) return { rc: null, out: '版本或备份已变化或无法核实，未提交数据库恢复。' };
     }
     const prior = savedOp();
     if (prior && prior.id === head.id) {
@@ -863,8 +867,7 @@ async function runOp(args, opts = {}) {
       const name = prior.cmd.split(' ')[0];
       if (ui) ui.d.querySelector('.pt').textContent = OP_TITLES[name] || '正在处理';
       const r = await followOp(ui, {}, prior, false, head.state === 'NONE' ? null : head);
-      await finishOpResult(name, r, true, name === 'update' ? prior.cmd.split(' ')[1] : '');
-      await settleOp(prior, r, true);
+      await reportTask(prior, r, true, true);
       return { rc: null, reconciled: true, restoredCommand: r.terminal === 'DONE' ? prior.cmd : null,
         out: '已查看上次操作状态，本次操作未开始。' };
     }
@@ -883,11 +886,11 @@ async function runOp(args, opts = {}) {
     }
     // A bridge error, timeout or malformed reply is NOT evidence of non-start.
     const r = await followOp(ui, opts, op, st.errno === 0 && ack === 'V2 STARTED ' + id);
-    await settleOp(op, r, true);
-    return { ...r, id, cmd };
+    const readback = await reportTask(op, r, true, false, opts.target);
+    return { ...r, id, cmd, readback };
   } finally {
     if (ui) ui.close(); opActive = false;
-    render(); // the result handler owns the post-terminal status sample
+    render();
   }
 }
 async function followOp(ui, opts, op, accepted, first) {
@@ -897,10 +900,11 @@ async function followOp(ui, opts, op, accepted, first) {
     const epoch = opVisibility, p = first && epoch === firstEpoch ? first : await pollOp(op.id); first = null;
     if (opHidden() || epoch !== opVisibility) continue;
     if (!['RUNNING', 'DONE', 'LOST'].includes(p.state)) {
+      if (p.state === 'STALE' && accepted) return { rc: -3, replaced: true, out: '任务记录已被替换，已停止追踪。' };
       if (++misses < 2 && (!accepted || p.state === 'UNAVAILABLE')) { await opDelay(300); continue; }
       return { rc: -2, out: '未能确认本次后台任务的状态。请刷新状态或查看日志；不会重新提交。' };
     }
-    if (p.id !== op.id || p.cmd !== op.cmd) return { rc: -3, out: '后台任务已切换，无法确认本次结果。' };
+    if (p.id !== op.id || p.cmd !== op.cmd) return { rc: -3, replaced: true, out: '后台任务已切换，无法确认本次结果。' };
     accepted = true; misses = 0;
     if (ui) {
       ui.d.querySelector('.ps').textContent = '已用 ' + p.secs + ' 秒' + (p.secs > 20 ? '，离开本页后任务也会继续' : '');
@@ -913,12 +917,28 @@ async function followOp(ui, opts, op, accepted, first) {
     await opDelay(900);
   }
 }
-async function settleOp(op, r, owned) {
-  if (!r.terminal) return;
+// Keep the ticket and the operation lock through readback and presentation.
+// Discovery without a saved intent never clears someone else's task.
+async function reportTask(op, r, owned, resumed, target) {
+  const [name, tag] = op.cmd.split(' ');
+  if (!r.terminal && !r.replaced && owned) {
+    opRetryAfter = Date.now() + Math.min(60000, 5000 * 2 ** Math.min(opRetryCount++, 4));
+    taskNotice = '上次后台任务尚无可确认的回执；将按原编号只读追踪，不会重复提交。';
+  }
+  const sample = await finishOpResult(name, { ...r, observed: !owned }, resumed, target || (name === 'update' ? tag : ''));
+  if (!r.terminal && !r.replaced) return sample;
   await opForeground();
   if (owned && r.terminal === 'DONE') await opCall('clear-if', op.id).catch(() => {});
   await opForeground(); // if discarded during clear, the ticket still pins the result
   taskNotice = ''; lastHandled = op.id; if (owned) forgetOp(op);
+  opRetryCount = 0; opRetryAfter = 0;
+  return sample;
+}
+// A refusal before dispatch has no receipt; don't repeat a terminal readback.
+async function submitAndReport(cmd, opts = {}) {
+  const r = await runOp(cmd, opts);
+  if (!r || r.rc === null) await finishOpResult(cmd.split(' ')[0], r);
+  return r;
 }
 function serviceFeedback(name, msg) {
   const label = {start:'启动', restart:'重启', stop:'停止', lan:'局域网设置'}[name];
@@ -928,12 +948,18 @@ function serviceFeedback(name, msg) {
 // rc -2（读不到进度、页面等待超时）和 -3（任务丢失或被替换）：页面没拿到结果，不等于失败
 function opUnconfirmed(name, r, resumed = false) {
   if (!r || (r.rc !== -2 && r.rc !== -3)) return false;
-  const msg = (resumed ? '上次操作' : '本次操作') + (r.rc === -2 ? '仍可能在后台运行，尚无终态。' : '的任务记录无法确认，结果未知。') + '请刷新状态或查看日志，不要重复提交。';
-  if (['update','rollback','check-update'].includes(name)) { showOut(r.out, !resumed); updateFeedback(msg, true); } else toast(msg);
+  const msg = (resumed ? '上次操作' : '本次操作') + (r.replaced ? '的记录已过期或被替换，结果未知，已停止追踪。' : r.rc === -2 ? '仍可能在后台运行，尚无终态。' : '的任务记录无法确认，结果未知。') + '请刷新状态或查看日志，不要重复提交。';
+  if (['update','rollback','check-update'].includes(name)) { showOut(r.out, !resumed); updateFeedback(msg, true); } else serviceFeedback(name, msg);
   return true;
 }
 function healthText(s) {
-  return !s ? '服务状态未知' : !s.running ? '服务已停止（离线，未验证启动健康）' : s.healthy ? '服务运行中，健康检查通过' : '守护进程在，健康检查未通过（' + s.state + '）';
+  if (!s) return '服务状态未知';
+  if (!s.running) return '服务已停止（离线，未验证启动健康）';
+  if (s.state_reason === 'port_conflict') return '端口冲突，守护进程正在等待重试';
+  if (s.healthy) return '服务运行中，健康检查通过';
+  if (s.health_state === 'unknown') return '守护进程在，健康状态尚未确认';
+  if (s.health_state === 'inactive') return '守护进程在，网关尚未运行';
+  return '守护进程在，健康检查未通过（' + s.state + '）';
 }
 async function finishOpResult(name, r, resumed = false, target = '') {
   const release = ['update','rollback','check-update'].includes(name);
@@ -945,7 +971,7 @@ async function finishOpResult(name, r, resumed = false, target = '') {
   // Sample AFTER the terminal rc, even on failure/resume. A read that crossed a
   // background transition is not the foreground readback; repeat only the read.
   let s, epoch;
-  do { await opForeground(); epoch = opVisibility; s = await refresh(); } while (opHidden() || epoch !== opVisibility);
+  do { await opForeground(); epoch = opVisibility; s = await refresh(true); } while (opHidden() || epoch !== opVisibility);
   if (name === 'check-update') { finishCheck(r, resumed, s); return s; }
   if (name === 'doctor' || name === 'probe-root') {
     const tab = name === 'doctor' ? 'doctor' : 'probe';
@@ -979,11 +1005,12 @@ async function finishOpResult(name, r, resumed = false, target = '') {
 }
 // 页面打开或回到前台时，如果上次的后台任务还在跑或刚结束，接着显示它的进度或结果
 let resuming = false;
-async function resumeOp() {
+async function resumeOp(force = true) {
   if (opActive || resuming) return;
   if (opHidden()) return;
-  resuming = true;
   const saved = savedOp(), serial = opSerial;
+  if (saved && !force && Date.now() < opRetryAfter) return;
+  resuming = true;
   let ui, following = false;
   try {
     let p, epoch;
@@ -999,10 +1026,9 @@ async function resumeOp() {
     const op = saved || { id: p.id, cmd: p.cmd }, name = op.cmd.split(' ')[0];
     following = opActive = true; render();
     if (p.state === 'RUNNING' && p.id === op.id && p.cmd === op.cmd) ui = opSheet(OP_TITLES[name]);
-    const r = await followOp(ui, { live: /^(update|rollback)$/.test(name) }, op, false, p);
-    await finishOpResult(name, { ...r, observed: !saved }, true, name === 'update' ? op.cmd.split(' ')[1] : '');
-    // Discovery without a saved intent is read-only (e.g. a v1 client's task).
-    await settleOp(op, r, !!saved);
+    const r = saved && p.state === 'STALE' ? { rc: -3, replaced: true, out: '任务记录已过期或被替换。' }
+      : await followOp(ui, { live: /^(update|rollback)$/.test(name) }, op, false, p);
+    await reportTask(op, r, !!saved, true);
   } finally {
     if (ui) ui.close(); resuming = false;
     if (following) { opActive = false; render(); }
@@ -1011,7 +1037,7 @@ async function resumeOp() {
 
 /* ── 状态读取与渲染 ───────────────────────────────────────── */
 const STATUS_TTL = 15000;
-let statusUpdatedAt = 0, statusError = '', statusEpoch = 0, expiryTimer, refreshQueued = null;
+let statusUpdatedAt = 0, statusError = '', statusEpoch = 0, statusFailureRevision = 0, statusRetryCount = 0, statusRetryAfter = 0, expiryTimer, refreshQueued = null;
 const isBool = v => typeof v === 'boolean';
 const portNumber = v => /^(?:[1-9]\d{0,4})$/.test(String(v)) && +v <= 65535 ? +v : null;
 const version = v => typeof v === 'string' && /^v?\d+\.\d+\.\d+(?:-[a-zA-Z0-9]+(?:[.-][a-zA-Z0-9]+)*)?$/.test(v) ? v.replace(/^v/, '') : '';
@@ -1024,10 +1050,16 @@ function validStatus(s) {
   for (const k of ['transaction_pending','has_previous','latest_pre','autostart','keep_awake','http_proxy_set']) {
     if (k in s && !isBool(s[k])) return false;
   }
-  for (const k of ['blocked','latest','previous_version','db_backup','dns','mirror','channel','dl_mode','state_reason']) {
+  for (const k of ['blocked','latest','previous_version','db_backup','dns','dns_default','mirror','channel','dl_mode','state_reason','live_host']) {
     if (k in s && typeof s[k] !== 'string') return false;
   }
+  if ('dns_override' in s && s.dns_override !== null && !isBool(s.dns_override)) return false;
+  if ('health_state' in s && !['passed','failed','unknown','inactive'].includes(s.health_state)) return false;
+  if ('rollback_target' in s && (typeof s.rollback_target !== 'string' || (s.rollback_target && !/^[0-9a-f]{64}$/.test(s.rollback_target)))) return false;
+  if (s.live_host && !ipHost(s.live_host, true)) return false;
   if (!['running','stopped','crashloop','unknown'].includes(s.state) || typeof s.pid !== 'string' || typeof s.supervisor_pid !== 'string') return false;
+  if ('health_state' in s && (s.healthy !== (s.health_state === 'passed') || (s.health_state === 'passed' && !s.running))) return false;
+  if (s.state_reason === 'port_conflict') return s.state === 'crashloop' && s.running && !s.pid && !s.healthy && !s.live_listener_known && s.health_state === 'inactive' && /^[1-9]\d*$/.test(s.supervisor_pid);
   if (s.state === 'unknown') {
     if (s.healthy || s.live_listener_known) return false;
     if (s.running) return s.state_reason === 'supervisor_pending' && /^[1-9]\d*$/.test(s.supervisor_pid) && (!s.pid || /^[1-9]\d*$/.test(s.pid));
@@ -1041,6 +1073,8 @@ function validStatus(s) {
 // Never render an opaque diagnostic string from a different controller version.
 function unknownStatusMessage(code) {
   switch (code) {
+    case 'status_timeout': return '控制器状态检查超过时间上限；请稍后重试读取。';
+    case 'db_changed': return '数据库主文件或辅助文件发生变化，无法确认写入状态。请保留数据并重试读取。';
     case 'core_lock': return '暂时无法获取内核锁，请稍后重试读取。';
     case 'supervisor_pending': return '守护进程已登记，网关状态尚未确认。请稍后重试读取。';
     case 'db_open': return '仍有进程打开了数据库或其辅助文件。请勿清理数据或强行启动。';
@@ -1061,12 +1095,12 @@ function freshStatus() {
   return hasBridge() && !opHidden() && S && age >= 0 && age < STATUS_TTL ? S : null;
 }
 // Only numeric IP authorities; never turn an untrusted host, path, or placeholder into a browser intent.
-function ipHost(v) {
+function ipHost(v, wildcard = false) {
   if (typeof v !== 'string') return '';
-  if (/^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/.test(v)) return v !== '0.0.0.0' && v.split('.').every(n => +n < 256) ? v : '';
+  if (/^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/.test(v)) return (wildcard || v !== '0.0.0.0') && v.split('.').every(n => +n < 256) ? v : '';
   const ip = v.startsWith('[') && v.endsWith(']') ? v.slice(1,-1) : v;
   if (!ip.includes(':') || !/^[0-9a-f:.]+$/i.test(ip)) return '';
-  try { const h = new URL('http://[' + ip + ']/').hostname; return h === '[::]' ? '' : h; } catch { return ''; }
+  try { const h = new URL('http://[' + ip + ']/').hostname; return !wildcard && h === '[::]' ? '' : h; } catch { return ''; }
 }
 const loopback = h => h.startsWith('127.') || h === '[::1]' || /^\[::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}\]$/.test(h);
 function listenerState(s) {
@@ -1085,48 +1119,65 @@ function listenerState(s) {
   const ready = s.running && s.healthy && !s.updating;
   const probeOnly = ready && legacy && complete && sameConfig && s.pending_restart === false && host === '127.0.0.1';
   const origin = p => 'http://' + host + ':' + p;
-  const lanHost = ipHost(s.lan_ip);
+  const lanHost = ipHost(s.lan_ip), bindHost = ipHost(s.live_host, true);
+  const coversLAN = lanHost && !loopback(lanHost) && (bindHost === lanHost ||
+    (bindHost === '0.0.0.0' && !lanHost.includes(':')) || (bindHost === '[::]' && lanHost.includes(':')));
   return { known: reliable, conflict, apiPort: reliable || probeOnly ? api : null, panelPort: reliable ? panel : null,
     lan: reliable ? s.live_lan : null, pendingRestart: !!s.running && (s.pending_restart === true || (reliable && differs)),
     apiUrl: ready && (reliable || probeOnly) ? origin(api) + '/v1' : '',
     panelBase: ready && reliable ? origin(panel) : '',
-    lanUrl: ready && reliable && s.live_lan && lanHost && !loopback(lanHost) && (loopback(host) || host === lanHost) ? 'http://' + lanHost + ':' + api + '/v1' : '' };
+    lanUrl: ready && reliable && s.live_lan && coversLAN && (loopback(host) || host === lanHost) ? 'http://' + lanHost + ':' + api + '/v1' : '' };
 }
 function exposure(s, l) {
   const requested = !s || !isBool(s.lan) ? '未知' : s.lan ? '允许局域网' : '仅本机';
   const actual = !s ? '未知' : !s.running ? '服务已停止' : l.lan === null ? '未知（未确认监听记录）' : l.lan ? '允许局域网' : '仅本机';
   return '实际监听：' + actual + '；请求设置：' + requested + (l && l.pendingRestart ? '（待重启）' : '');
 }
-function invalidate(reason) {
+function invalidate(reason, expired = false) {
+  if (!expired) ++statusFailureRevision;
   ++statusEpoch; clearTimeout(expiryTimer); S = null; statusError = reason; render();
 }
-async function refresh() {
-  // A caller asking for a post-command sample must not join a read started before that command.
+let readingRevision = 0;
+async function refresh(requireNew = false) {
+  if (opHidden() || Date.now() < statusRetryAfter) return null;
+  // Coalesce concurrent reads, but preflights and readbacks must begin after
+  // the user decision / command receipt, not reuse a sample that predates it.
   if (refreshing) {
+    if (!requireNew && readingRevision === statusFailureRevision) return refreshing;
     const again = () => { refreshQueued = null; return refresh(); };
     if (!refreshQueued) refreshQueued = refreshing.then(again, again);
     return refreshQueued;
   }
-  const epoch = statusEpoch;
+  const epoch = readingRevision = statusFailureRevision;
   refreshing = (async () => {
-    let next;
+    let next, timedOut = false;
     try {
       const r = await sh(CTL + ' status-json', 8000);
+      timedOut = r.errno === -2;
       if (r.errno !== 0) throw new Error('读取失败（' + r.errno + '）：' + lastLine(r));
       try { next = JSON.parse(r.stdout.trim()); } catch { throw new Error('状态响应不是完整的 JSON'); }
       if (!validStatus(next)) throw new Error('状态字段缺失或进程与健康记录不一致');
       // An explicit unknown must revoke the previous sample and any pending confirmation.
-      if (next.state === 'unknown') throw new Error(unknownStatusMessage(next.state_reason));
-      if (epoch !== statusEpoch || opHidden() || !hasBridge()) return null;
+      if (next.state === 'unknown') {
+        timedOut = next.state_reason === 'status_timeout';
+        throw new Error(unknownStatusMessage(next.state_reason));
+      }
+      if (epoch !== statusFailureRevision || opHidden() || !hasBridge()) return null;
       // A receipt/confirmation is not transferable, even if a later pair happens
       // to return to the original display labels after an observed change (ABA).
-      if (S && !sameRollbackPair(S, next)) ++rollbackRevision;
+      if (rollbackBaseline && !sameRollbackPair(rollbackBaseline, next)) ++rollbackRevision;
       S = next; statusUpdatedAt = Date.now(); statusError = ''; clearTimeout(expiryTimer);
-      expiryTimer = setTimeout(() => { if (S === next) invalidate('设备状态已过期'); }, STATUS_TTL);
+      statusRetryCount = 0; statusRetryAfter = 0;
+      expiryTimer = setTimeout(() => { if (S === next) invalidate('设备状态已过期', true); }, STATUS_TTL);
       return S;
     } catch (e) {
       // A later successful refresh must not resurrect a confirmation opened before this failure.
-      if (epoch === statusEpoch) { ++statusEpoch; S = null; statusError = e.message; clearTimeout(expiryTimer); }
+      if (epoch === statusFailureRevision) {
+        const delay = timedOut ? Math.min(60000, 10000 * 2 ** Math.min(statusRetryCount++, 3)) : 0;
+        if (!timedOut) statusRetryCount = 0;
+        statusRetryAfter = Date.now() + delay;
+        invalidate(e.message + (delay ? '；暂停读取 ' + delay / 1000 + ' 秒，稍后自动重试。' : ''));
+      }
       return null;
     } finally { refreshing = null; render(); }
   })();
@@ -1143,7 +1194,9 @@ function modeText(s) {
 const snapshotTime = () => statusUpdatedAt ? new Date(statusUpdatedAt).toLocaleTimeString() : '';
 let intentActive = false, intentGuard = null;
 function eligible(action, s) {
+  const portConflict = !!(s && s.state === 'crashloop' && s.state_reason === 'port_conflict');
   if (!s || taskNotice || s.updating || listenerState(s).conflict) return false;
+  if (portConflict && !['stop','port','diagnostic'].includes(action)) return false;
   switch (action) {
     case 'start': return !s.running;
     case 'restart': case 'stop': return s.running;
@@ -1152,8 +1205,8 @@ function eligible(action, s) {
     case 'update': return s.transaction_pending !== true && s.dl_mode === 'curl' && !!version(s.core_version) && !!version(s.latest) &&
       (s.channel === 'beta' || (s.channel === 'stable' && !isPre(s.latest))) && s.latest_pre === isPre(s.latest) && verGt(s.latest, s.core_version) &&
       (s.blocked === '' || (!!version(s.blocked) && version(s.latest) !== version(s.blocked)));
-    case 'rollback': return s.transaction_pending !== true && s.has_previous === true && !!version(s.previous_version) && !!version(s.core_version) && typeof s.db_backup === 'string';
-    case 'lan': return isBool(s.lan);
+    case 'rollback': return typeof s.rollback_target === 'string' && /^[0-9a-f]{64}$/.test(s.rollback_target) && s.transaction_pending !== true && s.has_previous === true && !!version(s.previous_version) && !!version(s.core_version) && typeof s.db_backup === 'string';
+    case 'lan': return isBool(s.lan) && (s.running || s.lan);
     case 'awake': return isBool(s.keep_awake);
     case 'autostart': return isBool(s.autostart);
     case 'captcha': return ['0','1'].includes(s.captcha);
@@ -1195,14 +1248,13 @@ async function withIntent(action, work) {
     render(); toast('本次操作未开始：请先核对最新状态或等待当前任务结束。'); return;
   }
   intentActive = true; renderControls(before, listenerState(before));
-  async function verify(same = () => true) {
+  async function verify(same = () => true, confirmationEpoch = epoch) {
     const current = () => {
       const t = freshStatus();
-      return epoch === statusEpoch && eligible(action, t) && t.running === before.running && t.healthy === before.healthy &&
-        t.state === before.state && t.supervisor_pid === before.supervisor_pid && t.pid === before.pid && same(t);
+      return confirmationEpoch === statusEpoch && eligible(action, t) && sameProcess(before, t) && same(t);
     };
     if (!opActive && current()) {
-      const s = await refresh();
+      const s = await refresh(true);
       if (s && s === freshStatus() && !opActive && current()) {
         intentGuard = current; // recheck after the async task-head read, immediately before dispatch
         return s;
@@ -1212,8 +1264,9 @@ async function withIntent(action, work) {
   }
   try { return await work(before, verify); }
   catch { const msg = '操作中断，结果未确认；请刷新或查看日志，不要重复提交。'; invalidate(msg); if (['update','rollback','check-update'].includes(action)) updateFeedback(msg, true); else toast(msg); }
-  finally { intentGuard = null; intentActive = false; render(); }
+  finally { rollbackBaseline = null; intentGuard = null; intentActive = false; render(); }
 }
+const sameProcess = (a,b) => ['running','healthy','health_state','state','state_reason','supervisor_pid','pid'].every(k => a[k] === b[k]);
 function render() {
   const s = freshStatus(), listener = s && listenerState(s);
   const why = !hasBridge() ? bridgeMessage() : statusError || (S ? '设备状态已过期' : '等待读取设备状态');
@@ -1226,7 +1279,7 @@ function render() {
   $('statusNotice').hidden = !notice;
   if ($('statusWhy').textContent !== notice) $('statusWhy').textContent = notice;
   renderControls(s, listener);
-  $('lanState').textContent = exposure(s, listener);
+  $('lanState').textContent = exposure(s, listener) + (s && !s.running && s.lan === false ? '。请先启动网关，再开启局域网访问。' : '');
   if (!s) {
     $('heroT').textContent = !hasBridge() ? (window.ksu ? '缺少异步命令支持' : '浏览器预览') : '网关状态未知';
     $('heroS1').textContent = why; $('heroS2').textContent = '不会启动、停止或修改网关。';
@@ -1246,7 +1299,11 @@ function render() {
   // 状态卡
   let cls = '', icon = ICONS.stop, t = '已停止', s1 = '当前内核：' + (version(s.core_version) ? 'v' + version(s.core_version) : '未知'), s2 = '点击「启动」后再访问网关';
   if (s.running && s.healthy) { cls = 'ok'; icon = ICONS.ok; t = '运行中 · 健康检查通过'; s1 += ' · ' + modeText(s); s2 = exposure(s, listener); }
-  else if (s.running) { cls = s.state === 'crashloop' ? 'bad' : 'warn'; icon = ICONS.warn; t = '守护进程在 · 健康检查未通过'; s2 = '状态：' + s.state + '，请查看守护日志。'; }
+  else if (s.running) {
+    cls = s.state === 'crashloop' ? 'bad' : 'warn'; icon = ICONS.warn; t = healthText(s);
+    s2 = s.state_reason === 'port_conflict' ? '请在「设置」中修改 API 端口，或点「停止」结束重试。'
+      : s.health_state === 'unknown' ? '暂时无法核实就绪状态。请稍后重试读取或查看守护日志。' : '请查看守护日志。';
+  }
   if (s.updating) s2 += ' · 正在处理内核更新或回滚';
   $('hero').className = 'hero ' + cls; $('heroIcon').innerHTML = icon;
   $('heroT').textContent = t; $('heroS1').textContent = s1; $('heroS2').textContent = s2;
@@ -1306,7 +1363,7 @@ function render() {
   $('dlWarn').hidden = canCheck;
   $('dlWarnText').textContent = canCheck ? '' : '本机缺少 /system/bin/curl，模块管理页和 CLI 均无法安全检查或安装内核更新。请在 KernelSU 管理器中安装完整模块 ZIP。';
   $('rollbackT').textContent = s.has_previous === true && version(s.previous_version) ? '回滚到 v' + version(s.previous_version) : '回滚到上一个版本';
-  $('rollbackS').textContent = s.has_previous === false ? '暂无可回滚的版本' : version(s.previous_version) ? '切换到保存的内核快照' : '快照版本未知';
+  $('rollbackS').textContent = s.has_previous === false ? '暂无可回滚的版本' : !s.rollback_target ? '无法核实回滚目标，请刷新状态或更新模块后重试。' : version(s.previous_version) ? '切换到保存的内核快照' : '快照版本未知';
   $('blockedItem').hidden = !s.blocked;
   $('blockedS').textContent = s.blocked ? '自动更新会跳过 v' + s.blocked.replace(/^v/, '') : '';
   $('dbItem').hidden = !s.db_backup;
@@ -1348,7 +1405,7 @@ const INP = {
 };
 const DD = {
   channel: { key: 'A2A_UPDATE_CHANNEL', get: s => s.channel || 'stable', opts: [['stable', '仅正式版'], ['beta', '包含预发布版']],
-    confirm: v => v === 'beta' && { title: '接收预发布版？', summary: '预发布版可能不稳定。\n开着自动安装时，预发布版也会被自动装上；启动失败时会尝试回滚（含数据库）。切换通道后可手动检查更新。' } },
+    confirm: v => v === 'beta' && { title: '接收预发布版？', summary: '预发布版可能不稳定。\n开启自动安装后，预发布版也可能自动安装。确认启动失败且停写和备份条件满足时，才会尝试回滚（含数据库）。切换通道后可手动检查更新。' } },
   autoupd: { key: 'A2A_AUTO_UPDATE', get: s => String(s.auto_update || '2'), opts: [['1', '自动安装'], ['2', '仅提醒'], ['0', '关闭']] },
   autohour: { key: 'A2A_AUTO_UPDATE_HOUR', get: s => String(+s.auto_update_hour || 0), opts: Array.from({ length: 24 }, (_, h) => [String(h), hourLabel(h)]) },
 };
@@ -1362,17 +1419,17 @@ async function setKey(action, c, val, verify, same, matches) {
   if (!intentGuard || !intentGuard()) { toast(taskNotice || '状态已变化，本次设置未提交。'); return false; }
   const reset = c.unsetEmpty && val === '';
   const r = await sh(CTL + (reset ? ' unset ' + c.key : ' set ' + c.key + ' ' + q(val)), 15000);
-  const after = await refresh();
+  const after = await refresh(true);
   if (r.errno !== 0) { toast('保存命令返回 ' + r.errno + '：' + (c.secret ? '请核对代理设置' : lastLine(r))); return false; }
   if (after && c.hidden && val && c.get(after) === c.hidden) {
     toast('下载加速已配置，设备已隐藏地址，无法核对具体内容。'); return false;
   }
   // The controller reports effective DNS after unset. A missing field is never evidence for a UI fallback.
-  if (!eligible(action, after) || !(reset ? after.dns.trim() && c.validate(after.dns) === true : matches(after))) {
+  if (!eligible(action, after) || !(reset ? after.dns_override === false && after.dns === after.dns_default && after.dns.trim() && c.validate(after.dns) === true : matches(after))) {
     toast('命令已返回，但无法确认保存结果；请刷新核对，不要重复提交。'); return false;
   }
   if (reset && before.dns === after.dns) { toast('当前 DNS 配置未变化。'); return true; }
-  const pending = c.restart && before.running && after.running && before.pid === after.pid;
+  const pending = c.restart && before.running && after.running && before.pid && before.pid === after.pid;
   if (pending) markRestart();
   toast(pending ? '设置已保存，重启后生效' : '设置已保存'); return true;
 }
@@ -1385,8 +1442,7 @@ document.querySelectorAll('[data-sw]').forEach(el => el.onclick = () => withInte
   }
   if (el.dataset.sw !== 'lan') return setKey(el.dataset.sw, c, next ? c.on : c.off, verify, same, t => c.get(t) === next);
   if (!await verify(same)) return;
-  const r = await runOp('lan ' + (next ? 'on' : 'off'), { title: '正在修改局域网访问设置' });
-  await finishOpResult('lan', r);
+  await submitAndReport('lan ' + (next ? 'on' : 'off'));
 }));
 document.querySelectorAll('[data-inp]').forEach(el => el.onclick = () => withIntent(el.dataset.inp, async (s, verify) => {
   const c = INP[el.dataset.inp], sec = c.secret, old = sec ? sec.isSet(s) : String(c.get(s));
@@ -1422,7 +1478,7 @@ function serviceAction(action) {
       const r = await dialog({ title: '停止网关？', summary: '停止后，依赖本机网关的客户端会无法使用。', buttons: [{ text: '取消' }, { text: '停止', danger: true }] });
       if (r.index !== 1) return;
     }
-    if (await verify()) await finishOpResult(action, await runOp(action));
+    if (await verify()) await submitAndReport(action);
   });
 }
 $('btnToggle').onclick = () => serviceAction(S && S.running ? 'stop' : 'start');
@@ -1464,7 +1520,7 @@ document.querySelectorAll('[data-open],[data-copy]').forEach(el => el.onclick = 
   const sel = window.getSelection && window.getSelection();
   if (el.dataset.copy && sel && sel.type === 'Range' && sel.toString().trim()) return;
   const url = endpoint(el, freshStatus()), epoch = statusEpoch;
-  if (!url || endpoint(el, await refresh()) !== url || epoch !== statusEpoch || endpoint(el, freshStatus()) !== url) { render(); toast('地址不可用或已变化，请核对最新状态。'); return; }
+  if (!url || endpoint(el, await refresh(true)) !== url || epoch !== statusEpoch || endpoint(el, freshStatus()) !== url) { render(); toast('地址不可用或已变化，请核对最新状态。'); return; }
   if (el.dataset.copy) { toast(await copyText(url) ? '已复制 API 地址' : '未能确认复制，请长按地址手动复制'); return; }
   if (!await externalBrowser(url)) {
     if (endpoint(el, freshStatus()) === url) await dialog({ title: '未能确认浏览器已打开', summary: '可在本机浏览器手动输入：\n' + url, buttons: [{ text: '知道了', pri: true }] });
@@ -1494,7 +1550,7 @@ $('guideItem').onclick = () => dialog({ title: '首次使用 · 四步接入', l
   summary: '本页是 KernelSU 模块控制台，不是浏览器面板。关闭本页不会停止网关。\n① 先保持仅本机访问。在模块里启动网关，健康检查通过后，点「打开管理面板」在本机浏览器注册管理员。\n② 在浏览器面板的「网关 Key」页创建密钥。客户端用网关密钥，不用管理员密码。\n③ 添加提供商和账号；需要插件时在面板的「插件」页检查安装状态。\n④ 客户端 Base URL 填主页可复制的 API 地址（以 /v1 结尾），不要填面板端口或 /m。其他设备仅在实际局域网监听已确认时使用局域网地址。',
   buttons: [{ text: '知道了', pri: true }] });
 $('uninstallItem').onclick = () => dialog({ title: '卸载说明', left: true,
-  summary: '在 KernelSU 管理器里删除本模块即可，网关会立刻停止。\n账号、网关密钥、插件和请求记录都保存在 /data/adb/agent2api，默认会保留，重装后原样恢复。\n如果想连数据一起删除，请在卸载前用终端执行：\nsu -c touch /data/adb/agent2api/.purge-on-uninstall',
+  summary: '请先停止网关并确认结果。通过 KernelSU 管理器卸载时，模块也会尝试停止网关。\n账号、网关密钥、插件和请求记录默认保留在 /data/adb/agent2api。成功重装后，旧的清除标记失效。\n仅当你已备份且确认本次卸载要清空数据时，才在卸载前用终端执行：\nsu -c touch /data/adb/agent2api/.purge-on-uninstall',
   buttons: [{ text: '知道了', pri: true }] });
 
 /* ── 更新页操作 ───────────────────────────────────────────── */
@@ -1516,43 +1572,56 @@ function finishCheck(r, resumed, s) {
 $('btnCheck').onclick = () => withIntent('check-update', async (s, verify) => {
   if (!await verify(t => t.channel === s.channel)) return;
   checkActive = true; busy($('btnCheck'), true, '查询中'); updateFeedback('正在查询当前通道，不会安装更新。');
-  try { await finishOpResult('check-update', await runOp('check-update', { quiet: true })); }
+  try { await submitAndReport('check-update', { quiet: true }); }
   finally { busy($('btnCheck'), false); checkActive = false; }
 });
 $('btnUpdate').onclick = () => withIntent('update', async (s, verify) => {
   const target = s.latest;
   const r = await dialog({ title: '更新到 ' + target + '？',
     summary: (s.latest_pre ? '这是预发布版，可能不稳定。\n' : '') + '安装前会独立核对 GitHub ARM64 资产的 SHA-256。' +
-      (s.running ? '当前服务运行中；切换会中断请求。启动失败时会尝试自动回滚（含数据库）。' : '当前服务已停止；离线切换后需下次启动才能验证健康。'),
+      (s.running ? '当前服务运行中；切换会中断请求。确认启动失败且停写和备份条件满足时，才会尝试自动回滚（含数据库）。' : '当前服务已停止；离线切换后需下次启动才能验证健康。'),
     buttons: [{ text: '取消' }, { text: '更新', pri: true }] });
   if (r.index !== 1 || !await verify(t => t.latest === target && t.channel === s.channel && t.core_version === s.core_version)) return;
   updateFeedback('已请求更新到 ' + target + '，等待任务结果。');
-  await finishOpResult('update', await runOp('update ' + q(target), { live: true }), false, target);
+  await submitAndReport('update ' + q(target), { live: true, target });
 });
-let rollbackRevision = 0;
-const sameRollbackPair = (a,b) => ['core_version','has_previous','previous_version','db_backup','blocked','transaction_pending','updating'].every(k => a[k] === b[k]);
+let rollbackRevision = 0, rollbackBaseline = null;
+const sameRollbackPair = (a,b) => ['core_version','has_previous','previous_version','rollback_target','db_backup','blocked','transaction_pending','updating'].every(k => a[k] === b[k]);
 $('rollbackItem').onclick = () => withIntent('rollback', async (s, verify) => {
-  const target = s.previous_version, revision = rollbackRevision;
+  const target = s.previous_version, revision = rollbackRevision, continuity = statusFailureRevision;
+  rollbackBaseline = s;
   const same = t => revision === rollbackRevision && sameRollbackPair(s, t);
-  const r = await dialog({ title: '回滚到 v' + version(target) + '？', summary: '当前内核 v' + version(s.core_version) + ' 将被自动更新跳过。' + healthText(s) + '。' + (s.running ? '切换会中断请求。' : '下次启动才能验证健康。'),
+  const r = await dialog({ title: '回滚到 v' + version(target) + '？', summary: '目标指纹：' + s.rollback_target.slice(0, 12) + '…\n回滚成功后，自动更新会跳过当前内核 v' + version(s.core_version) + '。' + healthText(s) + '。' + (s.running ? '切换会中断请求。' : '下次启动才能验证健康。'),
     buttons: [{ text: '取消' }, { text: '回滚', danger: true }] });
-  if (r.index !== 1 || !await verify(same)) return;
-  const res = await runOp('rollback', { live: true });
-  const after = await finishOpResult('rollback', res, false, target);
-  if (res?.rc !== 2 || res.terminal !== 'DONE' || res.cmd !== 'rollback' || !requestId(res.id) ||
-      !after || !intentGuard() || !after.db_backup) return;
+  if (r.index !== 1) return;
+  if (!await verify(same)) return updateFeedback('回滚目标或状态已变化或无法核实，请刷新并重新确认。未提交回滚。', true);
+  const rollbackSource = 'rollback --if-core ' + s.rollback_target;
+  const res = await submitAndReport(rollbackSource, { live: true, target });
+  if (res?.rc !== 2 || res.terminal !== 'DONE' || res.cmd !== rollbackSource || !requestId(res.id)) return;
+  // The old consent is spent. Only an ordinary TTL expiry during the task may
+  // be bridged by its new terminal readback. A failed read, hidden page or
+  // intervening change to either snapshot permanently breaks this chain.
+  const after = res.readback, restoreEpoch = statusEpoch;
+  const current = () => {
+    const t = freshStatus();
+    return continuity === statusFailureRevision && restoreEpoch === statusEpoch &&
+      eligible('rollback', t) && sameProcess(s, t) && same(t);
+  };
+  const changed = () => updateFeedback('回滚返回 2，但状态连续性、目标或备份无法核实，未提交数据库恢复。请刷新并重新确认。', true);
+  if (!after || !after.db_backup || !current()) return changed();
   // clear-if may already have hidden this generation. Only its pinned, typed
   // rc=2 offer (not output text, labels alone, or a newer head) can open the sheet.
   const reply = await opCall('rollback-plan', res.id);
   const offer = reply.stdout.replace(/\r?\n$/, ''), proof = offer.split(' ')[3];
   if (reply.errno !== 0 || !/^[0-9a-f]{64}$/.test(proof || '') || !/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(after.db_backup) ||
-      offer !== `V2 ROLLBACK-PLAN ${res.id} ${proof} ${version(s.core_version)} ${version(target)} ${after.db_backup}` || !intentGuard()) {
+      offer !== `V2 ROLLBACK-PLAN ${res.id} ${proof} ${version(s.core_version)} ${version(target)} ${after.db_backup}` || !current()) {
     updateFeedback('未取得与本次回滚匹配的恢复方案，未提交数据库恢复。', true); return;
   }
   const r2 = await dialog({ title: '同时恢复数据库并回滚？', summary: '无法确认当前数据库与旧内核兼容。v' + version(s.core_version) + ' → v' + version(target) + '：恢复备份 ' + after.db_backup + ' 后，备份之后新增的账号、密钥和请求记录会丢失。取消不会提交恢复。',
     buttons: [{ text: '取消' }, { text: '恢复备份并回滚', danger: true }] });
-  if (r2.index !== 1 || !await verify(same)) return;
-  await finishOpResult('rollback', await runOp(`rollback --with-db-if ${res.id} ${proof}`, { live: true }), false, target);
+  if (r2.index !== 1) return;
+  if (!current() || !await verify(same, restoreEpoch)) return changed();
+  await submitAndReport(`rollback --with-db-if ${res.id} ${proof}`, { live: true, target, rollbackSource });
 });
 
 /* ── 日志页 ───────────────────────────────────────────────── */
@@ -1693,15 +1762,19 @@ function onScroll() { const c = window.scrollY > 30; $('appbar').classList.toggl
 window.addEventListener('scroll', onScroll, { passive: true });
 
 /* ── 启动 ─────────────────────────────────────────────────── */
-function reconnect() { return refresh().then(s => { if (s && s === freshStatus() && !intentActive) return resumeOp(); }); }
-$('staleBanner').onclick = reconnect;
+async function reconnect(manual = false) {
+  if (opActive || opHidden() || !hasBridge()) return;
+  const s = await refresh();
+  if (!intentActive && ((s && s === freshStatus()) || savedOp())) return resumeOp(manual);
+}
+$('staleBanner').onclick = () => reconnect(true);
 render();
 if (hasBridge() && !document.hidden) reconnect();
 const tick = () => {
   if (!hasBridge()) { if (S) invalidate(bridgeMessage()); return; }
-  if (opActive || refreshing || opHidden()) return;
+  if (opActive || refreshing || resuming || opHidden()) return;
   // If the first sample or V2 check failed, a later successful sample also needs a task-head read.
-  return taskNotice && !intentActive ? reconnect() : refresh();
+  return !intentActive && (taskNotice || savedOp()) ? reconnect() : refresh();
 };
 let timer = setInterval(tick, 5000);
 document.addEventListener('visibilitychange', () => {

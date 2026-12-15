@@ -23,6 +23,7 @@ async function page(t, {decide, changeOffer, loseClear = false} = {}) {
   }
   function must(...args) { const r = shell(...args); assert.equal(r.status,0,r.stderr); return r.stdout; }
   must('init');
+  const initialTarget = must('target').trim(); assert.match(initialTarget,/^[a-f0-9]{64}$/);
   const read = p => readFileSync(join(box,'data',p), 'utf8').trim();
   const calls = [], dialogs = [], nodes = new Map(), document = new EventTarget(), window = new EventTarget();
   function node(key) {
@@ -42,9 +43,9 @@ async function page(t, {decide, changeOffer, loseClear = false} = {}) {
     try {
       let r;
       if (cmd.endsWith(' status-json')) {
-        r = {status:0, stdout:JSON.stringify({running:false,healthy:false,updating:false,state:'stopped',pid:'',supervisor_pid:'',
-          core_version:read('core/active/VERSION'),previous_version:read('core/previous/VERSION'),has_previous:true,
-          db_backup:read('core/db-backup/.time'),blocked:existsSync(join(box,'data/core/blocked')) ? read('core/blocked') : '',transaction_pending:false})};
+        // Let the page parse the actual controller sample, including the selected
+        // rollback pair and the absence of another target after a restore.
+        r = {status:0, stdout:must('status-json')};
       } else {
         const match = / uiop (.+)$/.exec(cmd); assert.ok(match,cmd);
         const words = match[1].split(' '), [verb,id,,...args] = words; calls.push(words);
@@ -59,12 +60,12 @@ async function page(t, {decide, changeOffer, loseClear = false} = {}) {
     } catch (e) { fault = e; throw e; }
   }};
   await ctx.reconnect(); await node('rollbackItem').onclick(); if (fault) throw fault;
-  return {calls, dialogs, read, ctx, result:node('updResultText').textContent, out:node('updOut').textContent};
+  return {calls, dialogs, read, ctx, initialTarget, result:node('updResultText').textContent, out:node('updOut').textContent};
 }
 const submits = ui => ui.calls.filter(([v]) => v === 'submit');
 function assertBound(ui) {
   const [first, second] = submits(ui); assert.equal(submits(ui).length,2);
-  assert.deepEqual(first.slice(2), ['-','rollback']);
+  assert.deepEqual(first.slice(2), ['-','rollback','--if-core',ui.initialTarget]);
   assert.deepEqual(second.slice(2,6), [first[1],'rollback','--with-db-if',first[1]]);
   assert.match(second[6],/^[0-9a-f]{64}$/); assert.equal(second.length,7);
   const i = ui.calls.findIndex(([v]) => v === 'rollback-plan');
@@ -99,5 +100,5 @@ test('absent, malformed, wrong-ID, wrong-label or old-ctl offer cannot open a re
 
 test('on-wire rejection of a syntactically valid but wrong digest never downgrades to naked CLI', async t => {
   const ui = await page(t,{changeOffer:r => ({...r,stdout:r.stdout.replace(/[0-9a-f]{64}/,'0'.repeat(64))})});
-  assertBound(ui); assert.equal(ui.read('home/agent2api.db'),'live'); assert.equal(ui.read('run/uiop/cmd'),'rollback');
+  assertBound(ui); assert.equal(ui.read('home/agent2api.db'),'live'); assert.equal(ui.read('run/uiop/cmd'),`rollback --if-core ${ui.initialTarget}`);
 });

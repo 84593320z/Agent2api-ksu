@@ -79,7 +79,9 @@ function devtools(child) {
   function send(method, params = {}, sessionId) {
     if (failure) return Promise.reject(failure);
     return new Promise((resolve, reject) => {
-      const id = ++serial, timer = setTimeout(() => fail(Error(`${method}: DevTools timeout`)), 15000);
+      // The conflict -> timeout scenario waits for two independent UI polls.
+      const timeout = method === 'Runtime.evaluate' ? 30000 : 15000;
+      const id = ++serial, timer = setTimeout(() => fail(Error(`${method}: DevTools timeout`)), timeout);
       pending.set(id, (error, result) => { clearTimeout(timer); if (error) reject(Error(`${method}: ${error.message}`)); else resolve(result); });
       tx.write(JSON.stringify({ id, method, params, sessionId }) + '\0');
     });
@@ -96,19 +98,26 @@ function beforeLoad(origin) {
   addEventListener('securitypolicyviolation', e => state.errors.push('CSP: ' + e.violatedDirective));
   if (location.pathname !== '/mock') return; // ordinary Chrome: no ksu at all
 
-  const status = { running: true, healthy: true, updating: false, state: 'running', mode: 'chroot',
+  const status = { running: true, healthy: true, health_state: 'passed', updating: false, state: 'running', mode: 'chroot',
     supervisor_pid: '401', pid: '417', plugins: 3, uptime: 4380, module_version: 'v1.7-smoke', core_version: '1.4.2',
     latest: 'v1.4.3', latest_pre: false, channel: 'stable', dl_mode: 'curl', has_previous: false, blocked: '', db_backup: '',
     auto_update: '2', auto_update_hour: '4', url_host: '127.0.0.1', port: '3100', panel_port: '3101', lan: false,
-    live_listener_known: true, live_url_host: '127.0.0.1', live_port: '3100', live_panel_port: '3101', live_lan: false,
-    pending_restart: false, autostart: true, keep_awake: false, captcha: '1', dns: '', mirror: '', http_proxy_set: false };
+    live_listener_known: true, live_host: '127.0.0.1', live_url_host: '127.0.0.1', live_port: '3100', live_panel_port: '3101', live_lan: false,
+    rollback_target: '', previous_version: '', dns_default: '223.5.5.5 119.29.29.29', dns_override: false,
+    transaction_pending: false, pending_restart: false, autostart: true, keep_awake: false, captcha: '1',
+    dns: '223.5.5.5 119.29.29.29', mirror: '', http_proxy_set: false };
   const ctl = 'sh /data/adb/modules/agent2api/agent2api-ctl ';
   const replies = new Map([[ctl + 'status-json', JSON.stringify(status)], [ctl + 'uiop status', 'V2 NONE -'],
     [ctl + 'log 300', 'INFO fixture gateway ready'], [ctl + 'supervisor-log 200', 'INFO fixture supervisor ready']]);
-  state.pending = pending => replies.set(ctl + 'status-json', JSON.stringify(pending ? {
-    ...status, state: 'unknown', state_reason: 'supervisor_pending', healthy: false,
-    live_listener_known: false, live_url_host: '', live_port: '', live_panel_port: ''
-  } : status));
+  state.withoutGateway = reason => {
+    const conflict = reason === 'port_conflict', timedOut = reason === 'status_timeout';
+    replies.set(ctl + 'status-json', JSON.stringify(reason ? {
+      ...status, running: !timedOut, state: conflict ? 'crashloop' : 'unknown', state_reason: reason,
+      supervisor_pid: timedOut ? '' : status.supervisor_pid, pid: '', mode: '', uptime: 0,
+      healthy: false, health_state: conflict ? 'inactive' : 'unknown', live_listener_known: false,
+      live_host: '', live_url_host: '', live_port: '', live_panel_port: ''
+    } : status));
+  };
   const gate = new Promise(resolve => { state.release = resolve; }); // inspect the cold, in-flight read first
   function refused() { state.errors.push('unexpected bridge request'); throw Error('fixture refused bridge request'); }
   window.ksu = Object.freeze({ exec: refused, spawn(command, args, options, handle) {
@@ -182,10 +191,10 @@ async function exercise(width, mock) {
   layout('logs'); clean();
   if (mock && width === 360) {
     // A successful bridge read can still revoke a previously healthy sample.
-    state.pending(true); visit('home');
+    state.withoutGateway('supervisor_pending'); visit('home');
     await until(() => text('#statusWhy').includes('守护进程已登记'), 'missing pending status reason', 9000);
     closed(); layout('home'); check(text('#heroT') === '网关状态未知', 'pending classified as stopped');
-    state.pending(false); one('#staleBanner').click();
+    state.withoutGateway(''); one('#staleBanner').click();
     await until(() => !one('#btnToggle').disabled && text('#localUrl') === 'http://127.0.0.1:3100/v1',
       'retry did not restore the verified snapshot');
     check(!visible(one('#statusNotice')), 'stale notice survived recovery');
@@ -197,6 +206,21 @@ async function exercise(width, mock) {
     await until(() => text('#statusWhy').includes('fixture offline'), 'failed read did not replace the snapshot', 9000);
     closed(); layout('home'); check(!one('#hero').classList.contains('ok'), 'stale healthy indicator');
     visit('logs');
+  }
+  if (mock && width === 1280) {
+    state.withoutGateway('port_conflict'); visit('home');
+    await until(() => /端口/.test(text('#heroT') + text('#heroS2')) && !one('#btnToggle').disabled,
+      'confirmed port conflict did not offer recovery', 9000);
+    check(text('#btnToggle').includes('停止') && one('#btnRestart').disabled && one('#btnUpdate').disabled,
+      'conflict offered an unrelated mutation');
+    check(!/https?:\/\//i.test(text('#localUrl') + text('#panelUrl')), 'conflict advertised a stale listener');
+    visit('settings');
+    const port = one('[data-inp="port"]');
+    check(port.tabIndex === 0 && port.getAttribute('aria-disabled') === 'false' && getComputedStyle(port).pointerEvents !== 'none',
+      'cannot edit the port to resolve a conflict');
+    state.withoutGateway('status_timeout'); visit('home');
+    await until(() => /超时|时间上限/.test(text('#statusWhy')), 'controller timeout not explained', 9000);
+    closed(); layout('home'); visit('logs');
   }
   one('#chips [data-tab="gw"]').focus(); // establish a starting point; CDP sends actual keyboard input next
   return document.activeElement.matches('#chips [data-tab="gw"][aria-selected="true"]');

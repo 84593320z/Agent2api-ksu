@@ -18,7 +18,10 @@
   <script>
     // 与主题持久化配合：在 CSS 解析前先贴上 data-theme，避免深色模式首屏闪烁
     (() => {
-      const mode = localStorage.getItem('workbuddy-desktop-theme') || 'system';
+      const read = key => {
+        try { return localStorage.getItem(key); } catch { return null; }
+      };
+      const mode = read('workbuddy-desktop-theme') || 'system';
       document.documentElement.dataset.theme = mode;
       const dark = mode === 'dark'
         || (mode === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
@@ -28,7 +31,7 @@
       // 这只是**尽力而为**的反闪烁：桥（workbuddyDesktop）此时已由壳注入（初始化脚本
       // 先于页面脚本执行），但命令异步生效且失败不重试；权威的一次在 app.js 的启动
       // 路径上（applyZoom(storedZoom())）—— 同一份 localStorage，重复应用无副作用。
-      const zoom = Number(localStorage.getItem('workbuddy-desktop-zoom'));
+      const zoom = Number(read('workbuddy-desktop-zoom'));
       if (Number.isFinite(zoom) && zoom >= 80 && zoom <= 130) {
         try { window.workbuddyDesktop?.setZoom?.(zoom / 100); } catch { /* 浏览器直开忽略 */ }
       }

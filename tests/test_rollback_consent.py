@@ -5,6 +5,7 @@ explicit worker deliveries exec a shell, and SELF is this fixture's own driver.
 The actual core seals, DB image validation, journal, archive and receipt survive
 across processes; no real device, proc, gateway, clock, sync or network is used.
 """
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -12,6 +13,7 @@ import tempfile
 import unittest
 
 import test_recovery as recovery
+from fixture_shell import fixture_shell
 
 A, B, C = (c * 32 for c in 'abc')
 STAMP = '2026-02-01 12:00:00'
@@ -23,9 +25,17 @@ lock_busy() { [ -d "$RUND/$1.held" ]; }; lock_drop() { rmdir "$RUND/$1.held"; }
 never() { echo "$*" > "$FIX/forbidden"; exit 95; }
 uiop_launch() { printf '%s\n' "$*" >> "$FIX/launches"; }; is_ours() { return 1; }
 locked() { lock_busy update && lock_busy lifecycle && lock_busy core || never outside-writer-locks; }
-observe_lifecycle() { locked; _super=; }; quiescent() { locked; }
-stat() { [ "$2" != '%d:%i' ] || locked; command stat "$@"; }
+observe_lifecycle() { locked; _super=; }
+# Status is a separate read-only invocation. Run the real quiescence scan
+# against a synthetic proc tree; keep the writer-lock assertions for actions.
+if [ "$1" != status-json ]; then
+  quiescent() { locked; }
+  stat() { [ "$2" != '%d:%i' ] || locked; command stat "$@"; }
+fi
 mv() {
+  # Shell locals are dynamically scoped: do not overwrite db_copy_family's
+  # destination when observing the final .image.tmp -> .image rename.
+  local dst
   for dst do :; done
   case $dst in ./rollback.offer|"$BLOCKF"|"$PENDDB") locked; echo "$dst" >> "$FIX/writes";; esac
   command mv "$@"
@@ -55,6 +65,12 @@ case "$1" in
         db_snapshot_for "$z" >/dev/null ;;
       *) never switch ;;
     esac ;;
+  target) lock_take update && lifecycle_core_take || exit 94
+    trap 'lifecycle_core_drop; lock_drop update' EXIT
+    if rollback_target; then echo "$_rb_target"; fi ;;
+  status-json) fixture_procfs || exit 94
+    LATESTF=$RUND/latest.v2; MODEF=$RUND/mode; LOG=$LOGD/gateway.log
+    cmd_status_json ;;
   uiop) shift; cmd_uiop "$@" ;;
   worker) shift; cmd_uiop_run "$@" ;;
   rollback) shift; cmd_rollback "$@" ;;
@@ -79,7 +95,7 @@ class RollbackConsent(unittest.TestCase):
         self.call('init')
 
     def call(self, *args, rc=0):
-        r = subprocess.run(['/bin/sh', self.driver, *args], env=self.env, cwd=self.box,
+        r = subprocess.run([*fixture_shell(self.env), self.driver, *args], env=self.env, cwd=self.box,
                            capture_output=True, text=True, timeout=25)
         self.assertFalse((self.box / 'forbidden').exists(), (r.stdout, r.stderr))
         self.assertEqual(r.returncode, rc, (args, r.stdout, r.stderr))
@@ -89,8 +105,10 @@ class RollbackConsent(unittest.TestCase):
         self.assertEqual(self.call('uiop', 'submit', rid, base, *cmd), 'V2 STARTED ' + rid)
 
     def first(self, rid=A, base='-'):
-        self.submit(rid, base, 'rollback'); self.call('worker', rid, 'rollback')
-        self.assertEqual(self.call('uiop', 'status', rid).splitlines()[:2], [f'V2 DONE {rid} 2', 'rollback'])
+        cmd = ('rollback', '--if-core', self.call('target'))
+        self.assertRegex(cmd[2], r'^[a-f0-9]{64}$')
+        self.submit(rid, base, *cmd); self.call('worker', rid, *cmd)
+        self.assertEqual(self.call('uiop', 'status', rid).splitlines()[:2], [f'V2 DONE {rid} 2', ' '.join(cmd)])
         self.call('uiop', 'clear-if', rid)  # production settleOp, BEFORE the sheet
         self.assertEqual(self.call('uiop', 'status'), 'V2 NONE ' + rid)
 
@@ -109,6 +127,20 @@ class RollbackConsent(unittest.TestCase):
         self.assertFalse((self.run_dir / 'pending-db').exists()); self.assertFalse((self.run_dir / 'pending-core').exists())
         self.assertFalse(list(self.db.parent.glob('.db-re*')))
 
+    def test_display_target_matches_worker_and_changes_on_identical_replacement(self):
+        before = json.loads(self.call('status-json'))
+        self.assertEqual((before['state'], before['health_state']), ('stopped', 'inactive'))
+        self.assertEqual((before['core_version'], before['previous_version'], before['db_backup']),
+                         ('2.0.0', '1.0.0', STAMP))
+        self.assertTrue(before['has_previous'])
+        self.assertEqual(before['rollback_target'], self.call('target'))
+        self.call('switch', 'clone')
+        after = json.loads(self.call('status-json'))
+        self.assertEqual(after['rollback_target'], self.call('target'))
+        self.assertNotEqual(before['rollback_target'], after['rollback_target'])
+        self.assertFalse((self.box / 'writes').exists())
+        self.assert_no_restore()
+
     def test_matching_offer_after_clear_applies_exact_image_and_is_idempotent(self):
         self.first(); cmd = self.plan(); self.assert_no_restore()
         self.submit(B, A, *cmd); self.submit(B, A, *cmd)
@@ -118,6 +150,9 @@ class RollbackConsent(unittest.TestCase):
         self.assertEqual(self.db.read_text(), 'before\n'); self.assertEqual(self.db.with_name('agent2api.db-wal').read_text(), 'before-wal\n')
         self.assertEqual((self.core / 'active/VERSION').read_text(), '1.0.0\n')
         displaced, = self.db.parent.glob('.db-replaced.*'); self.assertEqual((displaced / self.db.name).read_text(), 'live\n')
+        after = json.loads(self.call('status-json'))
+        self.assertEqual((after['core_version'], after['blocked'], after['has_previous'], after['rollback_target']),
+                         ('1.0.0', '2.0.0', False, ''))
         self.submit(B, A, *cmd); self.call('worker', B, *cmd, rc=1)
         self.assertEqual(len((self.box / 'launches').read_text().splitlines()), 2)
 
@@ -161,16 +196,16 @@ class RollbackConsent(unittest.TestCase):
         self.call('uiop', 'submit', C, B, *current[:3], old[-1], rc=1)
         self.submit(C, B, *current); self.call('worker', C, *current[:3], old[-1], rc=1); self.assert_no_restore()
 
-    def test_only_the_original_plain_done_2_receipt_qualifies(self):
+    def test_only_the_original_bound_done_2_receipt_qualifies(self):
         self.first(); cmd = self.plan()
-        for changed, value in [('rc', '0'), ('rc', '75'), ('cmd', 'rollback --with-db'), ('cmd', 'doctor')]:
+        for changed, value in [('rc', '0'), ('rc', '75'), ('cmd', 'rollback --with-db'), ('cmd', 'rollback'), ('cmd', 'doctor')]:
             file = self.slot / changed; original = file.read_bytes(); file.write_text(value + '\n')
             self.call('uiop', 'rollback-plan', A, rc=1); self.call('uiop', 'submit', B, A, *cmd, rc=1)
             file.write_bytes(original)
         self.assert_no_restore()
 
     def test_legacy_restore_result_is_readable_not_consent(self):
-        self.call('uiop', 'start', 'rollback'); legacy = (self.slot / 'id').read_text().strip()
+        self.call('uiop', 'start', 'doctor'); legacy = (self.slot / 'id').read_text().strip()
         self.assertEqual(len(legacy), 6)
         (self.slot / 'cmd').write_text('rollback --with-db\n'); (self.slot / 'rc').write_text('2\n')
         (self.slot / 'out').write_text('old result\n')
@@ -178,6 +213,36 @@ class RollbackConsent(unittest.TestCase):
         self.call('uiop', 'rollback-plan', legacy, rc=1); self.call('worker', legacy, 'rollback', '--with-db', rc=1)
         self.call('uiop', 'submit', B, legacy, 'rollback', '--with-db-if', legacy, '0' * 64, rc=1)
         self.assert_no_restore()
+
+    def test_empty_db_first_confirmation_never_rebases_before_worker(self):
+        for member in self.db.parent.glob('agent2api.db*'):
+            member.rename(self.box / member.name)
+        self.call('uiop', 'submit', A, '-', 'rollback', rc=1)
+        self.call('uiop', 'start', 'rollback', rc=1)
+        self.call('uiop', 'start', 'rollback', '--if-core', self.call('target'), rc=1)
+        self.assertFalse((self.box / 'launches').exists())
+        base = '-'
+        for rid, change in [(A, 'previous'), (B, 'clone'), (C, 'active')]:
+            cmd = ('rollback', '--if-core', self.call('target'))
+            self.submit(rid, base, *cmd); self.call('switch', change)
+            self.assertNotEqual(self.call('target'), cmd[-1])
+            self.call('worker', rid, *cmd)
+            self.assertTrue(self.call('uiop', 'status', rid).startswith(f'V2 DONE {rid} 1\n'))
+            self.assertFalse((self.box / 'writes').exists())
+            self.assertFalse((self.core / 'blocked').exists())
+            self.assertEqual((self.core / 'active/VERSION').read_text(), '2.0.0\n')
+            base = rid
+
+    def test_matching_empty_db_confirmation_commits_once(self):
+        for member in self.db.parent.glob('agent2api.db*'):
+            member.rename(self.box / member.name)
+        cmd = ('rollback', '--if-core', self.call('target'))
+        self.submit(A, '-', *cmd); self.call('worker', A, *cmd)
+        self.assertTrue(self.call('uiop', 'status', A).startswith(f'V2 DONE {A} 0\n'))
+        self.assertEqual((self.core / 'active/VERSION').read_text(), '1.0.0\n')
+        self.assertEqual((self.core / 'blocked').read_text(), '2.0.0\n')
+        self.assertFalse(self.db.exists())
+        self.call('worker', A, *cmd, rc=1)
 
     def test_torn_redirected_and_wrong_generation_record(self):
         self.first(); cmd = self.plan(); file = self.slot / 'rollback.offer'; valid = file.read_bytes()

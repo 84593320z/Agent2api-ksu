@@ -43,14 +43,20 @@ db_slot_layout() { # also accepts *partial* flat scratch/tombstones, never unkno
   for f in "$1"/* "$1"/.[!.]* "$1"/..?*; do
     db_exists "$f" || continue
     case ${f##*/} in
+      .image.tmp)
+        case $1 in "$DBB.tmp"|"$DBB.return.tmp") ;; *) return 1;; esac
+        db_file "$f" && ! db_exists "$1/.image" || return 1;;
       agent2api.db|agent2api.db-wal|agent2api.db-shm|.sha.agent2api.db|.sha.agent2api.db-wal|.sha.agent2api.db-shm|.base|.image|.for|.no-db|.schema|.time|.epoch|.return-seed) db_file "$f" || return 1;;
       *) return 1;;
     esac
   done
 }
+db_seal_matches() {
+  db_file "$1" && [ "$(stat -c %s "$1")" = 65 ] && [ "$(db_text "$1")" = "$2" ]
+}
 db_image_id() {
   local d=$1 tag=$2 n h m base=legacy seal
-  db_digest "$tag" && db_family "$d" && [ "$(db_text "$d/.for")" = "$tag" ] || return 1
+  db_digest "$tag" && db_family "$d" && ! db_exists "$d/.image.tmp" && [ "$(db_text "$d/.for")" = "$tag" ] || return 1
   for n in .schema .time .epoch; do ! db_exists "$d/$n" || db_file "$d/$n" || return 1; done
   if db_exists "$d/.base"; then
     base=$(db_text "$d/.base") && { db_digest "$base" || [ "$base" = unknown ]; } && db_file "$d/.image" || return 1
@@ -66,7 +72,7 @@ db_image_id() {
     m="$m $h"
   done
   seal=$(printf '%s\n' "$m" | sha256sum) || return 1; seal=${seal%% *}; db_digest "$seal" || return 1
-  if db_exists "$d/.image"; then [ "$seal" = "$(db_text "$d/.image")" ] || return 1; fi
+  if db_exists "$d/.image"; then db_seal_matches "$d/.image" "$seal" || return 1; fi
   if [ "$#" -eq 3 ]; then
     # Pin the complete member vector to the journal, including explicit '-'
     # absences. Never decide a live deletion from a subsequently missing file.
@@ -78,7 +84,7 @@ db_image_id() {
 db_copy_family() {
   local dst=$1 tag=$2 base=$3 src=${4:-$HOMED} n h copied m seal f
   db_roots && db_dir "$dst" || return 1
-  case $dst in "$HOMED/.db-restore-stage"|"$DBB.tmp"|"$DBB.return.tmp"|"$DBB"|"$DBB.old"|"$DBB.next") ;; *) return 1;; esac
+  case $dst in "$HOMED/.db-restore-stage"|"$DBB.tmp"|"$DBB.return.tmp") ;; *) return 1;; esac
   # Never open an existing member for writing, even in a correctly named stage.
   for f in "$dst"/* "$dst"/.[!.]* "$dst"/..?*; do
     db_exists "$f" || continue
@@ -96,7 +102,11 @@ db_copy_family() {
     m="$m $h"
   done
   [ -s "$dst/agent2api.db" ] || : > "$dst/.no-db" || return 1
-  seal=$(printf '%s\n' "$m" | sha256sum) && printf '%s\n' "${seal%% *}" > "$dst/.image" && db_image_id "$dst" "$tag" >/dev/null
+  # A visible .image is the completion witness, never a work file. Flush the
+  # verified scratch bytes before rename; callers fence the directory handoff.
+  seal=$(printf '%s\n' "$m" | sha256sum) || return 1; seal=${seal%% *}
+  db_digest "$seal" && printf '%s\n' "$seal" > "$dst/.image.tmp" && db_seal_matches "$dst/.image.tmp" "$seal" &&
+    db_barrier && ! db_exists "$dst/.image" && mv "$dst/.image.tmp" "$dst/.image" && db_image_id "$dst" "$tag" >/dev/null
 }
 db_backup_preflight() {
   local n k total=0
@@ -174,10 +184,35 @@ db_recover_slots() {
     db_slot_valid "$DBB.old" && mv "$DBB.old" "$DBB" && db_barrier || return 1
   fi
 }
-backup_db_for() {
-  local tag=$1 base=unknown prev d
+# An immutable snapshot for a retried upgrade may predate newer writes made
+# after returning to the predecessor. Preserve it, but never let a failed
+# first launch replay it automatically unless both the base and live bytes
+# still match. This is NOT a normal restart: live changes there are expected.
+db_guard_reused_backup() {
+  local tag=$1 slot=$2 prev members sum _new_guard
+  core_was_healthy "$tag" && return 0
+  if core_dir_valid "$GOOD" && prev=$(db_hash "$GOOD/agent2api-server") &&
+     core_dir_valid "$ACTIVE" "$prev" && [ "$(db_text "$slot/.base")" = "$prev" ] &&
+     members=$(db_live_members) && sum=$(printf '%s\n' "$tag $prev $members" | sha256sum) &&
+     db_digest "${sum%% *}" && [ "$(db_text "$slot/.image")" = "${sum%% *}" ]; then return 0; fi
+  # Install the veto BEFORE changing ACTIVE. guard_first_launch for the real
+  # child will inherit it, so release_failed_launch cannot withdraw it.
+  guard_first_launch "$tag" && db_barrier || return 1
+  sup_log '⚠️ 已有恢复点无法证明与本次切换一致；保留快照，禁止自动恢复旧数据库'
+  return 0
+}
+# Under the core lock. A new image stays PRIVATE until the matching core is
+# installed. If we lose power before then, the old core is still allowed to run:
+# never reuse its stale scratch image as the next pre-migration checkpoint.
+db_prepare_backup() {
+  local tag=$1 predecessor=$2 base=unknown prev d
+  _db_prepared=''
   db_roots && db_digest "$tag" && db_recover_slots || return 1
-  if db_backup_valid "$tag"; then return 0; fi
+  case $predecessor in "$ACTIVE"|"$ACTIVE.old") ;; *) return 1;; esac
+  if d=$(db_snapshot_for "$tag"); then
+    [ "$predecessor" != "$ACTIVE" ] || db_guard_reused_backup "$tag" "$d"
+    return
+  fi
   # A published but invalid snapshot may already have been used for a launch.
   # Never reseed it from a potentially migrated live DB.
   for d in "$DBB" "$DBB.next" "$DBB.old"; do ! db_exists "$d" || { db_slot_valid "$d" && [ "$(db_text "$d/.for")" != "$tag" ]; } || return 1; done
@@ -191,13 +226,30 @@ backup_db_for() {
   fi
   # A previous binary (even the same hash on reinstall) is evidence of DB
   # compatibility only if it was the last known-good predecessor, not just PREV.
-  if core_dir_valid "$GOOD" && prev=$(db_hash "$GOOD/agent2api-server") && core_dir_valid "$ACTIVE.old" "$prev"; then base=$prev; fi
+  if core_dir_valid "$GOOD" && prev=$(db_hash "$GOOD/agent2api-server") && core_dir_valid "$predecessor" "$prev"; then base=$prev; fi
   # .tmp has NEVER authorized a launch. Once .next exists it is never treated as scratch.
   if db_exists "$DBB.tmp"; then db_slot_layout "$DBB.tmp" && rm -rf "$DBB.tmp" || return 1; fi
   db_backup_preflight && mkdir "$DBB.tmp" && db_copy_family "$DBB.tmp" "$tag" "$base" &&
     { db_effective_version "$DBB.tmp" || echo unknown; } > "$DBB.tmp/.schema" &&
-    ts > "$DBB.tmp/.time" && now > "$DBB.tmp/.epoch" && db_barrier && mv "$DBB.tmp" "$DBB.next" && db_barrier && db_backup_valid "$tag" || return 1
+    ts > "$DBB.tmp/.time" && now > "$DBB.tmp/.epoch" && db_barrier &&
+    _db_prepared=$(db_text "$DBB.tmp/.image") && db_digest "$_db_prepared" || return 1
+}
+db_publish_backup() {
+  local tag=$1
+  if [ -z "$_db_prepared" ]; then db_backup_valid "$tag"; return; fi
+  # db_copy_family checked the bytes before the switch. Check again before
+  # publishing; rename keeps the same image, so verify the slot, not a third hash.
+  ! db_exists "$DBB.next" && [ "$(db_image_id "$DBB.tmp" "$tag")" = "$_db_prepared" ] &&
+    mv "$DBB.tmp" "$DBB.next" && db_barrier && [ "$(db_locate_slot "$tag")" = "$DBB.next" ] &&
+    [ "$(db_text "$DBB.next/.image")" = "$_db_prepared" ] || return 1
   sup_log '已校验启动前的数据库恢复点；保留此前快照直至本次 HTTP 就绪'
+}
+backup_db_for() {
+  local _db_prepared
+  db_prepare_backup "$1" "$ACTIVE.old" || return 1
+  # No intervening core switch on the normal restart path. A reused image
+  # was already fully validated in db_prepare_backup, even for large databases.
+  [ -z "$_db_prepared" ] || db_publish_backup "$1"
 }
 # Called under core lock, ONLY after this specific launch passed readiness AND its
 # core snapshot was saved. Historical HEALTHD files are not a commit indication.
@@ -255,22 +307,22 @@ db_keep_schema_ok() { # image fully validated; $2 is current main digest
      [ "$2" = "$(db_text "$1/.sha.agent2api.db")" ]; then return 0; fi
   ver=$(db_effective_version "$HOMED") && before=$(db_effective_version "$1") && [ "$ver" -le "$before" ]
 }
-db_rollback_safe() { # PREV = read-only preflight; stage/core = locked, quiescent consumer
+db_rollback_safe() { # GOOD/PREV = read-only preflight; stage/core = locked, quiescent consumer
   local d id base target tree h wal shm from_tree proof record=$STAGE/core/.db-keep-approved
   db_roots && db_digest "$1" && db_family "$HOMED" || return 1
   case $2 in
-    "$PREV") core_dir_valid "$PREV" || return 1;;
+    "$PREV"|"$GOOD") core_dir_valid "$2" || return 1;;
     "$STAGE/core") db_source_valid "$2" && [ "$(db_text "$PENDF")" = "$2" ] && [ "$(db_text "$2/.db-keep-for")" = "$1" ] || return 1;;
     *) return 1;;
   esac
   # A missing family/changed format cannot bypass a prior nonempty approval.
-  if ! db_exists "$DBF"; then [ "$2" = "$PREV" ] || ! db_exists "$record"; return; fi
+  if ! db_exists "$DBF"; then [ "$2" != "$STAGE/core" ] || ! db_exists "$record"; return; fi
   d=$(db_locate_slot "$1") && id=$(db_image_id "$d" "$1") && [ -s "$d/agent2api.db" ] &&
     target=$(db_hash "$2/agent2api-server") && h=$(db_hash "$DBF") && db_keep_schema_ok "$d" "$h" || return 1
   if db_exists "$d/.base"; then
-    { [ "$2" = "$PREV" ] || ! db_exists "$record"; } && base=$(db_text "$d/.base") && [ "$base" = "$target" ]; return
+    { [ "$2" != "$STAGE/core" ] || ! db_exists "$record"; } && base=$(db_text "$d/.base") && [ "$base" = "$target" ]; return
   fi
-  if [ "$2" = "$PREV" ]; then db_legacy_pair "$1" "$2"; return; fi
+  if [ "$2" != "$STAGE/core" ]; then db_legacy_pair "$1" "$2"; return; fi
   # install_core_dir may discard active.old even BEFORE it copies the new core.
   # Bind the witness while it exists. On every retry validate BOTH generations,
   # the image AND the quiescent family again, never guess from PREV or .keep-for.

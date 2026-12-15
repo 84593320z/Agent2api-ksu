@@ -257,6 +257,13 @@ for role in supervisor gateway ticker; do
 done
 remember_legacy_launch 2>/dev/null || :
 
+# 仅在所有安装检查和写入成功后废止旧决定。此前任何一步中止，仍可按原决定重试卸载。
+PURGE_MARKER="$DATA/.purge-on-uninstall"
+if [ ! -L "$PURGE_MARKER" ] && [ -f "$PURGE_MARKER" ]; then
+  rm -f "$PURGE_MARKER" && [ ! -e "$PURGE_MARKER" ] || abort "! 无法废止上一次安装遗留的卸载清除决定"
+  ui_print "  已废止上一次安装遗留的卸载清除决定；默认保留数据，如需清除请在卸载前重新确认。"
+fi
+
 ui_print ""
 ui_print "✅ 安装完成。重启后新模块生效。"
 ui_print "   只有启用开机自启时才会尝试启动网关；未启用时，可在模块 WebUI 手动启动。"

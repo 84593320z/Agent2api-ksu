@@ -3,6 +3,7 @@
 Only synthetic proc entries, private files, a fake clock and a local curl double.
 No device procfs, signals, gateway binary, sockets, network or system DB.
 """
+import json
 import unittest
 
 import test_lifecycle as fixture
@@ -28,6 +29,12 @@ case "$url" in 'http://127.0.0.2:3065/health'|'http://127.0.0.1:3065/health'|'ht
   *) printf 'FORBIDDEN URL %s\n' "$url" >> "$D/trace"; exit 96;; esac
 printf 'probe %s\n' "$url" >> "$D/trace"
 case "$url" in *'[::1]'*) CODE=${V6_CODE:-${CODE:-200}};; esac
+if [ -f "$D/exit-at-http" ]; then
+  # Child disappears AFTER the transport chose its response but BEFORE the
+  # controller validates socket ownership a second time.
+  read -r pid birth boot < "$R_GATEWAY" || exit 92
+  printf '%s (fixture) Z 1 401 401 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 %s\n' "$pid" "$birth" > "$P/$pid/stat" || exit 93
+fi
 printf %s "${CODE:-200}"; exit "${CURL_RC:-0}"
 DOUBLE
 chmod 0700 "$D/system/bin/curl"; bind 127.0.0.2
@@ -120,7 +127,8 @@ class ProcessEdges(unittest.TestCase):
         sync_core() { :; }; backup_db_for() { :; }; escape_cgroup() { :; }; start_ticker() { :; }
         trim_logs() { :; }; log_begin_launch() { echo fixture; }; write_etc() { :; }
         registered_gateway() { :; }; child_start() { proc "$1" 7 $$ $$ S child $$; echo 7; }
-        sleep() { echo 200000 > "$D/clock"; }; stop_candidate() { nope stop-unverified; }
+        sleep() { echo 200000 > "$D/clock"; if [ "$1" = 1 ]; then proc "$GW" 7 $$ $$ Z; fi; }
+        stop_candidate() { nope stop-unverified; }
         snapshot_good() { nope snapshot; }; mark_core_healthy() { nope mark; }; auto_rollback() { nope rollback; }
         finish_pending_transaction() { nope consume; }; log_failure_reason() { echo schema; }
         wait() { must test "$1" = "$GW"; trace unsolicited-exit; proc "$GW" 7 $$ $$ Z; return 23; }
@@ -130,11 +138,141 @@ class ProcessEdges(unittest.TestCase):
         must launch_unverified "$source_sha"; must_not core_was_healthy "$source_sha"
         ''')
 
+    def test_unreadable_birth_during_readiness_is_not_a_definite_exit(self):
+        self.shell(SOCKETS + r'''
+        echo incomplete > "$P/402/stat"
+        wait_candidate_health 402 2 7; must test "$?" = 3
+        proc 402 7 401 401 Z
+        wait_candidate_health 402 2 7; must test "$?" = 1
+        ''')
+
     def test_positive_response_racing_exit_preserves_launch_guard(self):
         self.shell(SOCKETS + r'''
         health() { proc 402 7 401 401 Z; return 0; }
         wait_candidate_health 402 2 7; must test "$?" = 3
         ''')
+
+    def test_exit_in_transport_never_releases_the_first_launch_guard(self):
+        self.shell(SOCKETS + r'''
+        row tcp "$addr4" 37; own 37 7; check_port 127.0.0.2 0
+        rollback_images; R_GATEWAY=$PIDF; export R_GATEWAY; touch "$D/exit-at-http"
+        must guard_first_launch "$source_sha"
+        result=0; wait_candidate_health 402 2 7 || result=$?
+        must test "$result" = 3; must ref_gone "$ref"; must grep -q '^probe ' "$D/trace"
+        rm "$PIDF"; must release_failed_launch "$source_sha" "$result" 23
+        # Simulate another supervisor's later, conclusively failed attempt.
+        must guard_first_launch "$source_sha"; must release_failed_launch "$source_sha" 1 23
+        must launch_unverified "$source_sha"; must_not core_was_healthy "$source_sha"
+        must assert_displaced_untouched
+        ''')
+
+    def test_three_transport_exits_cannot_erase_an_earlier_success(self):
+        # Run the entire supervisor + reap loop. Only the local transport double
+        # causes the simulated exit. The negative control must still reach the
+        # recovery decision on the third unambiguously failed launch.
+        for first, expected in ((200, 0), (503, 1)):
+            with self.subTest(first=first):
+                trace, _ = self.shell(SOCKETS + f'CODE={first}\n' + r'''
+                rm -rf "$P/401" "$P/402"; rm -f "$PIDF" "$SUPF" "$LIVEF"; rollback_images
+                R_GATEWAY=$PIDF; export R_GATEWAY CODE; touch "$D/exit-at-http"
+                sync_core() { :; }; backup_db_for() { :; }; escape_cgroup() { :; }; start_ticker() { :; }
+                trim_logs() { :; }; log_begin_launch() { echo fixture; }; write_etc() { :; }
+                registered_gateway() { :; }; log_failure_reason() { echo crash; }
+                child_start() {
+                  proc "$1" 7 $$ $$ S child $$; net=$P/$1/net; fd=$P/$1/fd
+                  must mkdir -p "$net"; row tcp "$addr4" 37; own 37 7; echo 7
+                }
+                snapshot_good() { nope snapshot; }; stop_candidate() { nope kill; }
+                auto_rollback() { trace recover; must_not launch_unverified "$source_sha"; }
+                wait() { must ref_gone "$GW $_gw_id"; trace exit23; return 23; }
+                rounds=0
+                sup_nap() {
+                  rounds=$((rounds+1)); CODE=503; must test "$rounds" -le 3
+                  if [ "$rounds" = 3 ]; then touch "$STOPF"; fi
+                }
+                must cmd_supervise; must test "$rounds" = 3; must_not db_exists "$READYF"
+                must_not core_was_healthy "$source_sha"; must assert_displaced_untouched
+                ''')
+                self.assertEqual(trace.count('exit23'), 3)
+                self.assertEqual(sum(line.startswith('probe ') for line in trace), 3)
+                self.assertEqual(trace.count('recover'), expected)
+
+    def test_repeated_conflicts_can_recover_on_new_port_without_lifting_db_guard(self):
+        for inherited in (0, 1):
+            with self.subTest(inherited=inherited):
+                trace, output = self.shell(f'inherited={inherited}\n' + r'''
+                rollback_images; rounds=0
+                if [ "$inherited" = 1 ]; then must guard_first_launch "$source_sha"; fi
+                notify() { must_not db_exists "$PIDF"; trace "notice $1"; }
+                sync_core() { :; }; backup_db_for() { :; }; escape_cgroup() { :; }; start_ticker() { :; }
+                trim_logs() { :; }; write_etc() { :; }; registered_gateway() { :; }
+                log_begin_launch() { touch "$LOG"; stat -c '%d:%i:%s' "$LOG"; }
+                child_start() { proc "$1" 7 $$ $$ S child $$; echo 7; }
+                load_env() { if [ "$rounds" = 3 ]; then AGENT2API_PROXY_PORT=3071; fi; }
+                health() {
+                  must test "$3" = "$GW 7"
+                  if [ "$AGENT2API_PROXY_PORT" = 3065 ]; then
+                    echo '网关启动失败：端口 3065' >> "$LOG"; proc "$GW" 7 $$ $$ Z; return 1
+                  fi
+                  must test "$AGENT2API_PROXY_PORT" = 3071
+                }
+                gateway_owns_port() { must test "$2" = 3071; }
+                stop_candidate() { nope kill; }; auto_rollback() { nope rollback; }
+                snapshot_good() { must supervisor_ready "$GW 7"; trace promoted; ( cmd_status_json ); }
+                wait() {
+                  if [ "$rounds" = 3 ]; then
+                    must core_was_healthy "$source_sha"; proc "$GW" 7 $$ $$ Z; touch "$STOPF"; return 0
+                  fi
+                  must ref_gone "$GW 7"; return 23
+                }
+                sup_nap() {
+                  rounds=$((rounds+1)); must test "$rounds" -le 3; must test "$1" = "$((1 << rounds))"
+                  must_not db_exists "$PIDF"; must_not db_exists "$READYF"
+                  if [ "$inherited" = 1 ]; then must launch_unverified "$source_sha"; fi
+                  ( cmd_status_json )
+                }
+                must cmd_supervise; must test "$rounds" = 3; must assert_displaced_untouched
+                ''')
+                states = [json.loads(line) for line in output.splitlines()]
+                self.assertEqual(len(states), 4)
+                for s in states[:3]:
+                    self.assertEqual((s['state_reason'], s['health_state'], s['live_port']), ('port_conflict', 'inactive', ''))
+                    self.assertTrue(s['running'] and not s['live_listener_known'])
+                self.assertEqual((states[-1]['health_state'], states[-1]['live_port']), ('passed', '3071'))
+                self.assertEqual(trace.count('promoted'), 1)
+                self.assertEqual(sum(t.startswith('notice ') and '3065' in t for t in trace), 1)
+
+    def test_late_ready_and_failed_ready_publication_reprobe_only_the_same_child(self):
+        for mode in ('late', 'write-failure', 'read-failure', 'stop', 'replacement'):
+            with self.subTest(mode=mode):
+                self.shell('mode=' + mode + '\n' + r'''
+                rollback_images; sync_core() { :; }; backup_db_for() { :; }; escape_cgroup() { :; }; start_ticker() { :; }
+                trim_logs() { :; }; log_begin_launch() { echo fixture; }; write_etc() { :; }
+                registered_gateway() { :; }; child_start() { proc "$1" 7 $$ $$ S child $$; echo 7; }
+                wait_candidate_health() {
+                  if [ "$mode" = write-failure ]; then mkdir "$READYF"; return 0; fi
+                  return 3
+                }
+                n=0; health() { must test "$3" = "$GW 7"; trace retry; return 0; }
+                sleep() {
+                  must test "$1" = 1; n=$((n+1)); must test "$n" -le 20
+                  case "$mode:$n" in
+                    stop:1) touch "$STOPF";; replacement:1) proc "$GW" 9 $$ $$;;
+                    write-failure:1) rmdir "$READYF";;
+                    read-failure:10) mv "$PIDF" "$D/unreadable";;
+                    read-failure:11) mv "$D/unreadable" "$PIDF";;
+                  esac
+                }
+                stop_candidate() { nope stop-unverified; }; auto_rollback() { nope rollback; }
+                snapshot_good() { must supervisor_ready "$GW 7"; trace promote; }
+                wait() { must test "$1" = "$GW"; proc "$GW" 7 $$ $$ Z; touch "$STOPF"; return 23; }
+                must cmd_supervise
+                case "$mode" in read-failure) must test "$n" = 20;; stop|replacement) must test "$n" = 1;; *) must test "$n" = 10;; esac
+                case "$mode" in
+                  late|write-failure|read-failure) must grep -qx retry "$D/trace"; must grep -qx promote "$D/trace"; must core_was_healthy "$source_sha";;
+                  *) must_not grep -Eq '^(retry|promote)$' "$D/trace"; must launch_unverified "$source_sha"; must_not db_exists "$READYF";;
+                esac
+                ''')
 
     def test_legacy_alias_needs_same_inode_exact_argv_and_session(self):
         self.shell(r'''

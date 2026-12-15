@@ -74,7 +74,7 @@ db_new_intent() { # callers have checked for conflicting new/legacy evidence
       j_pair=pre1 # attests the exact j_tree/j_image pair, not just a version string
     fi
   fi
-  db_restore_budget "$d" && db_return_slot "$(db_hash "$j_src/agent2api-server")" >/dev/null || return 1
+  db_restore_budget "$d" "$j_src" || return 1
   t=$(now) && db_uint "$t" && ! db_exists "$CORED/.db-committed-core" || return 1
   while :; do
     j_nonce=$t-$$-$i; ! db_exists "$HOMED/.db-replaced.$j_nonce" && break
@@ -111,17 +111,28 @@ db_adopt_legacy() {
   { core_dir_valid "$ACTIVE" "$tag" || { ! db_exists "$ACTIVE" && core_dir_valid "$ACTIVE.old" "$tag"; }; } && db_new_intent "$tag" "$src"
 }
 # Initial reservation: complete incoming family + complete displaced family +
-# largest single install temp + 200 MiB. No du(allocated blocks) on sparse files.
+# largest single install temp on HOMED, plus a second incoming family on CORED
+# only for a missing return slot. Reserve 200 MiB once per affected device.
 # After old is staged, it is already allocated. We install from the immutable
 # backup, NOT a second copy of 'new'. Charge only members still needing install
 # plus the largest remaining temp. Do not credit future deletes: old files may
 # be sparse and their logical size is not the number of blocks freed by rename.
 db_restore_budget() {
-  local d=$1 old=${2:-} n b c h dest prior need=0 current=0 incoming=0 largest=0
+  local d=$1 old='' n b c h dest prior need=0 current=0 incoming=0 largest=0
+  local src=${2:-} target slot seed=0 home_dev core_dev
   db_roots || return 1
   case $d in "$DBB"|"$DBB.next"|"$DBB.old"|"$DBB.hold") db_dir "$d" || return 1;; *) return 1;; esac
-  [ -z "$old" ] || { [ "$old" = "$HOMED/.db-restore" ] && db_dir "$old"; } || return 1
-  if [ -z "$old" ]; then db_family "$HOMED" || return 1; else ! db_exists "$DBF-journal" || return 1; fi
+  if [ "$src" = "$HOMED/.db-restore" ]; then
+    old=$src; db_dir "$old" && ! db_exists "$DBF-journal" || return 1
+    # Only db_ensure_return knows whether a verified scratch copy already
+    # exists. Charge a new one after reclaiming any interrupted, unsealed work.
+    case ${3:-} in '') ;; seed) seed=1;; *) return 1;; esac
+  else
+    case $src in "$GOOD"|"$PREV") ;; *) db_source_key "$src" >/dev/null || return 1;; esac
+    db_dir "$src" && db_family "$HOMED" && target=$(db_hash "$src/agent2api-server") &&
+      slot=$(db_return_slot "$target") || return 1
+    db_exists "$slot" || seed=1
+  fi
   for n in agent2api.db agent2api.db-wal agent2api.db-shm; do
     b=$(db_kb "$d/$n") && c=$(db_kb "$HOMED/$n") || return 1
     incoming=$((incoming+b))
@@ -139,6 +150,12 @@ db_restore_budget() {
   done
   if [ "$incoming" -gt $((A2A_DB_BACKUP_MAX_MB * 1024)) ] || [ "$current" -gt $((A2A_DB_BACKUP_MAX_MB * 1024)) ]; then
     sup_log '❌ 传入或替换前的数据库副本超过当前配置的备份上限；未切换'; return 1
+  fi
+  if [ "$seed" = 1 ]; then
+    home_dev=$(stat -c %d "$HOMED") && db_uint "$home_dev" &&
+      core_dev=$(stat -c %d "$CORED") && db_uint "$core_dev" || return 1
+    if [ "$home_dev" = "$core_dev" ]; then need=$((need+incoming))
+    else db_space "$CORED" $((incoming+204800)) || return 1; fi
   fi
   db_space "$HOMED" $((need+largest+204800))
 }
@@ -192,7 +209,10 @@ db_ensure_return() {
       elif ! db_exists "$scratch/.image"; then rm -rf "$scratch" || return 1; fi
     fi
     if ! db_exists "$scratch"; then
-      db_space "$CORED" $((total+204800)) && (umask 077; mkdir "$scratch" && printf '%s\n' "$claim" > "$scratch/.return-seed") && db_barrier &&
+      # An older DONE record may lack a receipt; only the return copy remains.
+      if [ "$1" = "$HOMED/.db-restore" ]; then db_restore_budget "$image" "$1" seed || return 1
+      else db_space "$CORED" $((total+204800)) || return 1; fi
+      (umask 077; mkdir "$scratch" && printf '%s\n' "$claim" > "$scratch/.return-seed") && db_barrier &&
         db_copy_family "$scratch" "$target" unknown "$image" || return 1
     fi
     id=$(db_image_id "$scratch" "$target") && [ "$(db_image_id "$scratch" "$target" "$id")" = "$members" ] &&
@@ -218,12 +238,16 @@ db_restore_stage_layout() {
   db_dir "$p" || return 1
   for f in "$p"/* "$p"/.[!.]* "$p"/..?*; do
     db_exists "$f" || continue
-    case ${f##*/} in .txn|.for|.base|.image|.no-db|agent2api.db|agent2api.db-wal|agent2api.db-shm|.sha.agent2api.db|.sha.agent2api.db-wal|.sha.agent2api.db-shm) db_file "$f" || return 1;; *) return 1;; esac
+    case ${f##*/} in
+      .image.tmp) db_file "$f" && ! db_exists "$p/.image" || return 1;;
+      .txn|.for|.base|.image|.no-db|agent2api.db|agent2api.db-wal|agent2api.db-shm|.sha.agent2api.db|.sha.agent2api.db-wal|.sha.agent2api.db-shm) db_file "$f" || return 1;;
+      *) return 1;;
+    esac
   done
 }
 db_clear_restore_scratch() {
   local p=$HOMED/.db-restore-stage
-  db_restore_stage_layout || return 1
+  db_restore_stage_layout && ! db_exists "$p/.image" || return 1
   if ! db_exists "$p/.txn"; then rmdir "$p"; return; fi
   [ "$(db_text "$p/.txn")" = "$j_nonce" ] || return 1
   rm -rf "$p"
@@ -246,7 +270,7 @@ db_prepare_restore() {
     else db_clear_restore_scratch || return 1; fi
   fi
   if ! db_exists "$txn"; then
-    db_restore_budget "$image" && mkdir "$scratch" && printf '%s\n' "$j_nonce" > "$scratch/.txn" &&
+    db_restore_budget "$image" "$j_src" && mkdir "$scratch" && printf '%s\n' "$j_nonce" > "$scratch/.txn" &&
       db_copy_family "$scratch" "$j_from" unknown && db_barrier && mv "$scratch" "$txn" && db_barrier || return 1
   fi
   before=$(db_before_id "$txn") || { sup_log '❌ 替换前的数据库副本校验失败；不从可能已部分恢复的库重新生成'; return 1; }
@@ -298,6 +322,20 @@ db_finish_commit() {
   db_barrier && rm -f "$PENDDB" && db_barrier || return 1
   sup_log "✅ 数据库事务已提交；替换前数据库保留在 $archive"
 }
+# Pre-upgrade manual intents already wrote BLOCKF. New ones carry the outgoing
+# version with the sealed staging copy. Never use metadata from an uncommitted
+# stage; the caller has validated the journal / pending-core and source first.
+db_replay_manual_block() {
+  local record version
+  [ "$1" = "$STAGE/core" ] && db_digest "$2" || return 1
+  db_exists "$1/.rollback-block" || return 0
+  record=$(db_text "$1/.rollback-block") || return 1
+  version=${record#* }
+  [ "$record" = "$2 $version" ] && [ -n "$version" ] || return 1
+  case $version in *[!0-9A-Za-z.-]*) return 1;; esac
+  if [ "$(db_text "$BLOCKF")" = "$version" ]; then db_barrier; return; fi
+  { ! db_exists "$BLOCKF" || db_file "$BLOCKF"; } && atomic_record "$BLOCKF" "$version" && db_barrier
+}
 db_run_restore() (
   db_roots && marked=$(db_marked_source) || return 1
   if ! db_read_phase; then db_adopt_legacy "$marked" && db_read_phase || return 1; fi
@@ -320,9 +358,10 @@ db_run_restore() (
         { db_dir "$ACTIVE" && ! core_dir_valid "$ACTIVE" && core_dir_valid "$ACTIVE.old" "$j_from"; }
       }; } || return 1
     else db_exists "$txn" && core_dir_valid "$ACTIVE.old" "$j_from" || return 1; fi
-    # For an automatic rollback the block belongs to the durable intent. Also
-    # replay it if the process died just after publishing that intent.
-    case $j_key in auto-*)
+    # The block belongs to the durable intent, including on first replay.
+    case $j_key in
+      stage) db_replay_manual_block "$j_src" "$j_from" || return 1 ;;
+      auto-*)
       if core_dir_valid "$ACTIVE" "$j_from"; then
         failed_version=$(core_version) && { ! db_exists "$BLOCKF" || db_file "$BLOCKF"; } &&
           atomic_record "$BLOCKF" "$failed_version" && db_barrier || return 1

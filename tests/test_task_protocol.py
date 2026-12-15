@@ -6,6 +6,8 @@ import tempfile
 import time
 import unittest
 
+from fixture_shell import fixture_shell
+
 SOURCE = (Path(__file__).resolve().parents[1] / 'module/agent2api-ctl').read_text()
 BEGIN = SOURCE.index('UIOP=$RUND/uiop\n')
 PROTOCOL = SOURCE[BEGIN:SOURCE.index('\ncase "$1" in\n  start)', BEGIN)]
@@ -13,7 +15,9 @@ PROTOCOL = SOURCE[BEGIN:SOURCE.index('\ncase "$1" in\n  start)', BEGIN)]
 
 def helper(name):
     start = SOURCE.index('\n' + name + '() {')
-    return SOURCE[start:SOURCE.index('\n}', start) + 2] + '\n'
+    first = SOURCE.index('\n', start + 1)
+    end = first if SOURCE[start:first].rstrip().endswith('}') else SOURCE.index('\n}', first) + 2
+    return SOURCE[start:end] + '\n'
 
 
 MOCKS = '''
@@ -56,17 +60,20 @@ class TaskProtocol(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.box = Path(tmp.name)
         self.harness = self.box / 'harness'
-        self.harness.write_text(MOCKS + helper('atomic_record') + helper('bounded_uint') + PROTOCOL + DISPATCH)
+        self.harness.write_text(MOCKS + helper('atomic_record') + helper('bounded_uint') +
+                                helper('select_session_launcher') + helper('log_copy_range') +
+                                helper('log_read') + PROTOCOL + DISPATCH)
         (self.box / 'fake-action').write_text('printf "%s\\n" "$*" >> "$BOX/actions"\necho "result: $*"\n')
         self.slot = self.box / 'run/uiop'
-        self.env = {**os.environ, 'BOX': str(self.box)}
+        self.env = dict(BOX=str(self.box), PATH=os.defpath, LC_ALL='C')
+        self.shell = fixture_shell(self.env)
         self.clock(1000)
 
     def clock(self, n):
         (self.box / 'clock').write_text(str(n) + '\n')
 
     def call(self, *args, rc=0):
-        r = subprocess.run(['sh', self.harness, *args], env=self.env, capture_output=True, text=True, timeout=5)
+        r = subprocess.run([*self.shell, self.harness, *args], env=self.env, capture_output=True, text=True, timeout=5)
         self.assertEqual(r.returncode, rc, (args, r.stdout, r.stderr))
         return r.stdout.strip()
 
@@ -113,16 +120,16 @@ class TaskProtocol(unittest.TestCase):
         self.submit(A, '-', 'restart'); self.call('worker', A, 'restart')
         before = self.call('status', A)
         (self.box / 'crash').touch()
-        self.call('submit', B, A, 'rollback', rc=91)
+        self.call('submit', B, A, 'check-update', rc=91)
         (self.slot.parent / 'uiop.mock-lock').rmdir()  # stand-in for dead owner reaping
         self.assertFalse(self.slot.exists())
         self.assertEqual(self.call('status'), before)
         self.assertEqual(self.call('status', B), 'V2 STALE ' + B)
         self.assertEqual(self.actions('launches'), [A + ' restart'])
         (self.box / 'crash').unlink()
-        self.submit(C, A, 'stop')  # explicit new action, not the abandoned rollback
+        self.submit(C, A, 'stop')  # explicit new action, not the abandoned check
         self.assertFalse(list(self.slot.parent.glob('.uiop.??????')))
-        self.assertNotIn(B + ' rollback', self.actions('launches'))
+        self.assertNotIn(B + ' check-update', self.actions('launches'))
 
     def test_renamed_but_not_committed_is_not_a_task(self):
         self.submit(A, '-', 'start'); self.call('worker', A, 'start')
@@ -156,10 +163,37 @@ class TaskProtocol(unittest.TestCase):
         self.call('worker', A, 'restart', rc=1)
         self.assertEqual(self.actions(), [])
 
+    def test_long_single_line_cannot_swamp_a_pinned_receipt(self):
+        self.submit(A, '-', 'doctor'); self.call('worker', A, 'doctor')
+        original = b'old-prefix:' + b'x' * (512 * 1024) + b':last-line\n'
+        (self.slot / 'out').write_bytes(original)
+        reply = self.call('status', A)
+        self.assertEqual(reply.splitlines()[:3], [f'V2 DONE {A} 0', 'doctor', '0'])
+        self.assertNotIn('old-prefix', reply)
+        self.assertIn('截断', reply)
+        self.assertTrue(reply.endswith(':last-line'))
+        self.assertLessEqual(len(reply.encode()), 256 * 1024 + 256)  # protocol header + notice
+        self.assertEqual((self.slot / 'out').read_bytes(), original)
+        self.assertEqual(self.actions(), ['doctor'])
+
+    def test_pinned_receipt_preserves_the_last_120_lines_and_the_source(self):
+        self.submit(A, '-', 'doctor'); self.call('worker', A, 'doctor')
+        for count in (120, 121):
+            with self.subTest(count=count):
+                lines = [f'entry-{i}' for i in range(count)]
+                original = '\n'.join(lines) + '\n'
+                (self.slot / 'out').write_text(original)
+                reply = self.call('status', A).splitlines()
+                self.assertEqual(reply[:3], [f'V2 DONE {A} 0', 'doctor', '0'])
+                self.assertEqual(len(reply), 123 + (count > 120))
+                self.assertEqual('截断' in reply[3], count > 120)
+                self.assertEqual(reply[-120:], lines[-120:])
+                self.assertEqual((self.slot / 'out').read_text(), original)
+
     def test_reader_holds_lock_through_output(self):
         self.submit(A, '-', 'doctor'); self.call('worker', A, 'doctor')
         pause = self.box / 'pause-poll'; pause.touch()
-        with subprocess.Popen(['sh', self.harness, 'status', A], env=self.env,
+        with subprocess.Popen([*self.shell, self.harness, 'status', A], env=self.env,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as reader:
             try:
                 end = time.monotonic() + 3
@@ -176,7 +210,7 @@ class TaskProtocol(unittest.TestCase):
         self.submit(B, A, 'restart')
 
     def test_torn_metadata_late_rc_and_orphaned_child(self):
-        self.submit(A, '-', 'rollback')
+        self.submit(A, '-', 'restart')
         self.clock(1010)
         (self.slot / 'pid').write_text('123\n')
         (self.box / 'live-child').touch()
@@ -187,7 +221,7 @@ class TaskProtocol(unittest.TestCase):
         (self.slot / 'cmd').unlink()
         self.assertEqual(self.call('status', A), 'V2 UNKNOWN ' + A)
         self.call('clear-if', A, rc=3); self.call('submit', B, A, 'start', rc=3)
-        self.assertEqual(self.actions('launches'), [A + ' rollback'])
+        self.assertEqual(self.actions('launches'), [A + ' restart'])
 
     def test_legacy_start_and_poll_and_read_only_default_clear(self):
         self.assertEqual(self.call('start', 'lan', 'off'), 'STARTED')
@@ -203,7 +237,7 @@ class TaskProtocol(unittest.TestCase):
         self.assertIn('result: lan on', self.call('status', B))
 
     def test_only_fixed_operations_and_ids_reach_launcher(self):
-        for args in [('set', 'key', 'value'), ('rollback', '--force'), ('lan', 'on off'),
+        for args in [('set', 'key', 'value'), ('rollback',), ('rollback', '--force'), ('lan', 'on off'),
                      ('doctor', 'anything'), ('update', 'v1.2.3;bad'), ('update', '--auto')]:
             self.call('submit', A, '-', *args, rc=1)
             self.call('start', *args, rc=1)

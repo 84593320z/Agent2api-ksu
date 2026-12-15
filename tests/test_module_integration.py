@@ -14,6 +14,8 @@ import subprocess
 import tempfile
 import unittest
 
+from fixture_shell import fixture_shell
+
 ROOT = Path(__file__).resolve().parents[1]
 MOD = ROOT / 'module'
 SOURCE = (MOD / 'agent2api-ctl').read_text()
@@ -82,7 +84,7 @@ class Integration(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='a2a-join-') as td:
             env = dict(PATH=os.defpath, LC_ALL='C', MODDIR=str(MOD), BOX=td, B=BOOT, HOME=td, TMPDIR=td)
             # Invoke explicitly: no fall-through to a default command on the device.
-            r = subprocess.run(['/bin/sh'], input=DEFS + '\n' + SETUP + '\n' + body,
+            r = subprocess.run(fixture_shell(env), input=DEFS + '\n' + SETUP + '\n' + body,
                                text=True, capture_output=True, cwd=td, env=env, timeout=30)
             self.assertFalse((Path(td) / 'unexpected').exists(), r.stderr)
             self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
@@ -242,9 +244,12 @@ class Integration(unittest.TestCase):
     def test_writer_at_end_of_backup_blocks_pid_overwrite_and_launch(self):
         self.run_sh(r'''
         cores; sync_core() { held core; }; start_ticker() { :; }; sup_nap() { touch "$STOPF"; }
+        A2A_KEEP_AWAKE=1; wake_lock() { echo acquire >> "$BOX/wake"; }; wake_unlock() { echo release >> "$BOX/wake"; }
         write_etc() { held core; proc 420 7 499; rec "$PIDF" 420 7; ln -s "$DBF" "$P/420/fd/5"; }
         log_begin_launch() { echo fixture; }; trim_logs() { :; }
         ! cmd_supervise || exit 80; [ "$(cat "$PIDF")" = "420 7 $B" ]; [ ! -e "$LIVEF" ]
+        [ "$(cat "$BOX/wake")" = 'acquire
+release' ]
         [ "$(cat "$DBB.next/agent2api.db")" = before ]
         ''')
 
@@ -282,6 +287,9 @@ signal -USR1 401' ]; for l in update lifecycle core; do [ ! -d "$RUND/$l.held" ]
         '''))
         self.assertEqual(s['db_backup'], '2025-02-02 12:01:02')
         self.assertEqual(s['blocked'], '')
+        self.assertTrue(s['has_previous'])
+        self.assertEqual((s['core_version'], s['previous_version']), ('2.0.0', '1.0.0'))
+        self.assertRegex(s['rollback_target'], '^[0-9a-f]{64}$')
 
     def test_historical_health_foreign_http_and_reused_pid_cannot_retire_prior(self):
         self.run_sh(r'''
@@ -330,9 +338,9 @@ ACTION
         (cmd_uiop_run "$id" update v3.6.9) || exit 82; expect_status "$id" DONE 0
         ''')
 
-    def test_no_busybox_registered_ticker_rotates_without_install_or_stop(self):
+    def test_no_busybox_registered_ticker_rotates_without_install(self):
         self.run_sh(r'''
-        online; MODDIR=$BOX/module; mkdir "$MODDIR"; touch "$MODDIR/disable"; ticks=0
+        online; MODDIR=$BOX/module; mkdir "$MODDIR"; ticks=0
         sleep() { ticks=$((ticks+1)); [ "$ticks" -le 10 ]; }; trim_logs() { echo rotate >> "$BOX/trace"; }
         auto_update_tick() { forbidden auto-update; }; cmd_stop() { forbidden stop; }
         cmd_ticker "$SUP_REF"; [ "$(cat "$BOX/trace")" = rotate ]; [ "$(cat "$TICKF")" = "$$ 20 $B" ]

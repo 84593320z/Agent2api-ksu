@@ -107,6 +107,23 @@ function formatTime(value) {
   return date.toLocaleString('zh-CN', { hour12: false });
 }
 
+// 存储被禁或配额已满时，只在本页记住偏好；不能让旧值盖过刚做的选择。
+const memoryPreferences = new Map();
+function readPreference(key) {
+  if (memoryPreferences.has(key)) return memoryPreferences.get(key);
+  try { return localStorage.getItem(key); } catch {
+    memoryPreferences.set(key, null);
+    return null;
+  }
+}
+
+function writePreference(key, value) {
+  if (!memoryPreferences.has(key)) {
+    try { localStorage.setItem(key, value); return; } catch { /* 转为内存偏好 */ }
+  }
+  memoryPreferences.set(key, value);
+}
+
 // ─── 主题 ────────────────────────────────────
 
 function applyTheme(mode) {
@@ -135,11 +152,11 @@ function applyTheme(mode) {
     // 手动 dark/light 是同步钉死窗口主题的语义，不存在污染，无需复核
     if (mode !== 'system') return;
     // 复核期间用户若已改成手动主题，以用户选择为准，不能拿本次判定覆盖回去
-    if ((localStorage.getItem('workbuddy-desktop-theme') || 'system') !== 'system') return;
+    if ((readPreference('workbuddy-desktop-theme') || 'system') !== 'system') return;
     const settledDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
     if ((settledDark ? 'dark' : 'light') !== effective) applyTheme('system');
   })?.catch?.(() => { /* 命令失败时不做复核，界面保持本次结果 */ });
-  localStorage.setItem('workbuddy-desktop-theme', mode);
+  writePreference('workbuddy-desktop-theme', mode);
   window.wbShell?.theme(mode);
   // 通知其它控制面（设置页「显示 → 显示模式」那组档位）：主题有两个入口
   // （侧边栏三键与设置页），谁改了都要让另一处跟上 —— 事件单向广播，
@@ -165,7 +182,7 @@ const ZOOM_STEP = 5;
 
 /** 从 localStorage 读一个百分数：缺失 / 空白 / 非数字都算「没设过」，返回 null */
 function readStoredPercent(key) {
-  const text = localStorage.getItem(key);
+  const text = readPreference(key);
   // 空串要单独挡：Number('') 是 0（不是 NaN），不挡就会被当成「0%」一路夹到 80%
   if (text === null || text.trim() === '') return null;
   const value = Number(text);
@@ -184,7 +201,7 @@ function applyZoom(percent) {
   const raw = Number(percent);
   if (!Number.isFinite(raw)) return;
   const value = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Math.round(raw / ZOOM_STEP) * ZOOM_STEP));
-  localStorage.setItem(ZOOM_KEY, String(value));
+  writePreference(ZOOM_KEY, String(value));
   // 浏览器直开（网页端）时没有桥：可选链静默跳过 —— 那边的缩放归浏览器自己的
   // Ctrl +/-，设置页同一项也是禁用状态（见 DisplayPane）。
   try {
@@ -237,6 +254,8 @@ let currentPage = 'overview';
  * 这张表是空的，侧边栏里没有插件页，`PAGES` 的行为与改造前逐字一致。
  */
 const pluginPages = new Map();
+let pluginPagesReady = false;
+let pendingPluginPage = '';
 
 /** 插件页菜单键的前缀（与 `sidebar-layout.js` 的 `PLUGIN_PREFIX` 同值） */
 const PLUGIN_PAGE_PREFIX = 'plugin:';
@@ -264,7 +283,9 @@ const PLUGIN_PAGE_PREFIX = 'plugin:';
 const BUILTIN_PAGE_IDS = new Set(['checkin'])
 
 function adoptPluginPages(data) {
-  const packs = Array.isArray(data?.packs) ? data.packs : [];
+  // 局部更新（没有 packs）并不代表所有插件都已卸载。
+  if (!Array.isArray(data?.packs)) return;
+  const packs = data.packs;
   const next = new Map();
   for (const pack of packs) {
     // 停用的包：页面也不该出现（与「插件不在，这家就不存在」同一原则）
@@ -288,13 +309,14 @@ function adoptPluginPages(data) {
       });
     }
   }
-  const changed = next.size !== pluginPages.size
+  const changed = !pluginPagesReady || next.size !== pluginPages.size
     || [...next.keys()].some(key => !pluginPages.has(key))
     || [...next].some(([key, page]) => {
       const prev = pluginPages.get(key);
       return !prev || prev.url !== page.url || prev.label !== page.label || prev.group !== page.group;
     });
   if (!changed) return;
+  pluginPagesReady = true;
   pluginPages.clear();
   for (const [key, page] of next) pluginPages.set(key, page);
   // 交给侧边栏模型（它负责「新菜单补进哪一组」与落盘校验）
@@ -446,7 +468,7 @@ function showPluginPage(key, { persist = true } = {}) {
   const crumb = $('crumb-page');
   if (crumb) crumb.textContent = page.label;
   window.wbShell?.closeNavigation();
-  if (persist) localStorage.setItem(PAGE_KEY, key);
+  if (persist) writePreference(PAGE_KEY, key);
   window.dispatchEvent(new CustomEvent('wb:page', { detail: key }));
   window.wbColSettings?.close?.();
   // 整块换掉：上一页的 iframe 连同它的定时器一起消失
@@ -515,7 +537,7 @@ function pushPanelTheme(target) {
   if (!target || typeof target.postMessage !== 'function') return;
   try {
     if (target !== pluginPageHost()?.querySelector('iframe')?.contentWindow) return;
-    const mode = localStorage.getItem('workbuddy-desktop-theme') || 'system';
+    const mode = readPreference('workbuddy-desktop-theme') || 'system';
     const base = api.target?.base || window.wbPortPanel?.gatewayBase?.() || window.location.href;
     target.postMessage({ type: 'agent2api:panel-theme', theme: mode }, new URL(base).origin);
   } catch {
@@ -560,6 +582,8 @@ function onPluginMessage(event) {
 window.addEventListener('message', onPluginMessage);
 
 function showPage(name, { persist = true, checkUpdate = false } = {}) {
+  // 加载清单期间用户已选了别页，或有托盘意图，不再跳回原插件页。
+  if (persist || checkUpdate) pendingPluginPage = '';
   // 插件页走单独一条路：它不是 `<section class="page" data-page>` 里的内置页，
   // 而是一个 iframe（页面由插件包提供、网关托管，见 adoptPluginPages）。
   if (typeof name === 'string' && name.startsWith(PLUGIN_PAGE_PREFIX) && pluginPages.has(name)) {
@@ -586,7 +610,7 @@ function showPage(name, { persist = true, checkUpdate = false } = {}) {
   if (crumb) crumb.textContent = PAGE_LABELS[page] || page;
   // 切页后由组件库外壳收起移动侧边栏。
   window.wbShell?.closeNavigation();
-  if (persist) localStorage.setItem(PAGE_KEY, page);
+  if (persist) writePreference(PAGE_KEY, page);
   // 页面岛按需挂载：模块在 ui.js 里已经加载，但 React root 要等这一页第一次
   // 被切到才创建（见 ui-islands/src/island-lazy.ts）。必须排在下面那些
   // `wbXxxPanel.load()` 之前 —— 先挂上，再让面板自己拉当前页的数据。
@@ -1473,9 +1497,9 @@ async function runAccountAction(action, id) {
 // ─── 事件绑定 ─────────────────────────────────
 
 window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
-  if ((localStorage.getItem('workbuddy-desktop-theme') || 'system') === 'system') applyTheme('system');
+  if ((readPreference('workbuddy-desktop-theme') || 'system') === 'system') applyTheme('system');
 });
-applyTheme(localStorage.getItem('workbuddy-desktop-theme') || 'system');
+applyTheme(readPreference('workbuddy-desktop-theme') || 'system');
 // 界面缩放同样在这里落一次（index.html 的头部内联脚本已按同一份 localStorage
 // 抢先交过一次，见那边的说明）：这里这行是**权威**的一次 —— 头部那次只是
 // 尽力而为的反闪烁，若桥当时还没就绪就会静默失败，由这行补齐。
@@ -1518,7 +1542,7 @@ window.addEventListener('wb:sidebar-layout', () => {
   if (!layout || !api) return;
   if (api.isVisible(layout, currentPage)) return;
   const fallback = api.firstVisibleKey(layout);
-  if (fallback) showPage(fallback);
+  if (fallback) showPage(fallback, { persist: !pendingPluginPage });
 });
 
 api.onStateChanged(next => {
@@ -1586,7 +1610,8 @@ window.wbApp = {
 // 第一个可见页。一个菜单都不剩时保持原值（那种情况下用户会看到侧边栏的提示语，
 // 页面本身仍是可用的，没必要再猜一个）。
 function restoredPage() {
-  const saved = localStorage.getItem(PAGE_KEY) || 'overview';
+  const saved = readPreference(PAGE_KEY) || 'overview';
+  if (saved.startsWith(PLUGIN_PAGE_PREFIX)) pendingPluginPage = saved;
   const sidebar = sidebarApi();
   const layout = sidebar?.readLayout?.();
   if (!layout || !sidebar) return saved;
@@ -1616,6 +1641,7 @@ async function restoreInitialPage() {
     catch (error) { console.warn('读取托盘更新请求失败:', error); }
   }
   showPage(checkUpdate ? 'settings' : initialPage, { persist: false, checkUpdate });
+  afterInitialLoad(syncInitialMenus);
   restorePortPanel();
   window.dispatchEvent(new Event('wb:app-ready'));
   notifyWindowReady();
@@ -1641,7 +1667,16 @@ refresh();
  * 首次落库（库里还是空的）也在这条路径里完成 —— `syncFromServer` 会把
  * 本机缓存上行，老用户调好的布局无感迁移进库。
  */
-afterInitialLoad(() => { void window.wbSidebarLayout?.syncFromServer?.(); });
+async function syncInitialMenus() {
+  // 清单和布局并行拉取；先显示内置页，两份都落定且插件页可见才恢复一次。
+  const sidebar = sidebarApi();
+  await Promise.all([sidebar?.syncFromServer?.(), refreshPluginPages()]);
+  const saved = pendingPluginPage;
+  pendingPluginPage = '';
+  if (saved && pluginPages.has(saved) && (!sidebar || sidebar.isVisible(sidebar.readLayout(), saved))) {
+    showPage(saved, { persist: false });
+  }
+}
 
 /** 首屏问一次后端状态：此时 state 还没回来，侧栏两条状态各自显示
  * 「正在检查…」，拿到结果后立刻变成真值（端口冲突会直接给出失败原因）。
@@ -1672,14 +1707,10 @@ document.addEventListener('DOMContentLoaded', () => {
   // 「还有没有旧文件没搬进库」，有待迁移就直接导入（**不弹窗** —— 升级没有
   // 选项也不能取消，弹窗只是多余的一道坎）。它关系到账号是否为空，保持尽早跑。
   if (!api.target) void window.wbUpgradePanel?.check?.();
-  // 以下三项都不影响当前页首帧：更新徽标读的是后端缓存，插件页菜单晚半秒出现
-  // 也不会挡住操作，侧边栏布局是跨设备同步。统一等首屏核心会话落定后再做。
+  // 更新徽标读的是后端缓存，与 syncInitialMenus 一样等首屏核心会话落定后再做。
   afterInitialLoad(() => {
     void window.wbUpdatePanel?.syncFromCache?.();
     if (api.target) void window.wbClientUpdatePanel?.syncOnStartup?.();
-    // 插件申报的页面 → 侧边栏动态菜单。首帧侧边栏先按内置页画出来（不闪空白），
-    // 拿到清单后再补上插件页（多一次重画）。
-    void refreshPluginPages();
   });
 }, { once: true });
 

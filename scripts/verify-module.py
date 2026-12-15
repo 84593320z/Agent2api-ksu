@@ -25,7 +25,7 @@ UPDATER_SCRIPT = "META-INF/com/google/android/updater-script"
 SERVER = "core/agent2api-server"
 SEAL = "core/.core-sha256"
 UI = "core/ui/"
-UI_OVERRIDES = {UI + name for name in ("app.js", "sw.js", "m/mobile.css")}
+UI_OVERRIDES = {UI + name for name in ("app.js", "index.html", "sidebar-layout.js", "sw.js", "m/mobile.css")}
 # Same bounded version components as agent2api-ctl:release_tag_valid.
 CORE_VERSION = re.compile(r"[0-7](?:\.(?:0|[1-9][0-9]?)){2}(?:-beta\.[1-9][0-9]?(?:\.[1-7])?)?")
 LOADER = "runtime/lib/ld-linux-aarch64.so.1"
@@ -59,8 +59,12 @@ def tree_files(root):
         for path in directory.iterdir():
             name = path.relative_to(root).as_posix()
             safe_name(name)
-            if (path.name in {".DS_Store", "__pycache__", "Thumbs.db"}
-                    or path.suffix.lower() in {".zip", ".sha256", ".pyc"}):
+            if (path.name in {".DS_Store", "__pycache__", "Thumbs.db", ".a2a-version", ".staging",
+                              ".db-restore-for", ".db-keep-for", ".db-keep-approved", ".rollback-block"}
+                    or name in {"disable", "remove", "update", "pending-db", "pending-core", "agent2api.env"}
+                    or path.name.startswith((".a2a-version.", ".rollback-core-"))
+                    or path.name.endswith("~") or ".tmp." in path.name
+                    or path.suffix.lower() in {".zip", ".sha256", ".pyc", ".tmp", ".bak", ".orig", ".log", ".swp"}):
                 raise ValueError(f"local build artifact in module: {name}")
             mode = path.lstat().st_mode
             if stat.S_ISDIR(mode):
@@ -97,9 +101,9 @@ def core_tree_sha(hashes):
     return hashlib.sha256(header.encode("ascii") + b"".join(lines)).hexdigest()
 
 
-def module_version(path):
+def module_metadata(text):
     props = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in text.splitlines():
         key, sep, value = line.partition("=")
         if sep and key in {"version", "versionCode", "id"}:
             if key in props:
@@ -110,7 +114,37 @@ def module_version(path):
     version = props.get("version", "")
     if not re.fullmatch(r"[0-9][0-9A-Za-z.+_-]{0,95}", version):
         raise ValueError("invalid module version in module.prop")
-    return version
+    return version, int(props["versionCode"])
+
+
+def module_version(path):
+    return module_metadata(path.read_text(encoding="utf-8"))[0]
+
+
+def check_release(root, tag, hashes):
+    """Only for a tag build with full local history. Never fetch or modify Git state."""
+    version, code = module_metadata((root / "module.prop").read_text(encoding="utf-8"))
+    if tag != "v" + version or root.resolve().name != "module":
+        raise ValueError("release check requires --tag matching module/module.prop")
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=root.resolve().parent)
+
+    ref = "refs/tags/" + tag
+    if git("rev-parse", "--is-shallow-repository").strip() != b"false":
+        raise ValueError("release check requires complete Git history and tags")
+    if (git("rev-parse", "HEAD") != git("rev-parse", ref + "^{commit}")
+            or git("status", "--porcelain", "--untracked-files=all")):
+        raise ValueError("release requires a clean checkout of the exact tag")
+    tracked = git("ls-tree", "-rz", "--name-only", ref + ":module").decode("utf-8").split("\0")[:-1]
+    if set(tracked) != set(hashes):
+        raise ValueError("package file list differs from the release tag")
+    for old in git("tag", "--list", "v[0-9]*").decode("utf-8").splitlines():
+        if old == tag:
+            continue
+        _, prior = module_metadata(git("show", f"refs/tags/{old}:module/module.prop").decode("utf-8"))
+        if code <= prior:
+            raise ValueError(f"versionCode {code} must exceed {old} ({prior})")
 
 
 class InlineScripts(HTMLParser):
@@ -295,8 +329,12 @@ def verify_zip(path, root, hashes):
 def build(root, output, version, hashes):
     if output.resolve().is_relative_to(root.resolve()):
         raise ValueError("build directory must be outside module/")
-    output.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=output) as tmp:
+    # Publish the verified pair with one same-filesystem directory rename.
+    # Never overwrite a previous release or leave a new ZIP beside an old sum.
+    if output.exists() or output.is_symlink():
+        raise ValueError("build directory must be new; keep existing outputs intact")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         path = Path(tmp) / f"agent2api-ksu-v{version}.zip"
         with zipfile.ZipFile(path, "x") as archive:
             for name in sorted(hashes):
@@ -309,14 +347,15 @@ def build(root, output, version, hashes):
         sidecar = path.with_name(path.name + ".sha256")
         sidecar.write_bytes(checksum_line(path))
         verify_zip(path, root, hashes)
-        path.replace(output / path.name)
-        sidecar.replace(output / sidecar.name)
+        Path(tmp).rename(output)
+    verify_zip(output / path.name, root, hashes)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--module", type=Path, default=MODULE)
     parser.add_argument("--tag", help="require exact v<module.prop version> for release")
+    parser.add_argument("--release-check", action="store_true", help="require full local history, a clean tagged tree and increasing versionCode")
     parser.add_argument("--upstream-archive", type=Path, metavar="TAR.GZ",
                         help="compare the server and UI to a local official ARM64 release")
     mode = parser.add_mutually_exclusive_group()
@@ -325,6 +364,8 @@ def main():
     args = parser.parse_args()
     try:
         version, hashes = verify_source(args.module, args.tag, args.upstream_archive)
+        if args.release_check:
+            check_release(args.module, args.tag, hashes)
         if args.build:
             build(args.module, args.build, version, hashes)
         elif args.verify_zip:

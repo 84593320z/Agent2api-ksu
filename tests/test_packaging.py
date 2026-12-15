@@ -11,6 +11,7 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 
@@ -18,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("verify_module", ROOT / "scripts/verify-module.py")
 v = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(v)
-PINNED_CORE = "2a12e4baad05ffa05e973d5c73c8a434f1ed200332b479b8edc841d093ffae66"
+PINNED_CORE = "5cd7a81d4eec0120f0485b94ca9f687c752f34f0511ab676ee6c21a06c44120a"
 DB_HELPERS = ("libexec/db-snapshot.sh", "libexec/db-transaction.sh")
 
 
@@ -73,6 +74,45 @@ class FixtureTest(unittest.TestCase):
 
 
 class Packaging(FixtureTest):
+    def test_release_check_requires_clean_matching_tag_and_increasing_code(self):
+        root = self.base / 'module'
+        root.mkdir()
+        prop = root / 'module.prop'
+        prop.write_text('id=agent2api\nversion=2.0\nversionCode=9\n')
+        hashes = {'module.prop': v.file_sha(prop)}
+        responses = {
+            ('rev-parse', '--is-shallow-repository'): b'false\n',
+            ('rev-parse', 'HEAD'): b'abc\n',
+            ('rev-parse', 'refs/tags/v2.0^{commit}'): b'abc\n',
+            ('status', '--porcelain', '--untracked-files=all'): b'',
+            ('ls-tree', '-rz', '--name-only', 'refs/tags/v2.0:module'): b'module.prop\0',
+            ('tag', '--list', 'v[0-9]*'): b'v1.0\nv2.0\n',
+            ('show', 'refs/tags/v1.0:module/module.prop'): b'id=agent2api\nversion=1.0\nversionCode=8\n',
+        }
+
+        def fake_git(argv, *, cwd):
+            self.assertEqual((argv[0], cwd), ('git', root.resolve().parent))
+            return responses[tuple(argv[1:])]
+
+        with patch.object(v.subprocess, 'check_output', fake_git):
+            v.check_release(root, 'v2.0', hashes)
+            for key, value, message in [
+                (('rev-parse', '--is-shallow-repository'), b'true\n', 'history'),
+                (('rev-parse', 'HEAD'), b'xyz\n', 'clean checkout'),
+                (('status', '--porcelain', '--untracked-files=all'), b' M module/module.prop\n', 'clean checkout'),
+                (('ls-tree', '-rz', '--name-only', 'refs/tags/v2.0:module'), b'other\0', 'file list'),
+                (('show', 'refs/tags/v1.0:module/module.prop'), prop.read_bytes(), 'versionCode'),
+            ]:
+                with self.subTest(key=key), patch.dict(responses, {key: value}), self.assertRaisesRegex(ValueError, message):
+                    v.check_release(root, 'v2.0', hashes)
+
+    def test_failed_archive_validation_publishes_neither_output(self):
+        version, hashes = v.verify_source(self.root)
+        out = self.base / 'new-output'
+        with self.assertRaisesRegex(ValueError, 'content mismatch'):
+            v.build(self.root, out, version, {**hashes, 'module.prop': '0' * 64})
+        self.assertFalse(out.exists())
+
     def test_release_versions_match_the_controller_domain(self):
         for good in ('0.0.0', '3.6.9', '3.6.9-beta.1', '7.99.99-beta.99.7'):
             self.assertIsNotNone(v.CORE_VERSION.fullmatch(good), good)
@@ -97,7 +137,9 @@ class Packaging(FixtureTest):
             v.verify_source(self.root)
 
     def test_ignored_local_artifacts_and_missing_runtime_notices(self):
-        for name in ('old.zip', 'webroot/.DS_Store', 'tmp.sha256', 'webroot/__pycache__', 'Thumbs.db'):
+        for name in ('old.zip', 'webroot/.DS_Store', 'tmp.sha256', 'webroot/__pycache__', 'Thumbs.db',
+                     'disable', 'remove', 'update', 'core/.a2a-version', 'core/.a2a-version.tmp.13',
+                     'module.prop.tmp.22', 'agent2api-ctl.bak', 'boot.log', 'core/.db-keep-for', '.staging'):
             path = self.root / name
             path.write_bytes(b'local only')
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'local build artifact'):
@@ -112,7 +154,7 @@ class Packaging(FixtureTest):
 
     def test_archive_must_have_identical_server_and_only_documented_ui_changes(self):
         path = self.base / 'official.tar.gz'
-        files = {'agent2api-server': b'elf', 'ui/index.html': b'home', 'install.sh': b'unused'}
+        files = {'agent2api-server': b'elf', 'ui/m.html': b'home', 'install.sh': b'unused'}
         for key in v.UI_OVERRIDES:
             files[key.removeprefix('core/')] = b'upstream'
         with tarfile.open(path, 'w:gz') as archive:
@@ -125,7 +167,7 @@ class Packaging(FixtureTest):
                   for name, data in files.items() if name != 'install.sh'}
         hashes.update(dict.fromkeys(v.UI_OVERRIDES, v.digest(io.BytesIO(b'patched'))))
         v.check_upstream(path, values, hashes)
-        for key, reason in [(v.SERVER, 'server differs'), ('core/ui/index.html', 'UI changes'),
+        for key, reason in [(v.SERVER, 'server differs'), ('core/ui/m.html', 'UI changes'),
                             ('core/ui/extra.css', 'file list')]:
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, reason):
                 v.check_upstream(path, values, {**hashes, key: 'a' * 64})
@@ -206,6 +248,9 @@ class Packaging(FixtureTest):
         sidecar = a / (zip_a.name + ".sha256")
         self.assertEqual(sidecar.read_bytes(), (b / sidecar.name).read_bytes())
         sidecar.write_text("stale checksum\n")
+        with self.assertRaisesRegex(ValueError, "directory must be new"):
+            v.build(self.root, a, version, hashes)
+        self.assertEqual(sidecar.read_text(), "stale checksum\n")
         with self.assertRaisesRegex(ValueError, "sidecar mismatch"):
             v.verify_zip(zip_a, self.root, hashes)
         # Negative cases use fresh synthetic ZIPs, never the real payload or seal.

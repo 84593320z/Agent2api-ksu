@@ -409,6 +409,16 @@ class Lifecycle(unittest.TestCase):
         must_not test -e "$SUPF"; must_not test -e "$PIDF"; must cmd_stop
         ''')
 
+    def test_bad_configuration_cannot_abort_a_verified_stop(self):
+        self.shell(r'''
+        load_env() { exit 1; }
+        update_desc() { trace "desc $1"; }
+        must cmd_stop; must test "$(cat "$STATEF")" = stopped
+        must grep -q '^desc .*已停止.*检查配置' "$D/trace"
+        must_not test -d "$D/held-lifecycle"; must_not test -d "$D/held-core"
+        must cmd_stop
+        ''')
+
     def test_real_lock_ownership_with_synthetic_contender(self):
         locks = FUNCTIONS[FUNCTIONS.index('lock_take() {'):FUNCTIONS.index('lock_busy() {')]
         self.shell(locks + r'''
@@ -432,7 +442,7 @@ class Lifecycle(unittest.TestCase):
           must test "$(owned_ref "$SUPF")" = "$$ 20"
           proc 420 7 $$ $$; rec "$PIDF" 420 7; rec "$READYF" 420 7
         }
-        health() { return 0; }
+        health() { must_not test -d "$D/held-lifecycle"; return 0; }
         must cmd_start; must test "$(gw_pid)" = 420; must_not test -d "$D/held-lifecycle"
         # Direct duplicate or delayed startup must not overwrite the generation.
         must_not admit_supervisor; must test "$(cat "$SUPF")" = "$$ 20 $B"
@@ -571,10 +581,143 @@ class Lifecycle(unittest.TestCase):
     def test_slow_restart_ready_after_old_deadline(self):
         self.shell(r'''
         proc 401 9 401 401; rec "$SUPF" 401 9; proc 402 7 401 401; rec "$PIDF" 402 7
-        sleep() { echo $(( $(cat "$D/clock") + 55000 )) > "$D/clock"
+        sleep() { must_not test -d "$D/held-lifecycle"; echo $(( $(cat "$D/clock") + 55000 )) > "$D/clock"
           proc 402 8 401 401; rec "$PIDF" 402 8; rec "$READYF" 402 8; }
         health() { [ "$(cat "$D/clock")" -ge 110000 ]; }
         must cmd_restart; must test "$(cat "$D/clock")" = 110000
+        ''')
+
+    def test_disabled_ticker_retries_busy_stop_and_never_signals_itself(self):
+        self.shell(r'''
+        MODDIR=$D/fake; mkdir "$MODDIR"; touch "$MODDIR/disable"
+        proc 401 9 401 401; rec "$SUPF" 401 9; proc 402 7 401 401; rec "$PIDF" 402 7
+        tick=0; mkdir "$D/held-lifecycle"
+        sleep() { must test "$1" = 60; tick=$((tick+1)); must test "$tick" -le 2
+          must test "$(cat "$TICKF")" = "$$ 20 $B"; must_not db_exists "$STOPF"
+          if [ "$tick" = 2 ]; then rmdir "$D/held-lifecycle"; fi; return 0; }
+        kill() { must test -f "$STOPF"; case "$2" in 401|402) proc "$2" 1 401 401 Z;; *) nope wrong-generation;; esac; }
+        must cmd_ticker '401 9'; must test "$tick" = 2; must test -f "$STOPF"; must_not db_exists "$TICKF"
+        must test "$(cat "$STATEF")" = stopped
+        ''')
+
+    def test_ticker_survives_failed_settings_reload_until_manager_stop(self):
+        self.shell(r'''
+        MODDIR=$D/fake; mkdir "$MODDIR"; tick=0
+        proc 401 9 401 401; rec "$SUPF" 401 9
+        load_env() { exit 1; }; trim_logs() { nope invalid-settings; }
+        sleep() {
+          must test "$1" = 60; tick=$((tick+1)); must test "$tick" -le 11
+          must test "$(cat "$TICKF")" = "$$ 20 $B"
+          if [ "$tick" = 11 ]; then
+            must grep -q '定时轮转日志失败' "$D/trace"; touch "$MODDIR/remove"
+          fi
+        }
+        kill() { must test -f "$STOPF"; must test "$2" = 401; proc 401 9 401 401 Z; }
+        must cmd_ticker '401 9'; must test "$tick" = 11
+        must test "$(cat "$STATEF")" = stopped; must_not db_exists "$TICKF"
+        must_not test -d "$D/held-lifecycle"; must_not test -d "$D/held-core"
+        ''')
+
+    def test_ticker_retries_initial_registration_only_for_same_supervisor(self):
+        self.shell(r'''
+        proc 401 9 401 401; rec "$SUPF" 401 9; mkdir "$D/held-core"
+        MODDIR=$D/fake; mkdir "$MODDIR"; n=0
+        sleep() {
+          n=$((n+1)); must test "$n" -le 2
+          if [ "$n" = 1 ]; then
+            must test "$1" = 5; must_not db_exists "$TICKF"; rmdir "$D/held-core"
+          else
+            must test "$1" = 60; must test "$(owned_ref "$TICKF")" = "$$ 20"
+            touch "$MODDIR/remove"; proc 401 10 401 401; rec "$SUPF" 401 10
+          fi
+        }
+        kill() { nope signal; }; must cmd_ticker '401 9'; must test "$n" = 2
+        must_not db_exists "$STOPF"; must test "$(owned_ref "$SUPF")" = '401 10'
+        # Also cover replacement after polling but before the stop acquires core.
+        must_not cmd_stop '401 9' "$$ 20 $B"; must_not db_exists "$STOPF"
+        ''')
+
+    def test_supervisor_only_releases_a_held_wake_even_on_shell_exit(self):
+        for mode in ('return', 'exit', 'never-held', 'already-released'):
+            with self.subTest(mode=mode):
+                trace, _ = self.shell('mode=' + mode + '\n' + r'''
+                wake_unlock() { trace release; }
+                supervisor_loop() {
+                  [ "$mode" = never-held ] && return 7
+                  _held_wake=1
+                  case "$mode" in exit) exit 7;; already-released) supervisor_release_wake;; esac
+                  return 7
+                }
+                trap 'supervisor_release_wake' EXIT; cmd_supervise
+                ''', rc=7)
+                self.assertEqual(trace.count('release'), int(mode != 'never-held'))
+
+    def test_stopped_wake_recovery_requires_matching_owner_and_is_once_only(self):
+        for owner, count in [('401 9', 1), ('401 8', 0), ('', 0)]:
+            with self.subTest(owner=owner):
+                trace, _ = self.shell(f'owner="{owner}"\n' + r'''
+                proc 401 9 401 401; rec "$SUPF" 401 9
+                [ -z "$owner" ] || echo "$owner $B" > "$RUND/wake.owner"
+                kill() { must test "$2" = 401; proc 401 9 401 401 Z; }
+                wake_unlock() { must test -d "$D/held-core"; trace release; }
+                must cmd_stop; must cmd_stop
+                ''')
+                self.assertEqual(trace.count('release'), count)
+
+    def test_wake_setting_cycles_and_owner_publication_failure(self):
+        trace, _ = self.shell(r'''
+        must admit_supervisor; _held_wake=0
+        wake_lock() { trace acquire; }; wake_unlock() { trace release; }
+        must supervisor_acquire_wake; must supervisor_acquire_wake
+        must test "$(db_text "$RUND/wake.owner")" = "$$ 20 $B"
+        must supervisor_release_wake; must_not db_exists "$RUND/wake.owner"
+        must supervisor_release_wake; must supervisor_acquire_wake; must supervisor_release_wake
+        mkdir "$RUND/wake.owner"; must_not supervisor_acquire_wake; must test "$_held_wake" = 0
+        ''')
+        self.assertEqual([x for x in trace if x in ('acquire', 'release')], ['acquire', 'release'] * 3)
+
+    def test_ticker_can_stop_while_mocked_download_is_waiting(self):
+        self.shell(r'''
+        MODDIR=$D/fake; mkdir "$MODDIR"; A2A_BB=fixture
+        proc 401 9 401 401; rec "$SUPF" 401 9; tick=0
+        sh() {
+          must test "$*" = "$SELF _auto_tick"; must test "$A2A_AUTO_SUP:$A2A_AUTO_TICK" = "401 9:$$ 20"
+          touch "$D/downloading"; j=0
+          while [ ! -e "$STOPF" ]; do j=$((j+1)); must test "$j" -lt 200; command sleep 0.01; done
+          must_not auto_context_live; touch "$D/done"
+        }
+        sleep() {
+          must test "$1" = 60; tick=$((tick+1)); must test "$tick" -le 2
+          if [ "$tick" = 2 ]; then
+            i=0; while [ ! -e "$D/downloading" ]; do i=$((i+1)); must test "$i" -lt 200; command sleep 0.01; done
+            touch "$MODDIR/disable"
+          fi
+        }
+        kill() { must test "$2" = 401; proc 401 9 401 401 Z; }
+        must cmd_ticker '401 9'; command wait; must test -f "$D/done"; must test "$tick" = 2
+        must test "$(cat "$STATEF")" = stopped
+        ''')
+
+    def test_delayed_release_check_respects_block_and_disabled_setting(self):
+        self.shell(r'''
+        MODDIR=$D/fake; mkdir "$MODDIR"; A2A_AUTO_UPDATE=2; A2A_UPDATE_CHANNEL=stable
+        core_version() { echo 1.0.0; }; latest_read() { _LATEST_TAG=; _LATEST_AT=0; }
+        refresh_latest() { _LATEST_TAG=v2.0.0; touch "$D/after"; }
+        load_env() { if [ -f "$D/after" ] && [ "$op" = disable ]; then A2A_AUTO_UPDATE=0; fi; }
+        sup_pid() { :; }; notify() { trace notify; }
+        op=blocked; echo 2.0.0 > "$BLOCKF"; must auto_update_tick; must_not grep -qx notify "$D/trace"
+        rm "$D/after" "$BLOCKF"; op=disable; must auto_update_tick; must_not grep -qx notify "$D/trace"
+        A2A_AUTO_UPDATE=2; op=enabled; must auto_update_tick; must grep -qx notify "$D/trace"
+        ''')
+
+    def test_ticker_auto_context_is_tied_to_both_generations(self):
+        self.shell(r'''
+        MODDIR=$D/fake; mkdir "$MODDIR"; proc 401 9 401 401; rec "$SUPF" 401 9; proc 403 12 403 403; rec "$TICKF" 403 12
+        A2A_AUTO_SUP='401 9'; A2A_AUTO_TICK='403 12'; must auto_context_live
+        touch "$STOPF"; must_not auto_context_live; rm "$STOPF"
+        proc 403 14 403 403; rec "$TICKF" 403 14; must_not auto_context_live
+        A2A_AUTO_TICK='403 14'; must auto_context_live
+        proc 401 10 401 401; rec "$SUPF" 401 10; must_not auto_context_live
         ''')
 
     def test_online_rollback_reports_pending_not_a_local_restore(self):
@@ -620,9 +763,18 @@ class Lifecycle(unittest.TestCase):
 
     def test_publication_reloads_policy_and_version_under_lock(self):
         common = r'''
+        MODDIR=$D/fake-module; mkdir "$MODDIR"
         ASSET=a.tgz; echo inert-archive > "$D/archive"; echo 1.0.0 > "$ACTIVE/VERSION"
         asset_digest() { sha_of "$D/archive"; }; ld_check() { :; }
-        http_get() { cp "$D/archive" "$2" && : > "$D/downloaded"; }
+        if [ "$scenario" = superseded ]; then
+          proc 401 9 401 401; rec "$SUPF" 401 9; proc 403 12 403 403; rec "$TICKF" 403 12
+          A2A_AUTO_SUP='401 9'; A2A_AUTO_TICK='403 12'
+        fi
+        http_get() { cp "$D/archive" "$2" && : > "$D/downloaded" || return 1
+          case $scenario in
+            disable|remove) touch "$MODDIR/$scenario";;
+            superseded) proc 401 11 401 401; rec "$SUPF" 401 11;;
+          esac; }
         tar() { mkdir "$STAGE/x/ui" && echo ui > "$STAGE/x/ui/index.html" && echo inert > "$STAGE/x/agent2api-server"; }
         refresh_latest() { _LATEST_TAG=v2.0.0-beta.1; }
         date() {
@@ -680,7 +832,7 @@ class Lifecycle(unittest.TestCase):
         esac
         '''
         applied = ('allowed', 'forced', 'ui-allowed', 'explicit')
-        for condition in ('disabled', 'notify', 'stable', 'manual-latest', 'blocked', 'bad-block', 'newer',
+        for condition in ('disable', 'remove', 'superseded', 'disabled', 'notify', 'stable', 'manual-latest', 'blocked', 'bad-block', 'newer',
                           'unknown', 'manual-newer', 'budget', 'wrong-binary', 'expired', 'schedule',
                           'ui-stable', 'ui-blocked', 'ui-malformed', 'ui-unknown', *applied):
             with self.subTest(condition=condition):

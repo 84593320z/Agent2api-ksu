@@ -19,6 +19,7 @@ if [ "$stop_rc" -ne 0 ]; then
 fi
 
 # 默认保留数据：账号凭据、网关 Key、插件、请求记录都在 $DATA/home，重装模块即可原样恢复。
+# 清除标记仅对本次安装有效：停止失败可重试，成功重装后需重新确认。
 # 想连数据一起删：卸载前先执行  su -c touch /data/adb/agent2api/.purge-on-uninstall
 marker=$DATA/.purge-on-uninstall
 if [ ! -L "$DATA" ] && [ ! -L "$marker" ] && [ -f "$marker" ]; then
