@@ -1043,10 +1043,14 @@ async function resumeOp(force = true) {
 
 /* ── 状态读取与渲染 ───────────────────────────────────────── */
 const STATUS_TTL = 15000, STATUS_AUTO_RETRIES = 5;
+const statusClockNow = () => {
+  const p = typeof performance !== 'undefined' ? performance : window.performance;
+  return p && typeof p.now === 'function' ? p.now() : Date.now();
+};
 let statusUpdatedAt = 0, statusError = '', statusErrorCode = '', statusProgress = '', statusEpoch = 0,
   statusUnknownObservation = false,
   statusFailureRevision = 0, statusRetryCount = 0, statusRetryAfter = 0, expiryTimer, refreshQueued = null,
-  startupPollTimer = null, startupFastPolls = 0;
+  startupPollTimer = null, startupFastPolls = 0, startupStage = 0;
 const RETRYABLE_STATUS = new Set(['status_timeout','supervisor_pending','lifecycle_busy','fd_changed','fd_list','fd_target',
   'proc_changed','proc_stat','proc_cmd','core_lock','bridge_error']);
 const canRetryStatus = () => RETRYABLE_STATUS.has(statusErrorCode) && statusRetryCount < STATUS_AUTO_RETRIES;
@@ -1057,12 +1061,19 @@ function statusRetryDelay(code, attempt) {
     : ['supervisor_pending','lifecycle_busy'].includes(code) ? [2000,4000,8000,15000,30000] : [1000,2000,4000,6000,10000];
   return waits[Math.min(attempt, waits.length - 1)];
 }
+function statusStage(code, progress) {
+  if (progress === 'preparing' || code === 'supervisor_pending') return 2;
+  if (progress === 'handoff' || code === 'lifecycle_busy') return 1;
+  return 0;
+}
 function scheduleStartupRead() {
   clearTimeout(startupPollTimer); startupPollTimer = null;
   if (!hasBridge() || opHidden() || opActive || refreshing || resuming) return;
-  const pending = canRetryStatus() || !!(S && S.startup_phase === 'health' && startupFastPolls < 40);
+  const pending = canRetryStatus() || !!(S && S.startup_phase === 'health' && startupFastPolls < 40) ||
+    (RETRYABLE_STATUS.has(statusErrorCode) && !canRetryStatus());
   if (!pending) return;
-  const wait = S && S.startup_phase === 'health' ? 1000 : Math.max(250, statusRetryAfter - Date.now());
+  const exhausted = RETRYABLE_STATUS.has(statusErrorCode) && !canRetryStatus();
+  const wait = exhausted ? Math.max(0, statusRetryAfter - statusClockNow()) : S && S.startup_phase === 'health' ? 1000 : Math.max(250, statusRetryAfter - statusClockNow());
   startupPollTimer = setTimeout(() => { startupPollTimer = null; tick(); }, wait);
 }
 const isBool = v => typeof v === 'boolean';
@@ -1169,7 +1180,7 @@ function invalidate(reason, expired = false) {
 let readingRevision = 0;
 async function refresh(requireNew = false, manual = false, automaticRetry = false) {
   if (manual) { statusRetryCount = 0; statusRetryAfter = 0; statusErrorCode = ''; statusUnknownObservation = false; statusProgress = ''; startupFastPolls = 0; }
-  if (opHidden() || (!requireNew && Date.now() < statusRetryAfter)) return null;
+  if (opHidden() || (!requireNew && statusClockNow() < statusRetryAfter && canRetryStatus())) return null;
   // Coalesce concurrent reads, but preflights and readbacks must begin after
   // the user decision / command receipt, not reuse a sample that predates it.
   if (refreshing) {
@@ -1198,8 +1209,13 @@ async function refresh(requireNew = false, manual = false, automaticRetry = fals
       // A receipt/confirmation is not transferable, even if a later pair happens
       // to return to the original display labels after an observed change (ABA).
       if (rollbackBaseline && !sameRollbackPair(rollbackBaseline, next)) ++rollbackRevision;
+      const nextStage = statusStage('', next.startup_phase || '');
+      if (nextStage > startupStage) { startupStage = nextStage; statusRetryCount = 0; }
+      const stable = next.startup_phase !== 'handoff' && next.startup_phase !== 'preparing' && next.startup_phase !== 'health' &&
+        (next.healthy || (!next.running && !next.updating));
+      if (stable) { startupStage = 0; statusRetryCount = 0; }
       S = next; statusUpdatedAt = Date.now(); statusError = ''; statusErrorCode = ''; statusUnknownObservation = false; statusProgress = ''; clearTimeout(expiryTimer);
-      statusRetryCount = 0; statusRetryAfter = 0;
+      statusRetryAfter = 0;
       if (next.startup_phase === 'health') startupFastPolls++;
       else startupFastPolls = 0;
       expiryTimer = setTimeout(() => { if (S === next) invalidate('设备状态已过期', true); }, STATUS_TTL);
@@ -1210,15 +1226,17 @@ async function refresh(requireNew = false, manual = false, automaticRetry = fals
         // Charge an automatic retry only when its result belongs to the current
         // visible status generation. A pagehide/visibility change may discard
         // an in-flight response; that observation must not consume the budget.
+        const stage = statusStage(failureCode, failureProgress);
+        if (stage > startupStage) { startupStage = stage; statusRetryCount = 0; }
         if (automaticRetry) statusRetryCount = Math.min(STATUS_AUTO_RETRIES, statusRetryCount + 1);
         statusErrorCode = failureCode || 'read_error';
         statusUnknownObservation = failureUnknown;
         statusProgress = failureProgress;
         const retry = canRetryStatus(), delay = retry ? statusRetryDelay(statusErrorCode, statusRetryCount) : 0;
         if (!RETRYABLE_STATUS.has(statusErrorCode)) { statusRetryCount = 0; statusProgress = ''; }
-        statusRetryAfter = delay ? Date.now() + delay : 0;
-        invalidate(e.message + (retry ? '；正在自动重试读取（' + (statusRetryCount + 1) + '/' + STATUS_AUTO_RETRIES + '）。' :
-          RETRYABLE_STATUS.has(statusErrorCode) ? '；自动重试次数已用完，请点“重试读取”再次核对。' : ''));
+        const failedAt = statusClockNow();
+        statusRetryAfter = delay ? failedAt + delay : RETRYABLE_STATUS.has(statusErrorCode) ? failedAt + 30000 : 0;
+        invalidate(e.message);
       }
       return null;
     } finally { refreshing = null; render(); scheduleStartupRead(); }
@@ -1314,10 +1332,10 @@ function render() {
   const phaseText = statusProgress === 'preparing' ? '守护进程已登记，正在准备网关；页面会自动读取状态，不会重复启动。'
     : statusProgress === 'handoff' ? '设备操作正在交接，页面会自动读取状态；不会重复提交命令。'
     : statusProgress === 'stopping' ? '正在核对停止状态；页面会自动读取结果。' : '';
-  const retryNote = canRetryStatus() ? `自动读取 ${statusRetryCount + 1}/${STATUS_AUTO_RETRIES}。`
-    : statusErrorCode && RETRYABLE_STATUS.has(statusErrorCode) ? '自动读取次数已用完，可点“重试读取”继续。' : '';
+  const retryNote = canRetryStatus() ? `自动重试读取（${Math.min(statusRetryCount + 1, STATUS_AUTO_RETRIES)}/${STATUS_AUTO_RETRIES}）。`
+    : statusErrorCode && RETRYABLE_STATUS.has(statusErrorCode) ? '快速重试暂歇；页面可见时每约 30 秒只读复查，切回前台立即复核。' : '';
   const why = !hasBridge() ? bridgeMessage() : phaseText ? phaseText + (retryNote ? ' ' + retryNote : '')
-    : statusError || (S ? '设备状态已过期' : '等待读取设备状态');
+    : (statusError || (S ? '设备状态已过期' : '等待读取设备状态')) + (retryNote ? '；' + retryNote : '');
   $('noKsu').hidden = hasBridge();
   $('snapshotStamp').hidden = !s;
   if (s) $('snapshotStamp').textContent = '本次状态读取：' + snapshotTime();
@@ -1820,24 +1838,30 @@ window.addEventListener('scroll', onScroll, { passive: true });
 function reconnectOnForeground() {
   if (foregroundReadStarted || opActive || opHidden() || !hasBridge()) return;
   foregroundReadStarted = true;
-  const automaticRetry = !!statusErrorCode && canRetryStatus();
-  return reconnect(false, automaticRetry, hasNonretryableUnknown());
+  const foregroundRecheck = RETRYABLE_STATUS.has(statusErrorCode) || hasNonretryableUnknown();
+  const preserveUnknownGuard = hasNonretryableUnknown();
+  return reconnect(false, foregroundRecheck && RETRYABLE_STATUS.has(statusErrorCode), foregroundRecheck, false, preserveUnknownGuard);
 }
-async function reconnect(manual = false, automaticRetry = false, foregroundRecheck = false) {
+async function reconnect(manual = false, automaticRetry = false, foregroundRecheck = false, allowExhausted = false, skipTaskResume = false) {
   if (opActive || opHidden() || !hasBridge()) return;
-  if (!manual && statusErrorCode && !canRetryStatus() && !foregroundRecheck) return;
-  const s = await refresh(false, manual, automaticRetry);
-  if (!foregroundRecheck && !intentActive && ((s && s === freshStatus()) || savedOp())) return resumeOp(manual);
+  if (!manual && statusErrorCode && !canRetryStatus() && !foregroundRecheck && !allowExhausted) return;
+  const s = await refresh(foregroundRecheck, manual, automaticRetry);
+  if (!skipTaskResume && !intentActive && ((s && s === freshStatus()) || savedOp())) return resumeOp(manual);
 }
 $('staleBanner').onclick = () => reconnect(true);
 render();
 if (hasBridge() && !document.hidden) reconnect();
 const tick = () => {
   if (!hasBridge()) { if (S) invalidate(bridgeMessage()); return; }
-  if (opActive || refreshing || resuming || opHidden() || (statusErrorCode && !canRetryStatus())) return;
+  if (opActive || refreshing || resuming || opHidden()) return;
+  const retryable = RETRYABLE_STATUS.has(statusErrorCode);
+  if (statusErrorCode && !retryable) return;
+  if (retryable && statusClockNow() < statusRetryAfter) return;
+  const exhausted = retryable && !canRetryStatus();
   const automaticRetry = !!statusErrorCode && canRetryStatus();
   // If the first sample or V2 check failed, a later successful sample also needs a task-head read.
-  return !intentActive && (taskNotice || savedOp()) ? reconnect(false, automaticRetry) : refresh(false, false, automaticRetry);
+  if (!intentActive && (taskNotice || savedOp())) return reconnect(false, automaticRetry, false, exhausted);
+  return refresh(exhausted, false, automaticRetry);
 };
 let timer = setInterval(tick, 5000);
 document.addEventListener('visibilitychange', () => {

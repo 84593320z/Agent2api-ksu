@@ -390,6 +390,98 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(trace.count('retry-wait'), 1)
         self.assertNotIn('forbidden-wait', trace)
 
+    def test_boot_retries_transient_proc_evidence_once_within_deadline(self):
+        trace, _ = self.shell(r'''
+        _boot_start=1; _boot_deadline=30000; _before_stop=absent; A2A_AUTOSTART=1
+        for reason in proc_changed proc_stat proc_cmd; do
+          n=0; quiescent() {
+            n=$((n+1)); trace "scan $reason $n"
+            if [ "$n" = 1 ]; then _quiet_reason=$reason; return 3; fi
+            _quiet_reason=; return 0
+          }
+          mono_ms() { echo 1000; }
+          sleep() { must test "$1" = 1; trace "wait $reason"; }
+          must start_quiet; must test "$n" = 2
+          must grep -qx "wait $reason" "$D/trace"
+        done
+        # A second incomplete observation remains a refusal; never loop.
+        n=0; quiescent() { n=$((n+1)); _quiet_reason=proc_cmd; return 3; }
+        sleep() { :; }; rc=0; start_quiet || rc=$?
+        must test "$rc:$n:$_quiet_reason" = 3:2:proc_cmd
+        # Once the absolute deadline has elapsed, do not sleep or rescan.
+        n=0; mono_ms() { echo 30000; }; sleep() { trace forbidden-deadline-wait; }
+        quiescent() { n=$((n+1)); _quiet_reason=proc_stat; return 3; }
+        rc=0; start_quiet || rc=$?
+        must test "$rc:$n:$_quiet_reason" = 3:1:proc_stat
+        must_not grep -qx forbidden-deadline-wait "$D/trace"
+        ''')
+        for reason in ('proc_changed', 'proc_stat', 'proc_cmd'):
+            self.assertEqual(trace.count('wait ' + reason), 1)
+        self.assertNotIn('forbidden-deadline-wait', trace)
+
+    def test_boot_proc_reason_with_non_three_result_is_not_retried(self):
+        trace, _ = self.shell(r'''
+        _boot_start=1; _boot_deadline=30000; _before_stop=absent; A2A_AUTOSTART=1
+        for result in 1 2 75; do
+          n=0; quiescent() { n=$((n+1)); _quiet_reason=proc_stat; return "$result"; }
+          sleep() { trace "forbidden-wait-$result"; }
+          rc=0; start_quiet || rc=$?
+          must test "$rc:$n" = "$result:1"
+          must_not grep -qx "forbidden-wait-$result" "$D/trace"
+        done
+        ''')
+        self.assertFalse(any(line.startswith('forbidden-wait-') for line in trace))
+
+    def test_real_quiescent_proc_stat_and_cmdline_recover_after_one_sleep(self):
+        trace, _ = self.shell(r'''
+        _boot_start=1; _before_stop=absent; A2A_AUTOSTART=1
+        proc 411 9 411 411 S worker 1; rm "$P/411/stat"
+        sleep() { must test "$1" = 1; trace restore-stat; proc 411 9 411 411 S worker 1; }
+        must start_quiet; must grep -qx restore-stat "$D/trace"
+        proc 412 10 412 412 S sh 1; rm "$P/412/cmdline"
+        sleep() { must test "$1" = 1; trace restore-cmdline; proc 412 10 412 412 S sh 1; printf '%s\0' sh > "$P/412/cmdline"; }
+        must start_quiet; must grep -qx restore-cmdline "$D/trace"
+        ''')
+        self.assertEqual([line for line in trace if line.startswith('restore-')],
+                         ['restore-stat', 'restore-cmdline'])
+
+    def test_boot_proc_retry_is_vetoed_by_changed_intent_and_never_retries_manual_start(self):
+        self.shell(r'''
+        _boot_start=1; _boot_deadline=30000; _before_stop=absent; A2A_AUTOSTART=1
+        n=0; quiescent() { n=$((n+1)); _quiet_reason=proc_changed; return 3; }
+        mono_ms() { echo 100; }; sleep() { trace slept; }
+        boot_still_requested() { _boot_request_reason=$reason; [ "$reason" = unchanged ]; }
+        for reason in autostart_off stop_requested module_disabled; do
+          n=0; rc=0; start_quiet || rc=$?
+          must test "$rc:$n:$_quiet_reason" = 1:1:"$reason"
+          must_not grep -qx slept "$D/trace"
+        done
+        _boot_start=0; reason=unchanged; n=0; rc=0; start_quiet || rc=$?
+        must test "$rc:$n:$_quiet_reason" = 3:1:proc_changed
+        must_not grep -qx slept "$D/trace"
+        ''')
+
+    def test_cmd_start_uses_boot_retry_gate_before_single_handoff(self):
+        trace, out = self.shell(r'''
+        A2A_BOOT_START=1; A2A_AUTOSTART=1; scans=0; handoffs=0
+        quiescent() {
+          must test "$#" = 0
+          scans=$((scans+1)); trace "quiescent $scans"
+          if [ "$scans" = 1 ]; then _quiet_reason=proc_stat; return 3; fi
+          _quiet_reason=; return 0
+        }
+        start_detached() { handoffs=$((handoffs+1)); trace "handoff $handoffs"; }
+        wait_healthy() { must test "$#" = 6; must test "$5:$6" = handoff:1; return 0; }
+        must cmd_start
+        must test "$scans:$handoffs" = 2:1
+        must grep -qx 'handoff 1' "$D/trace"
+        must_not grep -qx 'handoff 2' "$D/trace"
+        ''')
+        self.assertEqual([line for line in trace if line.startswith('quiescent ')],
+                         ['quiescent 1', 'quiescent 2'])
+        self.assertEqual([line for line in trace if line.startswith('handoff ')], ['handoff 1'])
+        self.assertIn('✅ 已启动', out)
+
     def test_boot_wait_releases_handoff_and_stops_observing_when_settings_change(self):
         trace, out = self.shell(r'''
         SUP_REF='411 9'; _start_wait_lock=1; _before_stop=absent; rc=0

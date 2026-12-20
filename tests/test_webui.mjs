@@ -75,8 +75,8 @@ const running = () => ({ running:true, healthy:true, updating:false, state:'runn
   live_panel_port:'3101', live_lan:false, pending_restart:false, lan_ip:'192.0.2.20', keep_awake:false, autostart:true, captcha:'1', dns:'', http_proxy_set:false, http_proxy:'', mirror:'' });
 const stopped = () => ({ ...running(), running:false, healthy:false, state:'stopped', pid:'', supervisor_pid:'', live_listener_known:false });
 const failed = { errno:1, stderr:'fixture read error', stdout:'' };
-function fixture({ status = running(), bridge = 'async', protocol = 'v2', actualDialogs = false } = {}) {
-  const ui = dom(), {doc} = ui; Object.assign(ui, { status, bridge, protocol, cmds:[], ops:[], messages:[], dialogs:[], answers:[], samples:[], blobs:[], clock:1000000 });
+function fixture({ status = running(), bridge = 'async', protocol = 'v2', actualDialogs = false, splitClock = false } = {}) {
+  const ui = dom(), {doc} = ui; Object.assign(ui, { status, bridge, protocol, cmds:[], ops:[], messages:[], dialogs:[], answers:[], samples:[], blobs:[], clock:1000000, perfClock:1000000 });
   let n = 0, nonce = 0, slot; const timers = new Map(), events = new EventTarget();
   function taskReply(words) {
     if (ui.protocol !== 'v2') return {errno:1, stdout:'用法：uiop start|poll|clear'};
@@ -100,6 +100,7 @@ function fixture({ status = running(), bridge = 'async', protocol = 'v2', actual
   class Clock extends Date { constructor(...args) { super(...(args.length ? args : [ui.clock])); } static now() { return ui.clock; } }
   class LocalURL extends URL { static createObjectURL(blob) { ui.blobs.push(blob); return 'blob:local-test'; } static revokeObjectURL() {} }
   const w = { document:doc, navigator:{}, Date:Clock, URL:LocalURL, Blob, ui,
+    ...(splitClock ? { performance:{now:() => ui.perfClock} } : {}),
     setTimeout:(cb,ms) => { timers.set(++n,{cb,ms}); return n; }, clearTimeout:id => timers.delete(id), setInterval:() => ++n, clearInterval() {},
     crypto:{getRandomValues:bytes => bytes.fill(++nonce)}, requestAnimationFrame:cb => cb(),
     addEventListener:(...a) => events.addEventListener(...a), removeEventListener:(...a) => events.removeEventListener(...a),
@@ -121,6 +122,7 @@ function fixture({ status = running(), bridge = 'async', protocol = 'v2', actual
   ui.answer = async args => { ui.dialogs.push(args); return await ui.answers.shift() ?? {index:0}; };
   if (!actualDialogs) ui.run(`dialog = args => ui.answer(args); dropdown = async () => (await ui.answer({dropdown:true})).value;`);
   ui.advance = ms => { for (const [k,t] of [...timers]) if (t.ms === ms) { timers.delete(k); t.cb(); } };
+  ui.elapse = ms => { ui.clock += ms; ui.perfClock += ms; };
   ui.id = id => { const el = doc.getElementById(id); assert.ok(el,id); return el; };
   ui.row = selector => { const el = doc.querySelector(selector); assert.ok(el,selector); return el; };
   ui.fire = sel => ui.row(sel).onclick(); // deliberately invoke even disabled rows/buttons; CSS isn't authorization
@@ -160,44 +162,199 @@ test('polling recovers a failed initial read or missing task head using reads on
   }
 });
 
-test('boot progress stays read-only, retries a bounded number of times, and manual retry clears backoff', async () => {
-  const pending = {...stopped(),state:'unknown',state_reason:'supervisor_pending',startup_phase:'preparing'};
-  const ui = fixture({status:pending}); await tick();
-  assert.equal(ui.id('heroT').textContent,'网关正在启动');
-  assert.match(ui.id('heroS1').textContent,/不会重复启动/);
+test('late boot readiness stays read-only, exhausts fast retries into 30s reads, then restores trusted UI', async () => {
+  const uncertain = {...stopped(),state:'unknown',state_reason:'fd_list',live_listener_known:false};
+  const ui = fixture({status:uncertain}); await tick(); await tick();
+  const reads = () => ui.cmds.filter(c => c.endsWith(' status-json')).length;
+  const poll = async (delay, reply = uncertain) => {
+    ui.samples.push(reply); ui.clock += delay; ui.advance(delay); await tick(); await tick();
+  };
+  assert.equal(reads(),1); assert.equal(ui.run('statusErrorCode'),'fd_list');
+  for (const delay of [1000,2000,4000,6000,10000]) await poll(delay);
+  assert.equal(reads(),6); assert.equal(ui.run('statusRetryCount'),5);
+  assert.match(ui.id('statusWhy').textContent,/快速重试暂歇/);
   assert.equal(ui.id('btnToggle').disabled,true); await assertClosed(ui);
-  assert.ok(ui.cmds.every(c => c.endsWith(' status-json'))); assert.deepEqual(ui.ops,[]);
-  ui.samples.push(running()); await ui.fire('#staleBanner'); await tick();
+  for (let elapsed = 0; elapsed < 25000; elapsed += 5000) {
+    ui.clock += 5000; await ui.run('tick()'); await tick();
+    assert.equal(reads(),6,'ordinary 5s ticks must not poll before the slow deadline');
+  }
+  ui.clock += 4999; await ui.run('tick()'); await tick();
+  assert.equal(reads(),6,'ordinary tick at 29,999ms must not poll early');
+  ui.samples.push(uncertain); ui.clock += 1; ui.advance(30000); await tick(); await tick();
+  assert.equal(reads(),7,'the exhausted state keeps a 30s read-only cadence');
+  await poll(30000); assert.equal(reads(),8,'slow observation continues without a fast retry burst');
+
+  await poll(30000,running());
+  assert.equal(reads(),9); assert.equal(ui.id('btnToggle').disabled,false);
+  assert.equal(ui.id('localUrl').textContent,'http://127.0.0.1:3100/v1');
+  assert.equal(ui.id('panelUrl').textContent,'http://127.0.0.1:3101/');
+  assert.deepEqual(ui.ops,[]); assert.ok(ui.cmds.every(c => / (status-json|uiop status)$/.test(c)));
+});
+
+test('read retry budgets advance monotonically from transient to handoff to preparing', async () => {
+  const replies = [
+    ...Array(6).fill({...stopped(),state:'unknown',state_reason:'fd_list',live_listener_known:false}),
+    ...Array(6).fill({...stopped(),state:'unknown',state_reason:'lifecycle_busy',startup_phase:'handoff',live_listener_known:false}),
+    ...Array(6).fill({...stopped(),state:'unknown',state_reason:'supervisor_pending',running:true,pid:'',supervisor_pid:'11',startup_phase:'preparing',live_listener_known:false}),
+  ];
+  const initial = replies.shift();
+  const ui = fixture({status:initial}); await tick(); await tick();
+  const reads = () => ui.cmds.filter(c => c.endsWith(' status-json')).length;
+  const poll = async delay => { ui.samples.push(replies.shift()); ui.clock += delay; ui.advance(delay); await tick(); await tick(); };
+  for (const delay of [1000,2000,4000,6000,10000]) await poll(delay);
+  assert.equal(reads(),6);
+  await poll(30000); // first handoff observation is a slow read after ordinary budget exhaustion
+  assert.equal(ui.run('statusErrorCode'),'lifecycle_busy'); assert.equal(ui.run('statusRetryCount'),0);
+  assert.equal(ui.id('heroT').textContent,'设备操作正在交接');
+  assert.match(ui.id('heroS2').textContent,/只读追踪进度，不会重复启动/);
+  assert.equal(ui.id('btnToggle').disabled,true); await assertClosed(ui);
+  for (const delay of [2000,4000,8000,15000,30000]) await poll(delay);
+  assert.equal(reads(),12); assert.equal(ui.run('statusErrorCode'),'lifecycle_busy');
+  await poll(30000); // a new slow read discovers the next ranked stage
+  assert.equal(reads(),13); assert.equal(ui.run('statusErrorCode'),'supervisor_pending');
+  assert.equal(ui.id('heroT').textContent,'网关正在启动');
+  assert.match(ui.id('heroS1').textContent,/守护进程已登记.*不会重复启动/);
+  assert.match(ui.id('heroS2').textContent,/不会重复启动/);
+  assert.equal(ui.id('btnToggle').disabled,true); await assertClosed(ui);
+  assert.equal(ui.run('statusRetryCount'),0);
+  for (const delay of [2000,4000,8000,15000,30000]) await poll(delay);
+  assert.equal(reads(),18); assert.equal(ui.run('statusRetryCount'),5);
+  // Returning to a lower phase cannot mint another stage budget.
+  ui.samples.push({...stopped(),state:'unknown',state_reason:'lifecycle_busy',live_listener_known:false});
+  ui.clock += 30000; ui.advance(30000); await tick(); await tick();
+  assert.equal(reads(),19); assert.equal(ui.run('statusErrorCode'),'lifecycle_busy');
+  assert.equal(ui.run('statusRetryCount'),5,'a lower stage cannot replenish the preparing budget');
+  ui.clock += 10000; ui.advance(10000); await tick();
+  assert.equal(reads(),19,'stage oscillation must not restart a fast retry sequence');
+  assert.deepEqual(ui.ops,[]); assert.ok(ui.cmds.every(c => c.endsWith(' status-json')));
+});
+
+test('bridge loss at slow deadline recovers via ordinary ticks without a 5s retry loop', async () => {
+  const uncertain = {...stopped(),state:'unknown',state_reason:'fd_list',live_listener_known:false};
+  const ui = fixture({status:uncertain}); await tick(); await tick();
+  const reads = () => ui.cmds.filter(c => c.endsWith(' status-json')).length;
+  const poll = async delay => { ui.samples.push(uncertain); ui.clock += delay; ui.advance(delay); await tick(); await tick(); };
+  for (const delay of [1000,2000,4000,6000,10000]) await poll(delay);
+  assert.equal(reads(),6);
+  const spawn = ui.window.ksu.spawn;
+  ui.clock += 30000; delete ui.window.ksu.spawn; ui.advance(30000); await tick();
+  assert.equal(reads(),6,'a slow deadline with no bridge cannot dispatch');
+  for (let i = 0; i < 3; i++) {
+    ui.clock += 5000; await ui.run('tick()'); await tick();
+    assert.equal(reads(),6,'ordinary ticks while bridge is absent do not poll');
+  }
+
+  ui.window.ksu.spawn = spawn; ui.samples.push(uncertain); ui.clock += 5000;
+  await ui.run('tick()'); await tick(); await tick();
+  assert.equal(reads(),7,'bridge return permits one ordinary-tick read');
+  assert.equal(ui.run('statusErrorCode'),'fd_list');
+  for (let i = 0; i < 5; i++) {
+    ui.clock += 5000; await ui.run('tick()'); await tick();
+    assert.equal(reads(),7,'failed recovery stays on the slow cadence, not 5s polling');
+  }
+  ui.samples.push(running()); ui.clock += 5000; ui.advance(30000); await tick(); await tick();
+  assert.equal(reads(),8); assert.equal(ui.id('btnToggle').disabled,false);
+  assert.equal(ui.id('localUrl').textContent,'http://127.0.0.1:3100/v1');
+  assert.equal(ui.id('panelUrl').textContent,'http://127.0.0.1:3101/');
+  assert.deepEqual(ui.ops,[]); assert.ok(ui.cmds.every(c => / (status-json|uiop status)$/.test(c)));
+});
+
+test('manual retry renews bounded current-stage budget; stable health permits another failure budget', async () => {
+  const pending = {...stopped(),running:true,state:'unknown',state_reason:'supervisor_pending',startup_phase:'preparing',supervisor_pid:'11',pid:'',live_listener_known:false};
+  const ui = fixture({status:pending}); await tick(); await tick();
+  const reads = () => ui.cmds.filter(c => c.endsWith(' status-json')).length;
+  const retry = async delay => { ui.samples.push(pending); ui.clock += delay; ui.advance(delay); await tick(); await tick(); };
+  for (const delay of [2000,4000,8000,15000,30000]) await retry(delay);
+  assert.equal(reads(),6); assert.equal(ui.run('statusRetryCount'),5);
+  assert.equal(ui.id('heroT').textContent,'网关正在启动');
+  assert.equal(ui.id('btnToggle').disabled,true); await assertClosed(ui);
+
+  ui.samples.push(pending); await ui.fire('#staleBanner'); await tick();
+  assert.equal(reads(),7,'manual retry reads immediately'); assert.equal(ui.run('statusRetryCount'),0);
+  assert.equal(ui.run('statusErrorCode'),'supervisor_pending');
+  assert.equal(ui.id('btnToggle').disabled,true); await assertClosed(ui);
+  ui.samples.push(pending); ui.clock += 2000; ui.advance(2000); await tick(); await tick();
+  assert.equal(reads(),8,'manual retry reopens the normal first fast backoff');
+  ui.samples.push(running()); ui.clock += 4000; ui.advance(4000); await tick(); await tick();
+  assert.equal(reads(),9); assert.equal(ui.id('btnToggle').disabled,false);
+  assert.equal(ui.id('localUrl').textContent,'http://127.0.0.1:3100/v1');
+  assert.deepEqual(ui.ops,[]);
+
+  ui.samples.push(pending); ui.clock += 5000; await ui.run('tick()'); await tick(); await tick();
+  assert.equal(reads(),10); assert.equal(ui.run('statusErrorCode'),'supervisor_pending');
+  ui.samples.push(running()); ui.clock += 2000; ui.advance(2000); await tick(); await tick();
+  assert.equal(reads(),11,'a second failure after trusted stable health gets a fresh fast budget');
   assert.equal(ui.id('btnToggle').disabled,false); assert.deepEqual(ui.ops,[]);
+});
 
-  const follow = fixture({status:pending}); await tick(); await tick();
-  assert.equal(follow.run('statusErrorCode'),'supervisor_pending'); assert.equal(follow.run('statusRetryCount'),0);
-  const followReads = () => follow.cmds.filter(c => c.endsWith(' status-json')).length;
+test('exhausted boot progress foreground duplicates coalesce into one trusted read', async () => {
+  const pending = {...stopped(),running:true,state:'unknown',state_reason:'supervisor_pending',startup_phase:'preparing',supervisor_pid:'11',pid:'',live_listener_known:false};
+  const ui = fixture({status:pending}); await tick(); await tick();
+  const reads = () => ui.cmds.filter(c => c.endsWith(' status-json')).length;
   for (const delay of [2000,4000,8000,15000,30000]) {
-    follow.clock += delay; await follow.run('tick()'); await tick();
+    ui.samples.push(pending); ui.clock += delay; ui.advance(delay); await tick(); await tick();
   }
-  assert.equal(followReads(),6); assert.equal(follow.id('heroT').textContent,'网关正在启动');
-  assert.match(follow.id('statusWhy').textContent,/自动读取次数已用完/); assert.deepEqual(follow.ops,[]);
-  follow.clock += 60000; await follow.run('tick()'); assert.equal(followReads(),6);
+  assert.equal(reads(),6); assert.equal(ui.run('statusRetryCount'),5);
+  assert.equal(ui.id('heroT').textContent,'网关正在启动');
+  assert.equal(ui.id('btnToggle').disabled,true); await assertClosed(ui);
 
-  const uncertain = {...stopped(),state:'unknown',state_reason:'fd_list'};
-  const retry = fixture({status:uncertain}); await tick(); await tick();
-  assert.equal(retry.run('statusErrorCode'),'fd_list'); assert.equal(retry.run('statusRetryCount'),0);
-  const reads = () => retry.cmds.filter(c => c.endsWith(' status-json')).length;
-  for (const delay of [1000,2000,4000,6000,10000]) {
-    retry.clock += delay; retry.advance(delay); await tick(); await tick();
+  ui.samples.push(running());
+  ui.doc.hidden = true; ui.handlers.get('visibilitychange')();
+  ui.window.dispatchEvent(new Event('pagehide'));
+  ui.doc.hidden = false; ui.window.dispatchEvent(new Event('pageshow'));
+  ui.handlers.get('visibilitychange')(); await tick(); await tick();
+  assert.equal(reads(),7,'visibility/pageshow duplicates produce one immediate read');
+  assert.equal(ui.id('btnToggle').disabled,false);
+  assert.equal(ui.id('localUrl').textContent,'http://127.0.0.1:3100/v1');
+  assert.equal(ui.id('panelUrl').textContent,'http://127.0.0.1:3101/');
+  assert.deepEqual(ui.ops,[]); assert.ok(ui.cmds.every(c => / (status-json|uiop status)$/.test(c)));
+});
+
+test('monotonic slow deadline survives wall-clock rollback and fast-forward at t=60s', async () => {
+  const pending = {...stopped(),running:true,state:'unknown',state_reason:'supervisor_pending',startup_phase:'preparing',supervisor_pid:'11',pid:'',live_listener_known:false};
+  for (const skew of [-600000,600000]) {
+    const ui = fixture({status:pending,splitClock:true}); await tick(); await tick();
+    const reads = () => ui.cmds.filter(c => c.endsWith(' status-json')).length;
+    for (const delay of [2000,4000,8000,15000,30000]) {
+      ui.samples.push(pending); ui.elapse(delay); ui.advance(delay); await tick(); await tick();
+    }
+    assert.equal(ui.perfClock,1059000); // five retries end at t=59s, then verify t=60s below
+    assert.equal(reads(),6); assert.equal(ui.run('statusRetryCount'),5);
+    assert.equal(ui.id('btnToggle').disabled,true); await assertClosed(ui);
+
+    ui.samples.push(running()); ui.perfClock += 1000; ui.clock += 1000 + skew;
+    await ui.run('tick()'); await tick();
+    assert.equal(reads(),6,`ordinary tick at monotonic t=60s must not be pulled by wall-clock skew ${skew}`);
+    for (let i = 0; i < 5; i++) {
+      ui.elapse(5000); await ui.run('tick()'); await tick();
+      assert.equal(reads(),6,`no 5s poll before monotonic 30s deadline (${skew})`);
+    }
+    ui.elapse(3999); await ui.run('tick()'); await tick();
+    assert.equal(reads(),6,`29,999ms remains early after skew ${skew}`);
+    ui.elapse(1); ui.advance(30000); await tick(); await tick();
+    assert.equal(reads(),7,`slow read fires at its monotonic deadline despite wall-clock skew ${skew}`);
+    assert.equal(ui.id('btnToggle').disabled,false);
+    assert.equal(ui.id('localUrl').textContent,'http://127.0.0.1:3100/v1');
+    assert.equal(ui.id('panelUrl').textContent,'http://127.0.0.1:3101/');
+    assert.deepEqual(ui.ops,[]); assert.ok(ui.cmds.every(c => / (status-json|uiop status)$/.test(c)));
   }
-  assert.equal(reads(),6); assert.equal(retry.run('statusRetryCount'),5);
-  assert.match(retry.id('statusWhy').textContent,/自动重试次数已用完/);
-  retry.clock += 60000; retry.advance(10000); await tick(); assert.equal(reads(),6);
-  retry.window.dispatchEvent(new Event('pagehide')); retry.window.dispatchEvent(new Event('pageshow')); await tick();
-  assert.equal(reads(),6);
-  retry.doc.hidden = true; retry.handlers.get('visibilitychange')();
-  retry.doc.hidden = false; retry.handlers.get('visibilitychange')(); await tick();
-  assert.equal(reads(),6);
-  retry.status = stopped(); await retry.fire('#staleBanner'); await tick();
-  assert.equal(reads(),7); assert.equal(retry.id('btnToggle').textContent,'启动');
-  assert.deepEqual(retry.ops,[]); assert.ok(retry.cmds.every(c => / (status-json|uiop status)$/.test(c)));
+});
+
+test('initial fd_list fast retries keep progressing through wall-clock rollback', async () => {
+  const uncertain = {...stopped(),state:'unknown',state_reason:'fd_list',live_listener_known:false};
+  const ui = fixture({status:uncertain,splitClock:true}); await tick(); await tick();
+  const reads = () => ui.cmds.filter(c => c.endsWith(' status-json')).length;
+  assert.equal(reads(),1); assert.equal(ui.id('btnToggle').disabled,true); await assertClosed(ui);
+  ui.perfClock += 500; ui.clock -= 600000;
+  await ui.run('tick()'); await tick();
+  assert.equal(reads(),1,'a backward wall-clock shift cannot cause an early retry');
+  ui.samples.push(uncertain); ui.perfClock += 500; ui.clock += 500; ui.advance(1000); await tick(); await tick();
+  assert.equal(reads(),2,'the initial 1s fast retry still arrives on monotonic time');
+  ui.samples.push(running()); ui.elapse(2000); ui.advance(2000); await tick(); await tick();
+  assert.equal(reads(),3); assert.equal(ui.id('btnToggle').disabled,false);
+  assert.equal(ui.id('localUrl').textContent,'http://127.0.0.1:3100/v1');
+  assert.equal(ui.id('panelUrl').textContent,'http://127.0.0.1:3101/');
+  assert.deepEqual(ui.ops,[]); assert.ok(ui.cmds.every(c => / (status-json|uiop status)$/.test(c)));
 });
 
 test('verified gateway health probation is labeled as startup and read automatically', async () => {

@@ -798,8 +798,8 @@ quiescent() {  # $1 admitted supervisor; $2 saved SID; $3 unadmitted self to exc
   _quiet_reason=
 }
 
-# The service may retry an incomplete FD observation ONCE per admission gate,
-# not the command, a partial scan, or a positive database/old-session hit.
+# The service may retry an incomplete process/FD observation ONCE per admission
+# gate, not the command, a partial scan, or a positive database/old-session hit.
 # _boot_start is local to cmd_start and the supervisor's initial admission.
 boot_still_requested() {
   local _boot_rc=0
@@ -828,7 +828,8 @@ start_quiet() {
   if quiescent "$@"; then return 0; else _result=$?; fi
   case "$_result:$_quiet_reason" in
     3:fd_changed) ;;  # Also supported on manual start, as before.
-    3:fd_list|3:fd_target) [ "${_boot_start:-0}" = 1 ] || return "$_result" ;;
+    3:fd_list|3:fd_target|3:proc_changed|3:proc_stat|3:proc_cmd)
+      [ "${_boot_start:-0}" = 1 ] || return "$_result" ;;
     *) return "$_result" ;;
   esac
   if [ "${_boot_start:-0}" = 1 ]; then
