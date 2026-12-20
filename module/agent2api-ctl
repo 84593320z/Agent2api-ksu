@@ -61,6 +61,7 @@ SUPF=$RUND/supervisor.pid
 TICKF=$RUND/ticker.pid
 STOPF=$RUND/stop
 STATEF=$RUND/state
+STARTF=$RUND/startup
 MODEF=$RUND/mode
 PENDF=$RUND/pending-core
 PENDDB=$RUND/pending-db
@@ -78,7 +79,7 @@ WAKE=agent2api
 
 # 由模块托管、不允许用户覆盖的键
 DENY_KEYS=" AGENT2API_PROXY_HOME AGENT2API_UI_DIR AGENT2API_SELF_UPDATE AGENT2API_SYSTEMD_UPDATE AGENT2API_DEPLOY WORKBUDDY_PROXY_HOME "
-INTERNAL_KEYS=" A2A_IN_BB A2A_BB A2A_AUTO_SUP A2A_AUTO_TICK A2A_LD A2A_LIB A2A_BIN A2A_ROOT A2A_ETC_SRC A2A_HOME A2A_TMP A2A_MODEF A2A_PARENT_NS A2A_TZ_POSIX "
+INTERNAL_KEYS=" A2A_IN_BB A2A_BB A2A_AUTO_SUP A2A_AUTO_TICK A2A_BOOT_START A2A_BOOT_DEADLINE A2A_LD A2A_LIB A2A_BIN A2A_ROOT A2A_ETC_SRC A2A_HOME A2A_TMP A2A_MODEF A2A_PARENT_NS A2A_TZ_POSIX "
 
 # ── 小工具 ───────────────────────────────────────────────────────────────────
 # 逐级建目录。不用 mkdir -p：busybox 的 -p 会从 "/" 开始逐级 mkdir，而部分设备上
@@ -101,6 +102,17 @@ mono_ms() {
   LC_ALL=C awk 'NR==1 && $1 ~ /^[0-9]+\.[0-9]+$/ {printf "%.0f\n", $1 * 1000; ok=1} END {exit !ok}' /proc/uptime 2>/dev/null
 }
 ms_seconds() { printf '%d.%03d\n' "$(($1 / 1000))" "$(($1 % 1000))"; }
+# Display only. Clocks belong to the current command / supervisor, never to a
+# persisted observation. Lost timestamps or log writes must not change an rc.
+startup_stage() {
+  local _at _line
+  case ${_stage_start:-} in ''|*[!0-9]*) return 0 ;; esac
+  case ${_stage_last:-} in ''|*[!0-9]*) return 0 ;; esac
+  _at=$(mono_ms) && [ "$_at" -ge "$_stage_last" ] || return 0
+  _line="启动计时：$1 $((_at - _stage_last))ms（累计 $((_at - _stage_start))ms）"
+  _stage_last=$_at
+  if [ "${2:-}" = boot ]; then echo "$_line" || :; else sup_log "$_line" || :; fi
+}
 remaining_ms() {
   local _rem_now
   _rem_now=$(mono_ms) || return 1
@@ -786,13 +798,47 @@ quiescent() {  # $1 admitted supervisor; $2 saved SID; $3 unadmitted self to exc
   _quiet_reason=
 }
 
-# A new number during the final recheck requires a new complete observation,
-# not an exemption. Retry only this transition, once,
-# within the original startup locks. Never repeat start or retry a DB hit.
+# The service may retry an incomplete FD observation ONCE per admission gate,
+# not the command, a partial scan, or a positive database/old-session hit.
+# _boot_start is local to cmd_start and the supervisor's initial admission.
+boot_still_requested() {
+  local _boot_rc=0
+  _boot_request_reason=
+  if db_exists "$MODDIR/disable" || db_exists "$MODDIR/remove"; then _boot_request_reason=module_disabled; return 1; fi
+  start_stop_unchanged "${_before_stop:-absent}" || { _boot_request_reason=stop_requested; return 1; }
+  # Match env_write's bounded lock wait. A transient settings save during boot
+  # must not be mistaken for autostart=0 and abort the one-shot service start.
+  lock_take config 10 || { _boot_request_reason=config_busy; return 2; }
+  ( load_env && [ "${A2A_AUTOSTART:-0}" = 1 ] ) || _boot_rc=$?
+  lock_drop config || { _boot_request_reason=config_busy; return 1; }
+  if [ "$_boot_rc" != 0 ]; then _boot_request_reason=autostart_off; return 1; fi
+  if db_exists "$MODDIR/disable" || db_exists "$MODDIR/remove"; then _boot_request_reason=module_disabled; return 1; fi
+  start_stop_unchanged "${_before_stop:-absent}" || { _boot_request_reason=stop_requested; return 1; }
+}
+boot_retry_in_window() {
+  local _boot_now
+  case ${_boot_deadline:-} in '' ) return 0 ;; *[!0-9]*) return 1 ;; esac
+  _boot_now=$(mono_ms) || return 1
+  case $_boot_now in ''|*[!0-9]*) return 1 ;; esac
+  [ "$_boot_now" -lt "$_boot_deadline" ]
+}
+
 start_quiet() {
   local _result
   if quiescent "$@"; then return 0; else _result=$?; fi
-  [ "$_result:$_quiet_reason" = 3:fd_changed ] || return "$_result"
+  case "$_result:$_quiet_reason" in
+    3:fd_changed) ;;  # Also supported on manual start, as before.
+    3:fd_list|3:fd_target) [ "${_boot_start:-0}" = 1 ] || return "$_result" ;;
+    *) return "$_result" ;;
+  esac
+  if [ "${_boot_start:-0}" = 1 ]; then
+    boot_retry_in_window || return "$_result"
+    boot_still_requested || { _quiet_reason=${_boot_request_reason:-boot_request_changed}; return 1; }
+    echo "开机检查暂时无法完成（$_quiet_reason），1 秒后重新核验一次。" >&2
+    sleep 1 || return "$_result"
+    boot_still_requested || { _quiet_reason=${_boot_request_reason:-boot_request_changed}; return 1; }
+    boot_retry_in_window || return "$_result"
+  fi
   quiescent "$@"
 }
 
@@ -946,10 +992,10 @@ bin_version() {
     [ -n "$_v" ] || _v=$(printf '%s\n' $_ua $_et | head -n 1)
   fi
   if [ -z "$_v" ]; then
-    if [ "${2:-}" = verify ]; then echo unknown; else echo "${_hint:-unknown}"; fi
+    case ${2:-} in verify|readonly) echo unknown ;; *) echo "${_hint:-unknown}" ;; esac
     return
   fi
-  if [ -n "$_sig" ] && [ ! -L "$_cf" ] && [ ! -d "$_cf" ]; then
+  if [ "${2:-}" != readonly ] && [ -n "$_sig" ] && [ ! -L "$_cf" ] && [ ! -d "$_cf" ]; then
     atomic_record "$_cf" "$_sig
 $_v" 2>/dev/null || :
   fi
@@ -2203,17 +2249,19 @@ sup_nap() {  # No PID-only signal to an old sleep; traps run at least once a sec
 }
 
 admit_supervisor() {
-  local _lock_pid _lock_start _lock_ppid _lock_pg _lock_sid _lock_comm _rc=1
+  local _lock_pid _lock_start _lock_ppid _lock_pg _lock_sid _lock_comm _rc=1 _start_at
   # Parent start holds lifecycle, NOT core, until the admission acknowledgement.
   # Direct/late _supervise also goes through core, and never clears a stop intent.
   _quiet_reason=core_lock
   lock_take core 120 || return 1
   if supervisor_start_quiet '' '' "$$" && lock_read_stat self &&
      [ "$_lock_pid:$_lock_pg:$_lock_sid" = "$$:$$:$$" ] && [ "$_lock_start" != dead ] && SUP_BOOT=$(boot_id) &&
+     { [ "${_boot_start:-0}" != 1 ] || boot_still_requested; } &&
      ! db_exists "$STOPF"; then
     reap_stale_wake "$SUP_BOOT"
     SUP_REF="$$ $_lock_start"
     atomic_record "$SUPF" "$SUP_REF $SUP_BOOT" && atomic_record "$STATEF" starting &&
+      { _start_at=$(mono_ms) && atomic_record "$STARTF" "$SUP_REF $SUP_BOOT $_start_at" || :; } &&
       rm -f "$RUND/draining.sid" && _rc=0
   fi
   lock_drop core; return "$_rc"
@@ -2352,9 +2400,53 @@ supervisor_backoff() {
   sup_log "网关异常退出 rc=$rc（运行 ${dur}s），连续第 $fails 次，${d}s 后重启"
 }
 
+# Called under core. This test may only skip work, never authorize a write.
+# Validate the tree once in the ordinary no-switch case. Unknown versions,
+# migrations, repairs and upgrades must take the full offline path instead.
+current_core_suffices() {
+  local _active_v _bundled_v _cmp
+  ! db_exists "$CORED/current" && core_dir_valid "$ACTIVE" &&
+    _active_v=$(bin_version "$ACTIVE/agent2api-server" readonly) &&
+    _bundled_v=$(bin_version "$BUNDLED/agent2api-server" readonly) || return 1
+  release_tag_valid "v$_active_v" && release_tag_valid "v$_bundled_v" || return 1
+  _cmp=$(vcmp "$_active_v" "$_bundled_v") || return 1
+  [ "$_cmp" = 0 ] || [ "$_cmp" = 1 ]
+}
+
+# One uninterrupted core lock through launch. On the fast path no migration,
+# switch or restore is attempted, so the first DB gate is the one immediately
+# before backup. The independent post-copy gate still precedes PID publication.
+prepare_launch_core() {
+  if pending_transaction_present; then
+    _initial_sync=0
+    supervisor_start_quiet "$$" && finish_pending_transaction && ! pending_transaction_present || return 1
+  elif [ "$_initial_sync" = 1 ]; then
+    if current_core_suffices; then
+      _initial_sync=0
+      return 0
+    fi
+    supervisor_start_quiet "$$" && ! pending_transaction_present || return 1
+    _initial_sync=0
+    sync_core || sup_log '❌ 初始内核同步失败'
+    ! pending_transaction_present || return 1
+  fi
+  if ! core_dir_valid "$ACTIVE"; then
+    sup_log '❌ 活动内核完整性校验失败；尝试恢复后再启动'
+    supervisor_start_quiet "$$" && ! pending_transaction_present &&
+      core_active_recover && core_dir_valid "$ACTIVE" || return 1
+  fi
+  return 0
+}
+
 supervisor_loop() {
   lifecycle_rundir || return 1
   local _unverified_digest='' _new_guard=''
+local _initial_sync=1 _boot_start=${A2A_BOOT_START:-0} _before_stop=absent _stage_start= _stage_last _launch_version _boot_deadline=${A2A_BOOT_DEADLINE:-}
+  unset A2A_BOOT_START A2A_BOOT_DEADLINE
+  _stage_start=$(mono_ms) || _stage_start=; _stage_last=$_stage_start
+  if [ "$_boot_start" = 1 ]; then
+    case $_boot_deadline in ''|*[!0-9]*) case $_stage_start in ''|*[!0-9]*) _boot_deadline=0 ;; *) _boot_deadline=$((_stage_start + 30000)) ;; esac ;; esac
+  else _boot_deadline=; fi
   fails=0; KICK=0; GW=; _gw_id=; _last_ready_digest=
   admit_supervisor || { sup_log "❌ 无法确认旧实例已经停止或登记新会话；未启动（${_quiet_reason:-registration}）"; return 1; }
   mkdirs || return 1
@@ -2363,17 +2455,21 @@ supervisor_loop() {
   escape_cgroup
   load_env
   sup_log "守护进程启动（PID $$）"
-  if supervisor_offline_take 120; then
-    if pending_transaction_present; then sup_log '检测到待处理事务；跳过初始内核同步'
-    else sync_core || sup_log '❌ 初始内核同步失败'; fi
-    lock_drop core
-  else sup_log '跳过初始内核同步'; fi
+  startup_stage 守护登记
   start_ticker || sup_log '⚠️ 缺少 setsid，无法启动定时器'
   while [ ! -f "$STOPF" ]; do
     # One admission/commit boundary: consume even marker-only or DONE cleanup
     # before considering fallback, backup or publishing another PID. The DB
     # consumer verifies both images and budgets the restore peak under this lock.
-    if ! supervisor_offline_take 120; then sup_nap 30; continue; fi
+    if ! lock_take core 120; then sup_log '无法获取内核锁（core_lock）'; sup_nap 30; continue; fi
+    if db_exists "$STOPF"; then lock_drop core; break; fi
+    if [ "$(owned_ref "$SUPF")" != "$SUP_REF" ]; then
+      lock_drop core; sup_log '无法核实守护登记；暂停启动'; sup_nap 30; continue
+    fi
+    if ! supervisor_start_quiet "$$"; then
+      sup_log "主循环停写检查未通过（${_quiet_reason:-records}）；保留数据库与内核"
+      lock_drop core; sup_nap 30; continue
+    fi
     # A settings change plus restart may have won core while we were waiting.
     load_env
     if [ "$A2A_KEEP_AWAKE" = 1 ]; then
@@ -2381,29 +2477,28 @@ supervisor_loop() {
     elif [ "$_held_wake" = 1 ]; then
       supervisor_release_wake
     fi
-    if pending_transaction_present; then
-      if ! finish_pending_transaction || pending_transaction_present; then
-        lock_drop core; sup_nap 30; continue
-      fi
-    fi
-    if ! core_dir_valid "$ACTIVE"; then
-      sup_log '❌ 活动内核完整性校验失败；尝试恢复后再启动'
-      core_active_recover && core_dir_valid "$ACTIVE" || { lock_drop core; sup_nap 30; continue; }
+    _quiet_reason=
+    if ! prepare_launch_core; then
+      sup_log "启动准备未通过（${_quiet_reason:-core_or_transaction}），保留现场"
+      lock_drop core; sup_nap 30; continue
     fi
     _cs=$(db_hash "$ACTIVE/agent2api-server")
+    startup_stage 内核与事务检查
     _quiet_reason=
-    if [ -z "$_cs" ] || ! supervisor_start_quiet "$$" || ! backup_db_for "$_cs"; then
+    if [ -z "$_cs" ] || ! supervisor_start_quiet "$$" || pending_transaction_present || ! backup_db_for "$_cs"; then
       sup_log "启动前备份检查未通过（${_quiet_reason:-backup}）"
       update_desc '⚠️ 未能确认停写并校验数据库备份 · 网关保持停止'; lock_drop core; sup_nap 30; continue
     fi
+    startup_stage 停写复核与备份
     # Cheap display hint only; never read this to authorize recovery. A .next
     # may belong to ACTIVE while the prior DBB is deliberately still present.
     atomic_record "$RUND/backup-hint" "$(db_text "$ACTIVE/.core-sha256") $_cs" || :
     write_etc
     trim_logs || sup_log "⚠️ 截断日志失败；请检查日志目录和可用空间"
     t0=$(now)
-    sup_log "启动网关：内核 v$(core_version)，监听 ${AGENT2API_HOST}:${AGENT2API_PROXY_PORT}"
-    logmarker="──── [$(ts)] 启动 Agent2API v$(core_version) ────"
+    _launch_version=$(core_version)
+    sup_log "启动网关：内核 v$_launch_version，监听 ${AGENT2API_HOST}:${AGENT2API_PROXY_PORT}"
+    logmarker="──── [$(ts)] 启动 Agent2API v$_launch_version ────"
     logcheckpoint=$(log_begin_launch "$logmarker") || { logcheckpoint=; sup_log "⚠️ 无法记录本轮日志边界；不从旧日志推断退出原因"; }
     # Long hashing/copying need not imply continued absence. Do not overwrite
     # the last evidence of an old PID (or release the registered child) on doubt.
@@ -2430,6 +2525,7 @@ supervisor_loop() {
     pid_identity_live "$GW" "$_gw_id" && echo "$A2A_OOM_ADJ" > "/proc/$GW/oom_score_adj" 2>/dev/null
     echo running > "$STATEF"
     lock_drop core
+    startup_stage 网关复核与登记
     # 停止请求若落在循环顶检查与 GW=$! 之间，on_term 还没有网关 PID 可发，只留下 STOPF；此处补发 TERM，免得网关一直跑到 cmd_stop 超时强杀。
     [ ! -f "$STOPF" ] || signal_ref TERM "$GW $_gw_id" || :
     _ready_rc=0; wait_candidate_health "$GW" 120 "$_gw_id" || _ready_rc=$?
@@ -2447,6 +2543,10 @@ supervisor_loop() {
           _last_ready_digest=$_cs
           if ready_generation "$GW $_gw_id" && { mark_core_healthy "$_cs" || launch_unverified "$_cs"; } &&
              ready_generation "$GW $_gw_id" && atomic_record "$READYF" "$GW $_gw_id $SUP_BOOT"; then
+            rm -f "$STARTF" || :
+            startup_stage 健康就绪
+            _stage_start=
+            _boot_start=0; _boot_deadline=
             [ "$_unverified_digest" != "$_cs" ] || _unverified_digest=''
             snapshot_good "$_cs" "$GW $_gw_id" || sup_log '⚠️ 未提交本次启动的健康快照'
             update_desc "$(desc_running)"
@@ -2637,14 +2737,18 @@ print_live_address() {
 start_detached() {
   local _session_bb _session_cmd
   select_session_launcher || { echo '无法启动守护进程：缺少可用的 setsid' >&2; return 1; }
+  if [ "${_boot_start:-0}" = 1 ]; then
+    local A2A_BOOT_START=1 A2A_BOOT_DEADLINE=${_boot_deadline:-}
+    export A2A_BOOT_START A2A_BOOT_DEADLINE
+  fi
   dispatch_session _supervise
 }
 
 # 0 = same admitted supervisor and a new, HTTP-ready gateway; 1 = stopped/lost;
 # 75 = deadline/observation expired while the accepted supervisor is still live.
 # No caller may translate 75 into success or undo an in-flight config change.
-wait_healthy() {  # seconds, old GW ref, expected SUP ref (empty on fresh start), optional version
-  local _end _left _g _s _expected=${3:-} _old=$2 _version=${4:-}
+wait_healthy() {  # seconds, old GW ref, expected SUP ref (empty on fresh start), version, handoff, boot-start flag
+  local _end _left _g _s _expected=${3:-} _old=$2 _version=${4:-} _boot_wait=${6:-0} _boot_check=0
   _end=$(mono_ms) && _end=$((_end + $1 * 1000)) || _end=0
   while [ ! -e "$STOPF" ]; do
     _s=$(owned_ref "$SUPF") || _s=
@@ -2655,12 +2759,25 @@ wait_healthy() {  # seconds, old GW ref, expected SUP ref (empty on fresh start)
     if [ -n "$_s" ] && [ "${5:-}" = handoff ] && [ "$_start_wait_lock" = 1 ]; then
       lock_drop lifecycle; _start_wait_lock=0
     fi
+    if [ "$_boot_wait" = 1 ]; then
+      boot_still_requested || _boot_check=$?
+      if [ "$_boot_check" -ne 0 ] && [ "${_boot_request_reason:-}" != config_busy ]; then
+        if [ "${_boot_request_reason:-}" = autostart_off ]; then
+          echo '开机自启已关闭（仅影响后续开机）；本次已登记的守护进程仍会继续启动。' >&2
+        else
+          echo '模块状态或停止意图已变化；取消父级就绪观察，守护进程按模块生命周期规则处理。' >&2
+        fi
+        break
+      fi
+      _boot_check=0
+    fi
     _left=$(remaining_ms "$_end") || break; [ "$_left" -gt 0 ] || break
     _g=$(owned_ref "$PIDF") || _g=
     if [ -n "$_s" ] && [ -n "$_g" ] && [ "$_g" != "$_old" ] && gateway_in_session "$_g" "$_s" && ! pending_transaction_present &&
        { [ -z "$_version" ] || [ "$(core_version)" = "$_version" ]; } && public_health 3 "$_end" "$_g" &&
        [ "$(owned_ref "$PIDF")" = "$_g" ] && [ "$(owned_ref "$SUPF")" = "$_s" ] &&
-       [ ! -e "$STOPF" ] && ! pending_transaction_present; then return 0; fi
+       [ ! -e "$STOPF" ] && ! pending_transaction_present &&
+       { [ "$_boot_wait" != 1 ] || boot_still_requested; }; then return 0; fi
     _left=$(remaining_ms "$_end") || break; [ "$_left" -gt 0 ] || break
     [ "$_left" -le 1000 ] || _left=1000
     sleep "$(ms_seconds "$_left")"
@@ -2688,11 +2805,19 @@ start_stop_unchanged() {
 
 cmd_start() {
   local _super _rc=0 _before_stop _start_wait_lock=1
+  local _boot_start=${A2A_BOOT_START:-0} _stage_start= _stage_last _boot_deadline=
+  unset A2A_BOOT_START A2A_BOOT_DEADLINE
+  if [ "$_boot_start" = 1 ]; then
+    _stage_start=$(mono_ms) || _stage_start=
+    case $_stage_start in ''|*[!0-9]*) _boot_deadline=0 ;; *) _boot_deadline=$((_stage_start + 30000)) ;; esac
+  fi
+  _stage_last=$_stage_start
   lifecycle_rundir || die "无法创建运行目录"
   load_env
   lifecycle_core_take || die "已有启动 / 停止操作正在进行"
   _before_stop=$(stop_stamp) || { lifecycle_core_drop; echo '无法核实停止标记；未启动。' >&2; return 1; }
-  observe_lifecycle existing || { lifecycle_core_drop; return 1; }
+  observe_lifecycle existing || { lifecycle_core_drop; startup_stage 启动前检查未通过 boot; return 1; }
+  startup_stage 启动前检查 boot
   if [ -n "$_super" ]; then
     lifecycle_core_drop
     wait_healthy 3 '' "$_super" || return $?
@@ -2701,9 +2826,13 @@ cmd_start() {
   # A stop during the scan must veto even initialization. Check once more
   # after preflight; never unlink a stop file if there was none on entry.
   start_stop_unchanged "$_before_stop" && mkdirs && preflight &&
+    { [ "$_boot_start" != 1 ] || boot_still_requested; } &&
     start_stop_unchanged "$_before_stop" || { lifecycle_core_drop; return 1; }
   if [ "$_before_stop" != absent ]; then
     rm -f "$STOPF" || { lifecycle_core_drop; return 1; }
+    # This was an old, explicitly observed stop record that start is now
+    # consuming. Track only stop intents created after this point.
+    _before_stop=absent
   fi
   rm -f "$FORCEL" && ! db_exists "$STOPF" || { lifecycle_core_drop; return 1; }
   # _supervise has its own admission check under core. Do NOT hold core while
@@ -2711,8 +2840,9 @@ cmd_start() {
   lock_drop core
   start_detached || { lock_drop lifecycle; return 1; }
   echo "正在启动…"
-  wait_healthy 150 '' '' '' handoff || _rc=$?
+  wait_healthy 150 '' '' '' handoff "$_boot_start" || _rc=$?
   [ "$_start_wait_lock" = 0 ] || lock_drop lifecycle
+  startup_stage "等待就绪结束（返回 $_rc）" boot
   [ "$_rc" = 0 ] || return "$_rc"
   update_desc "$(desc_running)"; echo "✅ 已启动"; addr_line; return 0
 }
@@ -2787,7 +2917,7 @@ cmd_stop() {
     done
     if [ "$_ok" = 1 ]; then
       reap_stale_wake "$_boot"
-      echo stopped > "$STATEF" && rm -f "$LIVEF" "$LIVEF.legacy-boot" "$READYF" "$PIDF" "$TICKF" "$SUPF" && rm -f "$RUND/draining.sid" || _ok=0
+      echo stopped > "$STATEF" && rm -f "$LIVEF" "$LIVEF.legacy-boot" "$READYF" "$STARTF" "$PIDF" "$TICKF" "$SUPF" && rm -f "$RUND/draining.sid" || _ok=0
     fi
     lock_drop core
   fi
@@ -2850,6 +2980,30 @@ status_conflict() {
   if [ "$_state" = unknown ]; then _sref=; _gref=; _s=; _g=; fi
 }
 
+# Display-only progress for a verified, recent generation. A lock, PID, or
+# missing readiness record on its own never proves the gateway is starting.
+startup_phase() {
+  local _now _start_pid _start_start _start_boot _start_ms _extra _start_ref _rec_pid _rec_start _rec_boot
+  [ -n "$_sref" ] && ! db_exists "$STOPF" && ! db_exists "$RUND/draining.sid" &&
+    ! pending_transaction_present && read_pid_record "$SUPF" && [ -n "$_rec_boot" ] &&
+    [ "$(owned_ref "$SUPF")" = "$_sref" ] && db_file "$STATEF" && db_file "$STARTF" || return 1
+  { IFS=' ' read -r _start_pid _start_start _start_boot _start_ms && ! IFS= read -r _extra && [ -z "${_extra:-}" ]; } < "$STARTF" || return 1
+  case $_start_pid in ''|*[!0-9]*) return 1 ;; esac
+  case $_start_start in ''|*[!0-9]*) return 1 ;; esac
+  _start_ref="$_start_pid $_start_start"
+  [ "$_start_ref" = "$_sref" ] && [ "$_start_boot" = "$_rec_boot" ] || return 1
+  case $_start_ms in ''|*[!0-9]*) return 1 ;; esac
+  _now=$(mono_ms) && [ "$_now" -ge "$_start_ms" ] && [ "$_now" -le $((_start_ms + 120000)) ] || return 1
+  case "$_state:$_state_reason" in
+    unknown:supervisor_pending)
+      [ -z "$_gref" ] && [ "$(db_text "$STATEF")" = starting ] &&
+        record_quiet "$PIDF" "$_rec_boot" && echo preparing ;;
+    running:)
+      [ "$_health_state" = unknown ] && ! db_exists "$READYF" && status_same_launch && echo health ;;
+    *) return 1 ;;
+  esac
+}
+
 # Missing supervisor is not 'stopped'. A dirty orphan is UNKNOWN in JSON,
 # which the UI fails closed on. Capture generations, not bare numbers.
 status_observe() {
@@ -2864,6 +3018,9 @@ status_observe() {
       *) _state_reason=supervisor_pending ;;
     esac
   elif [ -n "$_g" ] || [ ! -d "$RUND" ]; then _state_reason=records
+  # Don't start a full offline scan (or race admission for core) while a
+  # lifecycle request is handing off. A stop/update can hold this too.
+  elif lock_busy lifecycle; then _state_reason=lifecycle_busy
   elif lock_take core 0; then
     if quiescent; then _state=stopped; else _state_reason=${_quiet_reason:-records}; fi
     lock_drop core
@@ -2985,9 +3142,13 @@ status_plugins() {
 
 cmd_status_json() {
   local _status_end _status_version=unknown _plugins=null _h=false _up=0 _stamp= _ip= _total=null _t
-  local _rb_dir _rb_version _rb_target _candidate=false
+  local _rb_dir _rb_version _rb_target _candidate=false _phase=
   status_snapshot
-  if [ "$_state_reason" != status_timeout ] && status_budget_ok "$_status_end"; then
+  case "$_state_reason:$_state:$_health_state" in
+    lifecycle_busy:unknown:*) if db_exists "$STOPF"; then _phase=stopping; else _phase=handoff; fi ;;
+    supervisor_pending:unknown:*|:running:unknown) _phase=$(startup_phase) || _phase= ;;
+  esac
+  if [ "$_state" != unknown ] && [ -z "$_phase" ] && status_budget_ok "$_status_end"; then
     _status_version=$(core_version) || _status_version=unknown
   fi
   printf '{'
@@ -2999,8 +3160,8 @@ cmd_status_json() {
   printf '"latest_checked":%s,' "$(json_str "$([ -n "$_LATEST_TAG" ] && date -d "@$_LATEST_AT" '+%m-%d %H:%M' 2>/dev/null)")"
   printf '"channel":%s,' "$(json_str "$A2A_UPDATE_CHANNEL")"
   printf '"blocked":%s,' "$(json_str "$(status_blocked)")"
-  if [ "$_state" != unknown ] && status_budget_ok "$_status_end" && rollback_target; then _candidate=true; fi
-  if [ "$_state_reason" != status_timeout ] && status_budget_ok "$_status_end"; then
+  if [ "$_state" != unknown ] && [ -z "$_phase" ] && status_budget_ok "$_status_end" && rollback_target; then _candidate=true; fi
+  if [ "$_state" != unknown ] && [ -z "$_phase" ] && status_budget_ok "$_status_end"; then
     _stamp=$(status_backup_time) || _stamp=
     if status_budget_ok "$_status_end"; then status_plugins; fi
     if live_lan_enabled && status_budget_ok "$_status_end"; then _ip=$(lan_ip) || _ip=; fi
@@ -3037,9 +3198,11 @@ cmd_status_json() {
   # Defer actionable fields until after metadata reads, which can be slow on
   # cold storage. Never publish a timed-out sample or a replaced launch.
   if [ "$_state" = running ] && ! status_same_launch; then status_unknown proc_changed; fi
+  if [ "$_phase" = preparing ] && [ "$(owned_ref "$SUPF")" != "$_sref" ]; then status_unknown proc_changed; fi
   if [ "$_state_reason" = port_conflict ] && ! status_conflict_current; then status_unknown proc_changed; fi
   if [ -n "$_status_start" ] && _t=$(mono_ms); then _total=$((_t - _status_start)); fi
   if [ "$_total" = null ] || [ "$_t" -ge "$_status_end" ]; then status_unknown status_timeout; _plugins=null; fi
+  case $_state_reason in proc_changed|status_timeout) _phase= ;; esac
   if [ "$_state" = unknown ]; then _candidate=false; _stamp=; fi
   if [ "$_candidate" = true ]; then
     printf '"has_previous":true,"previous_version":%s,"rollback_target":"%s",' "$(json_str "$_rb_version")" "$_rb_target"
@@ -3054,6 +3217,7 @@ cmd_status_json() {
   printf '"healthy":%s,"health_state":"%s",' "$_h" "$_health_state"
   printf '"state":%s,' "$(json_str "$_state")"
   printf '"state_reason":%s,' "$(json_str "$_state_reason")"
+  printf '"startup_phase":"%s",' "$_phase"
   printf '"mode":%s,' "$(json_str "$_mode")"
   printf '"updating":%s,' "$(lock_busy update && echo true || echo false)"
   printf '"supervisor_pid":%s,' "$(json_str "$_s")"

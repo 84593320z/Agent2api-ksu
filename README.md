@@ -2,9 +2,9 @@
 
 基于 [aimod-cc/Agent2API](https://github.com/aimod-cc/Agent2API)（AGPL-3.0）打包的 Android arm64 Root 模块，提供独立 glibc 隔离运行环境、KernelSU WebUI 管理面板及在线热更新能力。
 
-**[v1.8.3-rc2](https://github.com/84593320z/Agent2api-ksu/releases/tag/v1.8.3-rc2) 是预发布版，不替换[最新稳定版](https://github.com/84593320z/Agent2api-ksu/releases/latest)。** 相比 RC1，本版重点修复数据库备份与回滚、端口冲突后的恢复、禁用时停机和管理页任务回执。升级前请先备份数据；手动编辑过配置的用户请核对下方的兼容性说明。
+**[v1.8.3-rc3](https://github.com/84593320z/Agent2api-ksu/releases/tag/v1.8.3-rc3) 是预发布版，不替换[最新稳定版](https://github.com/84593320z/Agent2api-ksu/releases/latest)。** 本版将内置 Agent2API Core 从 v3.6.9 更新至 v3.7.3，并包含插件消息来源校验、隐藏页面迟到状态保护和启动迁移检查时序修复。升级前请先备份数据；手动编辑过配置的用户请核对下方的兼容性说明。本版本尚未完成 Android 真机回归。
 
-随附 [Agent2API v3.6.9](https://github.com/aimod-cc/Agent2API/releases/tag/v3.6.9)。ARM64 服务端与上游发布包逐字节相同。219 个界面文件中，214 个保持原样，另 5 个调整了移动缓存、插件主题与菜单恢复、存储不可用时的降级和移动端配色。详见[来源与改动清单](module/core/UPSTREAM-NOTICE)。移动端沿用原有 Service Worker 注册方式，不保证所有浏览器或入口均可离线使用。
+随附最新正式版 [Agent2API v3.7.3](https://github.com/aimod-cc/Agent2API/releases/tag/v3.7.3)。ARM64 服务端与上游发布包逐字节相同。302 个界面文件中，297 个保持原样，另 5 个调整了移动缓存、插件主题与菜单恢复、存储不可用时的降级和移动端配色。详见[来源与改动清单](module/core/UPSTREAM-NOTICE)。移动端沿用原有 Service Worker 注册方式，不保证所有浏览器或入口均可离线使用。发布构建还会把通过 `release-check` 的提交、原始 tag ref 对象 ID、展开后的 commit 和 ZIP 摘要写入同一次运行的 `release-provenance.json`；发布前重新读取远端展开 tag 并逐项比对，读取失败或不一致都会中止。
 
 **启动时的“网关状态未知”**：控制器会复核进程启动时间和打开文件的身份，区分文件描述符编号被复用与数据库仍被占用。扫描前后还会比对主库、WAL、SHM 和回滚日志的存在性、设备号和 inode。检查仍有疑问时拒绝启动，不把读取失败当作已停写。两次观察不能替代数据库锁。
 
@@ -31,6 +31,8 @@
 - **隔离运行环境**：利用 `unshare` / `chroot` / `nsenter` 挂载独立运行根并内置 glibc 运行库，支持 WASM 插件及 `bun` 运行时。
 - **KernelSU WebUI**：对齐 `miuix v0.9.5-rc04`（HyperOS）设计规范，支持服务启停、局域网开关、端口/DNS/代理配置、内核版本检查/热更新/自动回滚及日志自检。
 - **守护进程**：支持开机自启、崩溃后重启、健康检查和新内核首次启动前的数据库备份。只有启动失败、写入进程已退出且备份符合恢复条件时，才会尝试自动回滚。
+
+插件页属于受信任的管理扩展。Web 模式下插件 iframe 可能与宿主同源，并会收到管理 API 凭证；当前没有对插件 iframe 施加 `sandbox`，以保持现有插件 API 兼容。请只安装可信来源的插件包。宿主对插件消息只接受当前 iframe 且来源为当前网关 origin 的请求。
 
 ## 目录结构
 
@@ -66,7 +68,7 @@ python3 scripts/verify-module.py --upstream-archive /path/to/agent2api-server-li
 
 构建器拒绝设备状态、运行时缓存和常见临时文件。ZIP 和 `.sha256` 在同一临时目录中生成并校验，一起移入新的输出目录，再复核清单、权限、压缩方法和文件内容。已有目录不会被覆盖。`--upstream-archive` 会流式比对本地官方归档，核对压缩包摘要、服务端和完整 UI 清单，检查差异是否仅限已声明的五个文件，不解包或执行其中的程序。
 
-`--tag` 只核对版本字符串。发布验证还需在拥有完整历史和全部版本标签的干净仓库中加 `--release-check`，核对提交、打包文件清单及版本码；该选项不联网，也不创建标签。不要用未发布修订覆盖已有发布包。
+`--tag` 只核对版本字符串。发布验证还需在拥有完整历史和全部版本标签的干净仓库中加 `--release-check`，核对提交、打包文件清单及版本码；该选项不联网，也不创建标签。构建发布还会生成同一次运行的 `release-provenance.json`，记录通过检查的提交、原始 tag ref 对象 ID、展开后的 commit 和 ZIP 摘要；发布阶段必须重新读取远端展开 tag 并与该文件比较，任何不一致或读取失败都中止发布。`gh release create --verify-tag` 只能确认 tag 存在，不能在构建与发布之间锁住 tag；仓库应启用 tag 的更新/删除保护。不可变 Release 只能防止发布后的改写，不能替代发布前的 tag 保护。不要用未发布修订覆盖已有发布包。
 
 ## 开源协议
 

@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("verify_module", ROOT / "scripts/verify-module.py")
 v = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(v)
-PINNED_CORE = "5cd7a81d4eec0120f0485b94ca9f687c752f34f0511ab676ee6c21a06c44120a"
+PINNED_CORE = "c1d25d25010ee03553af6204533dac562da98356eaacc3f612d920a8be305d18"
 DB_HELPERS = ("libexec/db-snapshot.sh", "libexec/db-transaction.sh")
 
 
@@ -80,12 +80,14 @@ class Packaging(FixtureTest):
         prop = root / 'module.prop'
         prop.write_text('id=agent2api\nversion=2.0\nversionCode=9\n')
         hashes = {'module.prop': v.file_sha(prop)}
+        commit, tag_object = b'a' * 40, b'b' * 40
         responses = {
             ('rev-parse', '--is-shallow-repository'): b'false\n',
-            ('rev-parse', 'HEAD'): b'abc\n',
-            ('rev-parse', 'refs/tags/v2.0^{commit}'): b'abc\n',
+            ('rev-parse', 'HEAD'): commit + b'\n',
+            ('rev-parse', 'refs/tags/v2.0'): tag_object + b'\n',
+            ('rev-parse', 'refs/tags/v2.0^{commit}'): commit + b'\n',
             ('status', '--porcelain', '--untracked-files=all'): b'',
-            ('ls-tree', '-rz', '--name-only', 'refs/tags/v2.0:module'): b'module.prop\0',
+            ('ls-tree', '-rz', '--name-only', commit.decode() + ':module'): b'module.prop\0',
             ('tag', '--list', 'v[0-9]*'): b'v1.0\nv2.0\n',
             ('show', 'refs/tags/v1.0:module/module.prop'): b'id=agent2api\nversion=1.0\nversionCode=8\n',
         }
@@ -95,12 +97,13 @@ class Packaging(FixtureTest):
             return responses[tuple(argv[1:])]
 
         with patch.object(v.subprocess, 'check_output', fake_git):
-            v.check_release(root, 'v2.0', hashes)
+            self.assertEqual(v.check_release(root, 'v2.0', hashes),
+                             {'tag': 'v2.0', 'commit': commit.decode(), 'tag_object': tag_object.decode()})
             for key, value, message in [
                 (('rev-parse', '--is-shallow-repository'), b'true\n', 'history'),
                 (('rev-parse', 'HEAD'), b'xyz\n', 'clean checkout'),
                 (('status', '--porcelain', '--untracked-files=all'), b' M module/module.prop\n', 'clean checkout'),
-                (('ls-tree', '-rz', '--name-only', 'refs/tags/v2.0:module'), b'other\0', 'file list'),
+                (('ls-tree', '-rz', '--name-only', commit.decode() + ':module'), b'other\0', 'file list'),
                 (('show', 'refs/tags/v1.0:module/module.prop'), prop.read_bytes(), 'versionCode'),
             ]:
                 with self.subTest(key=key), patch.dict(responses, {key: value}), self.assertRaisesRegex(ValueError, message):

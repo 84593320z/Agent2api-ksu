@@ -80,11 +80,12 @@ expect_status() {
 
 
 class Integration(unittest.TestCase):
-    def run_sh(self, body):
+    def run_sh(self, body, real_env=False):
         with tempfile.TemporaryDirectory(prefix='a2a-join-') as td:
             env = dict(PATH=os.defpath, LC_ALL='C', MODDIR=str(MOD), BOX=td, B=BOOT, HOME=td, TMPDIR=td)
+            setup = SETUP.replace('load_env() { :; }; ', '', 1) if real_env else SETUP
             # Invoke explicitly: no fall-through to a default command on the device.
-            r = subprocess.run(fixture_shell(env), input=DEFS + '\n' + SETUP + '\n' + body,
+            r = subprocess.run(fixture_shell(env), input=DEFS + '\n' + setup + '\n' + body,
                                text=True, capture_output=True, cwd=td, env=env, timeout=30)
             self.assertFalse((Path(td) / 'unexpected').exists(), r.stderr)
             self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
@@ -98,6 +99,73 @@ class Integration(unittest.TestCase):
         self.assertTrue(s['lan'] and s['pending_restart'])
         self.assertFalse(s['live_lan'] or s['transaction_pending'])
         self.assertEqual((s['port'], s['panel_port']), ('3099', '3100'))
+
+    def test_normal_newer_active_core_skips_initial_sync_but_unknown_version_falls_back(self):
+        self.run_sh(r'''
+        cores; lifecycle_core_take 0; _initial_sync=1
+        sync_core() { forbidden unexpected-sync; }
+        prepare_launch_core; test "$_initial_sync" = 0
+        lifecycle_core_drop
+        ''')
+        out = self.run_sh(r'''
+        cores; lifecycle_core_take 0; _initial_sync=1
+        bin_version() { echo unknown; }
+        supervisor_start_quiet() { echo fresh-writer-gate >> "$BOX/trace"; return 0; }
+        sync_core() { echo sync-required >> "$BOX/trace"; return 0; }
+        prepare_launch_core; grep -qx fresh-writer-gate "$BOX/trace"
+        grep -qx sync-required "$BOX/trace"; lifecycle_core_drop
+        ''')
+        self.assertEqual(out, '')
+
+    def test_startup_progress_requires_current_supervisor_marker_and_is_read_only(self):
+        s = json.loads(self.run_sh(r'''
+        proc 401 9 401; rec "$SUPF" 401 9; SUP_REF='401 9'; echo starting > "$STATEF"
+        atomic_record "$STARTF" "$SUP_REF $B $(mono_ms)"; cmd_status_json
+        '''))
+        self.assertEqual((s['state'], s['state_reason'], s['startup_phase']),
+                         ('unknown', 'supervisor_pending', 'preparing'))
+        s = json.loads(self.run_sh(r'''
+        proc 401 9 401; rec "$SUPF" 401 9; SUP_REF='401 9'; echo starting > "$STATEF"
+        atomic_record "$STARTF" "999 8 $B $(mono_ms)"; cmd_status_json
+        '''))
+        self.assertEqual((s['state'], s['state_reason'], s['startup_phase']),
+                         ('unknown', 'supervisor_pending', ''))
+        s = json.loads(self.run_sh(r'''
+        mkdir "$RUND/lifecycle.held"; cmd_status_json
+        '''))
+        self.assertEqual((s['state'], s['state_reason'], s['startup_phase']),
+                         ('unknown', 'lifecycle_busy', 'handoff'))
+        s = json.loads(self.run_sh(r'''
+        online; rm -f "$READYF"; atomic_record "$STARTF" "$SUP_REF $B $(mono_ms)"
+        health() { return 3; }; cmd_status_json
+        '''))
+        self.assertEqual((s['state'], s['running'], s['healthy'], s['health_state'], s['startup_phase']),
+                         ('running', True, False, 'unknown', 'health'))
+
+    def test_boot_request_reads_real_autostart_config_and_waits_for_bounded_config_lock(self):
+        self.run_sh(r'''
+        _boot_start=1; _before_stop=absent; CONFIG_BUSY=3
+        lock_take() {
+          local _waited=0
+          if [ "$1" = config ]; then
+            [ "$2" = 10 ] || forbidden wrong-config-lock-budget
+            while [ "$CONFIG_BUSY" -gt 0 ] && [ "$_waited" -lt "$2" ]; do
+              CONFIG_BUSY=$((CONFIG_BUSY-1)); _waited=$((_waited+1)); sleep 1
+            done
+            [ "$CONFIG_BUSY" = 0 ] || return 1
+          fi
+          case "$1" in lifecycle) [ ! -d "$RUND/core.held" ] || forbidden inverted ;; esac
+          mkdir "$RUND/$1.held" 2>/dev/null || return 1; echo "+$1" >> "$BOX/trace"
+        }
+        boot_still_requested; test "$CONFIG_BUSY" = 0
+        atomic_record "$ENVF" "A2A_AUTOSTART='0'"
+        if boot_still_requested; then exit 80; fi
+        test "$_boot_request_reason" = autostart_off
+        atomic_record "$ENVF" "A2A_AUTOSTART='1'"
+        boot_still_requested
+        rm "$ENVF"; boot_still_requested
+        test ! -d "$RUND/config.held"
+        ''', real_env=True)
 
     def test_public_http_success_waits_for_the_supervisors_same_launch(self):
         for fault in ('rm "$READYF"', 'rec "$READYF" 402 8', 'rec "$READYF" 403 7',

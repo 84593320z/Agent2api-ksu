@@ -1,17 +1,17 @@
-MODIFICATION NOTICE (2026-12-15): The ARM64 server is the unmodified Agent2API v3.6.9 binary. The bundled UI contains 219 files. 214 match the upstream archive, including the complete login page. Local changes in the other five files are included as source:
-- ui/app.js sends theme updates to the active plugin frame at the gateway origin, uses in-memory preferences when storage fails and defers plugin page restoration until menus and layout settle.
+MODIFICATION NOTICE (2026-12-19): The ARM64 server is the unmodified Agent2API v3.7.3 binary. The bundled UI contains 302 files. 297 match the upstream archive. Local changes in the other five files are included as source:
+- ui/app.js sends theme updates to the active plugin frame at the gateway origin, accepts plugin bridge messages only from the current frame at that origin, validates an explicit API target before sending credentials, uses in-memory preferences when storage fails and defers plugin page restoration until menus and layout settle. Initial-page restoration runs only at startup, not again on plugin-menu or sidebar-layout updates, preserving active navigation and tray update intent. Startup waits for DOMContentLoaded so later deferred panel dependencies, including the migration check, cannot be skipped by an interactive-state timer. Plugin UI remains a trusted, unsandboxed management extension by design.
 - ui/index.html tolerates unavailable browser storage during theme and zoom initialization.
 - ui/sidebar-layout.js preserves pending plugin layout entries and keeps a memory fallback for unavailable browser storage.
 - ui/sw.js scopes mobile cache cleanup and lookup, keeps asynchronous writes alive, skips redirected responses, checks the required shell before retiring old caches and shows a bilingual message if the shell is incomplete offline. Registration is unchanged.
 - ui/m/mobile.css defines --fc-line, --fc-text-dim and --fc-text-muted using existing theme variables.
 
-Release: https://github.com/aimod-cc/Agent2API/releases/tag/v3.6.9
-Source commit: 185fb719d2431cd43a8eecf5cbf7f4f5ccb772ab
-ARM64 asset: https://github.com/aimod-cc/Agent2API/releases/download/v3.6.9/agent2api-server-linux-arm64.tar.gz
-GitHub checksum: https://github.com/aimod-cc/Agent2API/releases/download/v3.6.9/agent2api-server-linux-arm64.tar.gz.sha256
-Asset SHA-256: f0065537046bdb82a256c95ce853ad946a7a848f2aa8332f54f2de3e8e317488
-Server SHA-256: 43da6902f9dd3db1fc37e8bf1278ccb271eaba7000aa01ae4922db5527d6f18b
-Server crate: https://github.com/aimod-cc/Agent2API/tree/185fb719d2431cd43a8eecf5cbf7f4f5ccb772ab/desktop-tauri/src-tauri/server
-Cargo.lock: https://github.com/aimod-cc/Agent2API/blob/185fb719d2431cd43a8eecf5cbf7f4f5ccb772ab/desktop-tauri/src-tauri/Cargo.lock
-ARM64 build: https://github.com/aimod-cc/Agent2API/blob/185fb719d2431cd43a8eecf5cbf7f4f5ccb772ab/Dockerfile
+Release: https://github.com/aimod-cc/Agent2API/releases/tag/v3.7.3
+Source commit: f1f77a082ddfc76733e9c6980f1136a9388bad84
+ARM64 asset: https://github.com/aimod-cc/Agent2API/releases/download/v3.7.3/agent2api-server-linux-arm64.tar.gz
+GitHub checksum: https://github.com/aimod-cc/Agent2API/releases/download/v3.7.3/agent2api-server-linux-arm64.tar.gz.sha256
+Asset SHA-256: 02d331e9255351fc9d41f494f50d4b5fc873f287d8afef879c717c67b7919976
+Server SHA-256: 3d91459d35e5b6c70472731617157a22a95dea964803ec5465812c67cac625f5
+Server crate: https://github.com/aimod-cc/Agent2API/tree/f1f77a082ddfc76733e9c6980f1136a9388bad84/desktop-tauri/src-tauri/server
+Cargo.lock: https://github.com/aimod-cc/Agent2API/blob/f1f77a082ddfc76733e9c6980f1136a9388bad84/desktop-tauri/src-tauri/Cargo.lock
+ARM64 build: https://github.com/aimod-cc/Agent2API/blob/f1f77a082ddfc76733e9c6980f1136a9388bad84/Dockerfile
 License: AGPL-3.0-only. See licenses/Agent2API-LICENSE-AGPL-3.0.txt.

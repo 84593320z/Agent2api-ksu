@@ -383,7 +383,7 @@ button.mini{cursor:pointer}
 
   <div class="stitle">运行</div>
   <div class="card">
-    <div class="item disabled" aria-disabled="true" tabindex="-1" data-sw="autostart"><div class="tx"><div class="t">开机自启</div><div class="s">手机开机后自动在后台运行网关</div></div><div class="sw" id="sw-autostart"></div></div>
+    <div class="item disabled" aria-disabled="true" tabindex="-1" data-sw="autostart"><div class="tx"><div class="t">开机自启</div><div class="s">手机开机后自动在后台运行网关；关闭仅影响下次开机，不会停止当前服务</div></div><div class="sw" id="sw-autostart"></div></div>
     <div class="item disabled" aria-disabled="true" tabindex="-1" data-sw="awake"><div class="tx"><div class="t">保持唤醒</div><div class="s">息屏后也能及时响应请求、按时签到，但更耗电</div></div><div class="sw" id="sw-awake"></div></div>
     <div class="item disabled" aria-disabled="true" tabindex="-1" data-sw="captcha"><div class="tx"><div class="t">登录人机验证</div><div class="s">登录管理面板时需要完成验证</div></div><div class="sw" id="sw-captcha"></div></div>
   </div>
@@ -784,10 +784,16 @@ function opCall(verb, ...args) {
   if (!['submit', 'status', 'clear-if', 'rollback-plan'].includes(verb) || !args.every(s => typeof s === 'string' && /^[a-zA-Z0-9.-]+$/.test(s))) throw Error('无效的后台任务参数');
   return sh(CTL + ' uiop ' + [verb, ...args].join(' '), 3500);
 }
-let opSerial = 0, opVisibility = 0, pageAway = false, lastHandled = '', opRetryCount = 0, opRetryAfter = 0;
+let opSerial = 0, opVisibility = 0, pageAway = false, foregroundReadStarted = false,
+  lastHandled = '', opRetryCount = 0, opRetryAfter = 0;
 const opHidden = () => document.hidden || pageAway;
-window.addEventListener('pagehide', () => { pageAway = true; ++opVisibility; invalidate('已离开页面，需重新读取状态'); });
-window.addEventListener('pageshow', () => { if (pageAway) { pageAway = false; if (!opHidden() && !opActive) reconnect(); } });
+window.addEventListener('pagehide', () => {
+  pageAway = true; foregroundReadStarted = false; ++opVisibility;
+  invalidate('已离开页面，需重新读取状态');
+});
+window.addEventListener('pageshow', () => {
+  if (pageAway) { pageAway = false; if (!opHidden() && !opActive) reconnectOnForeground(); }
+});
 document.addEventListener('visibilitychange', () => { if (document.hidden) ++opVisibility; });
 function opForeground() {
   if (!opHidden()) return Promise.resolve();
@@ -1036,8 +1042,29 @@ async function resumeOp(force = true) {
 }
 
 /* ── 状态读取与渲染 ───────────────────────────────────────── */
-const STATUS_TTL = 15000;
-let statusUpdatedAt = 0, statusError = '', statusEpoch = 0, statusFailureRevision = 0, statusRetryCount = 0, statusRetryAfter = 0, expiryTimer, refreshQueued = null;
+const STATUS_TTL = 15000, STATUS_AUTO_RETRIES = 5;
+let statusUpdatedAt = 0, statusError = '', statusErrorCode = '', statusProgress = '', statusEpoch = 0,
+  statusUnknownObservation = false,
+  statusFailureRevision = 0, statusRetryCount = 0, statusRetryAfter = 0, expiryTimer, refreshQueued = null,
+  startupPollTimer = null, startupFastPolls = 0;
+const RETRYABLE_STATUS = new Set(['status_timeout','supervisor_pending','lifecycle_busy','fd_changed','fd_list','fd_target',
+  'proc_changed','proc_stat','proc_cmd','core_lock','bridge_error']);
+const canRetryStatus = () => RETRYABLE_STATUS.has(statusErrorCode) && statusRetryCount < STATUS_AUTO_RETRIES;
+const hasNonretryableUnknown = () => statusUnknownObservation && statusErrorCode !== 'protocol_error' &&
+  !RETRYABLE_STATUS.has(statusErrorCode);
+function statusRetryDelay(code, attempt) {
+  const waits = code === 'status_timeout' ? [5000,10000,15000,20000,30000]
+    : ['supervisor_pending','lifecycle_busy'].includes(code) ? [2000,4000,8000,15000,30000] : [1000,2000,4000,6000,10000];
+  return waits[Math.min(attempt, waits.length - 1)];
+}
+function scheduleStartupRead() {
+  clearTimeout(startupPollTimer); startupPollTimer = null;
+  if (!hasBridge() || opHidden() || opActive || refreshing || resuming) return;
+  const pending = canRetryStatus() || !!(S && S.startup_phase === 'health' && startupFastPolls < 40);
+  if (!pending) return;
+  const wait = S && S.startup_phase === 'health' ? 1000 : Math.max(250, statusRetryAfter - Date.now());
+  startupPollTimer = setTimeout(() => { startupPollTimer = null; tick(); }, wait);
+}
 const isBool = v => typeof v === 'boolean';
 const portNumber = v => /^(?:[1-9]\d{0,4})$/.test(String(v)) && +v <= 65535 ? +v : null;
 const version = v => typeof v === 'string' && /^v?\d+\.\d+\.\d+(?:-[a-zA-Z0-9]+(?:[.-][a-zA-Z0-9]+)*)?$/.test(v) ? v.replace(/^v/, '') : '';
@@ -1056,6 +1083,7 @@ function validStatus(s) {
   if ('dns_override' in s && s.dns_override !== null && !isBool(s.dns_override)) return false;
   if ('health_state' in s && !['passed','failed','unknown','inactive'].includes(s.health_state)) return false;
   if ('rollback_target' in s && (typeof s.rollback_target !== 'string' || (s.rollback_target && !/^[0-9a-f]{64}$/.test(s.rollback_target)))) return false;
+  if ('startup_phase' in s && !['','preparing','health','handoff','stopping'].includes(s.startup_phase)) return false;
   if (s.live_host && !ipHost(s.live_host, true)) return false;
   if (!['running','stopped','crashloop','unknown'].includes(s.state) || typeof s.pid !== 'string' || typeof s.supervisor_pid !== 'string') return false;
   if ('health_state' in s && (s.healthy !== (s.health_state === 'passed') || (s.health_state === 'passed' && !s.running))) return false;
@@ -1077,6 +1105,7 @@ function unknownStatusMessage(code) {
     case 'db_changed': return '数据库主文件或辅助文件发生变化，无法确认写入状态。请保留数据并重试读取。';
     case 'core_lock': return '暂时无法获取内核锁，请稍后重试读取。';
     case 'supervisor_pending': return '守护进程已登记，网关状态尚未确认。请稍后重试读取。';
+    case 'lifecycle_busy': return '设备操作正在交接，正在自动读取状态；不会重复提交命令。';
     case 'db_open': return '仍有进程打开了数据库或其辅助文件。请勿清理数据或强行启动。';
     case 'db_identity': return '无法核实数据库文件身份。请保留数据并查看日志。';
     case 'fd_changed': return '检查时打开的文件列表发生变化，请重试读取。';
@@ -1138,48 +1167,61 @@ function invalidate(reason, expired = false) {
   ++statusEpoch; clearTimeout(expiryTimer); S = null; statusError = reason; render();
 }
 let readingRevision = 0;
-async function refresh(requireNew = false) {
-  if (opHidden() || Date.now() < statusRetryAfter) return null;
+async function refresh(requireNew = false, manual = false, automaticRetry = false) {
+  if (manual) { statusRetryCount = 0; statusRetryAfter = 0; statusErrorCode = ''; statusUnknownObservation = false; statusProgress = ''; startupFastPolls = 0; }
+  if (opHidden() || (!requireNew && Date.now() < statusRetryAfter)) return null;
   // Coalesce concurrent reads, but preflights and readbacks must begin after
   // the user decision / command receipt, not reuse a sample that predates it.
   if (refreshing) {
     if (!requireNew && readingRevision === statusFailureRevision) return refreshing;
-    const again = () => { refreshQueued = null; return refresh(); };
+    const again = () => { refreshQueued = null; return refresh(requireNew, manual, automaticRetry); };
     if (!refreshQueued) refreshQueued = refreshing.then(again, again);
     return refreshQueued;
   }
   const epoch = readingRevision = statusFailureRevision;
   refreshing = (async () => {
-    let next, timedOut = false;
+    let next, failureCode = '', failureProgress = '', failureUnknown = false;
     try {
       const r = await sh(CTL + ' status-json', 8000);
-      timedOut = r.errno === -2;
-      if (r.errno !== 0) throw new Error('读取失败（' + r.errno + '）：' + lastLine(r));
-      try { next = JSON.parse(r.stdout.trim()); } catch { throw new Error('状态响应不是完整的 JSON'); }
-      if (!validStatus(next)) throw new Error('状态字段缺失或进程与健康记录不一致');
+      if (r.errno !== 0) {
+        failureCode = r.errno === -2 ? 'status_timeout' : 'bridge_error';
+        throw new Error('读取失败（' + r.errno + '）：' + lastLine(r));
+      }
+      try { next = JSON.parse(r.stdout.trim()); } catch { failureCode = 'protocol_error'; throw new Error('状态响应不是完整的 JSON'); }
+      if (!validStatus(next)) { failureCode = 'protocol_error'; throw new Error('状态字段缺失或进程与健康记录不一致'); }
       // An explicit unknown must revoke the previous sample and any pending confirmation.
       if (next.state === 'unknown') {
-        timedOut = next.state_reason === 'status_timeout';
-        throw new Error(unknownStatusMessage(next.state_reason));
+        failureUnknown = true; failureCode = next.state_reason; failureProgress = next.startup_phase || '';
+        throw new Error(unknownStatusMessage(failureCode));
       }
       if (epoch !== statusFailureRevision || opHidden() || !hasBridge()) return null;
       // A receipt/confirmation is not transferable, even if a later pair happens
       // to return to the original display labels after an observed change (ABA).
       if (rollbackBaseline && !sameRollbackPair(rollbackBaseline, next)) ++rollbackRevision;
-      S = next; statusUpdatedAt = Date.now(); statusError = ''; clearTimeout(expiryTimer);
+      S = next; statusUpdatedAt = Date.now(); statusError = ''; statusErrorCode = ''; statusUnknownObservation = false; statusProgress = ''; clearTimeout(expiryTimer);
       statusRetryCount = 0; statusRetryAfter = 0;
+      if (next.startup_phase === 'health') startupFastPolls++;
+      else startupFastPolls = 0;
       expiryTimer = setTimeout(() => { if (S === next) invalidate('设备状态已过期', true); }, STATUS_TTL);
       return S;
     } catch (e) {
       // A later successful refresh must not resurrect a confirmation opened before this failure.
-      if (epoch === statusFailureRevision) {
-        const delay = timedOut ? Math.min(60000, 10000 * 2 ** Math.min(statusRetryCount++, 3)) : 0;
-        if (!timedOut) statusRetryCount = 0;
-        statusRetryAfter = Date.now() + delay;
-        invalidate(e.message + (delay ? '；暂停读取 ' + delay / 1000 + ' 秒，稍后自动重试。' : ''));
+      if (epoch === statusFailureRevision && !opHidden() && hasBridge()) {
+        // Charge an automatic retry only when its result belongs to the current
+        // visible status generation. A pagehide/visibility change may discard
+        // an in-flight response; that observation must not consume the budget.
+        if (automaticRetry) statusRetryCount = Math.min(STATUS_AUTO_RETRIES, statusRetryCount + 1);
+        statusErrorCode = failureCode || 'read_error';
+        statusUnknownObservation = failureUnknown;
+        statusProgress = failureProgress;
+        const retry = canRetryStatus(), delay = retry ? statusRetryDelay(statusErrorCode, statusRetryCount) : 0;
+        if (!RETRYABLE_STATUS.has(statusErrorCode)) { statusRetryCount = 0; statusProgress = ''; }
+        statusRetryAfter = delay ? Date.now() + delay : 0;
+        invalidate(e.message + (retry ? '；正在自动重试读取（' + (statusRetryCount + 1) + '/' + STATUS_AUTO_RETRIES + '）。' :
+          RETRYABLE_STATUS.has(statusErrorCode) ? '；自动重试次数已用完，请点“重试读取”再次核对。' : ''));
       }
       return null;
-    } finally { refreshing = null; render(); }
+    } finally { refreshing = null; render(); scheduleStartupRead(); }
   })();
   return refreshing;
 }
@@ -1269,20 +1311,31 @@ async function withIntent(action, work) {
 const sameProcess = (a,b) => ['running','healthy','health_state','state','state_reason','supervisor_pid','pid'].every(k => a[k] === b[k]);
 function render() {
   const s = freshStatus(), listener = s && listenerState(s);
-  const why = !hasBridge() ? bridgeMessage() : statusError || (S ? '设备状态已过期' : '等待读取设备状态');
+  const phaseText = statusProgress === 'preparing' ? '守护进程已登记，正在准备网关；页面会自动读取状态，不会重复启动。'
+    : statusProgress === 'handoff' ? '设备操作正在交接，页面会自动读取状态；不会重复提交命令。'
+    : statusProgress === 'stopping' ? '正在核对停止状态；页面会自动读取结果。' : '';
+  const retryNote = canRetryStatus() ? `自动读取 ${statusRetryCount + 1}/${STATUS_AUTO_RETRIES}。`
+    : statusErrorCode && RETRYABLE_STATUS.has(statusErrorCode) ? '自动读取次数已用完，可点“重试读取”继续。' : '';
+  const why = !hasBridge() ? bridgeMessage() : phaseText ? phaseText + (retryNote ? ' ' + retryNote : '')
+    : statusError || (S ? '设备状态已过期' : '等待读取设备状态');
   $('noKsu').hidden = hasBridge();
   $('snapshotStamp').hidden = !s;
   if (s) $('snapshotStamp').textContent = '本次状态读取：' + snapshotTime();
   const notice = !s ? why + (statusUpdatedAt ? ' · 上次成功 ' + snapshotTime() : '') + '；写操作和地址已停用。'
     : [listener.conflict ? '监听记录不一致，写操作和地址已停用。' : '', s.updating ? '内核更新或回滚进行中，写操作已暂停。' : '',
-        s.transaction_pending === true ? '设备报告有待处理事务；已禁用再次更新或回滚。请查看守护日志。' : '', taskNotice].filter(Boolean).join(' ');
+        s.transaction_pending === true ? '设备报告有待处理事务；已禁用再次更新或回滚。请查看守护日志。' : '',
+        s.startup_phase === 'health' ? '网关正在完成健康检查，页面会自动跟进；无需再次启动。' : '', taskNotice].filter(Boolean).join(' ');
   $('statusNotice').hidden = !notice;
   if ($('statusWhy').textContent !== notice) $('statusWhy').textContent = notice;
+  if ($('staleBanner').textContent !== (canRetryStatus() || statusProgress ? '立即重试读取' : '重试读取'))
+    $('staleBanner').textContent = canRetryStatus() || statusProgress ? '立即重试读取' : '重试读取';
   renderControls(s, listener);
   $('lanState').textContent = exposure(s, listener) + (s && !s.running && s.lan === false ? '。请先启动网关，再开启局域网访问。' : '');
   if (!s) {
-    $('heroT').textContent = !hasBridge() ? (window.ksu ? '缺少异步命令支持' : '浏览器预览') : '网关状态未知';
-    $('heroS1').textContent = why; $('heroS2').textContent = '不会启动、停止或修改网关。';
+    $('heroT').textContent = !hasBridge() ? (window.ksu ? '缺少异步命令支持' : '浏览器预览')
+      : statusProgress === 'preparing' ? '网关正在启动' : statusProgress === 'handoff' ? '设备操作正在交接'
+      : statusProgress === 'stopping' ? '正在核对停止状态' : '网关状态未知';
+    $('heroS1').textContent = why; $('heroS2').textContent = '本页只读追踪进度，不会重复启动。状态未确认前，写操作和地址保持停用。';
     $('hero').className = 'hero warn'; $('heroIcon').innerHTML = ICONS.warn;
     for (const id of ['restartBanner','restartBanner2','legacyBanner','lanItem','dlWarn','blockedItem','dbItem','updMeta']) $(id).hidden = true;
     for (const id of ['mver','aboutVer','miniPlg','miniUp','localUrl','panelUrl','lanUrl','infoMode','infoCore','infoPid','v-port','v-dns','v-proxy','v-mirror','v-channel','v-autoupd','v-autohour','updCur']) $(id).textContent = '—';
@@ -1300,8 +1353,10 @@ function render() {
   let cls = '', icon = ICONS.stop, t = '已停止', s1 = '当前内核：' + (version(s.core_version) ? 'v' + version(s.core_version) : '未知'), s2 = '点击「启动」后再访问网关';
   if (s.running && s.healthy) { cls = 'ok'; icon = ICONS.ok; t = '运行中 · 健康检查通过'; s1 += ' · ' + modeText(s); s2 = exposure(s, listener); }
   else if (s.running) {
-    cls = s.state === 'crashloop' ? 'bad' : 'warn'; icon = ICONS.warn; t = healthText(s);
-    s2 = s.state_reason === 'port_conflict' ? '请在「设置」中修改 API 端口，或点「停止」结束重试。'
+    cls = s.state === 'crashloop' ? 'bad' : 'warn'; icon = ICONS.warn;
+    t = s.startup_phase === 'health' ? '正在确认网关健康' : healthText(s);
+    s2 = s.startup_phase === 'health' ? '健康检查进行中；页面会自动跟进，无需再次启动。'
+      : s.state_reason === 'port_conflict' ? '请在「设置」中修改 API 端口，或点「停止」结束重试。'
       : s.health_state === 'unknown' ? '暂时无法核实就绪状态。请稍后重试读取或查看守护日志。' : '请查看守护日志。';
   }
   if (s.updating) s2 += ' · 正在处理内核更新或回滚';
@@ -1762,25 +1817,39 @@ function onScroll() { const c = window.scrollY > 30; $('appbar').classList.toggl
 window.addEventListener('scroll', onScroll, { passive: true });
 
 /* ── 启动 ─────────────────────────────────────────────────── */
-async function reconnect(manual = false) {
+function reconnectOnForeground() {
+  if (foregroundReadStarted || opActive || opHidden() || !hasBridge()) return;
+  foregroundReadStarted = true;
+  const automaticRetry = !!statusErrorCode && canRetryStatus();
+  return reconnect(false, automaticRetry, hasNonretryableUnknown());
+}
+async function reconnect(manual = false, automaticRetry = false, foregroundRecheck = false) {
   if (opActive || opHidden() || !hasBridge()) return;
-  const s = await refresh();
-  if (!intentActive && ((s && s === freshStatus()) || savedOp())) return resumeOp(manual);
+  if (!manual && statusErrorCode && !canRetryStatus() && !foregroundRecheck) return;
+  const s = await refresh(false, manual, automaticRetry);
+  if (!foregroundRecheck && !intentActive && ((s && s === freshStatus()) || savedOp())) return resumeOp(manual);
 }
 $('staleBanner').onclick = () => reconnect(true);
 render();
 if (hasBridge() && !document.hidden) reconnect();
 const tick = () => {
   if (!hasBridge()) { if (S) invalidate(bridgeMessage()); return; }
-  if (opActive || refreshing || resuming || opHidden()) return;
+  if (opActive || refreshing || resuming || opHidden() || (statusErrorCode && !canRetryStatus())) return;
+  const automaticRetry = !!statusErrorCode && canRetryStatus();
   // If the first sample or V2 check failed, a later successful sample also needs a task-head read.
-  return !intentActive && (taskNotice || savedOp()) ? reconnect() : refresh();
+  return !intentActive && (taskNotice || savedOp()) ? reconnect(false, automaticRetry) : refresh(false, false, automaticRetry);
 };
 let timer = setInterval(tick, 5000);
 document.addEventListener('visibilitychange', () => {
-  clearInterval(timer); invalidate('页面可见性已变化，需重新读取状态');
+  clearInterval(timer);
+  if (document.hidden) {
+    foregroundReadStarted = false;
+    invalidate('页面可见性已变化，需重新读取状态');
+  }
+  else if (!foregroundReadStarted) invalidate('页面可见性已变化，需重新读取状态');
+  clearTimeout(startupPollTimer); startupPollTimer = null;
   if (document.hidden) return;
-  if (!opActive && hasBridge()) reconnect();
+  if (!opActive && hasBridge()) reconnectOnForeground();
   timer = setInterval(tick, 5000);
 });
 </script>

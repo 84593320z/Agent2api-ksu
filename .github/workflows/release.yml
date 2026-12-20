@@ -55,7 +55,7 @@ jobs:
           if [[ $GITHUB_REF_TYPE == tag ]]; then args=(--tag "$GITHUB_REF_NAME" --release-check); fi
           python3 scripts/verify-module.py --build "$RUNNER_TEMP/module-dist" "${args[@]}"
 
-      - name: Upload verified ZIP and SHA-256
+      - name: Upload verified ZIP, SHA-256 and checked tag provenance
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: verified-module
@@ -87,5 +87,105 @@ jobs:
           if [[ $GITHUB_REF_NAME == *-* ]]; then
             flags+=(--prerelease --latest=false)
           fi
+          # Run only this workflow's guard, never a script from the downloaded artifact.
+          # This is a last-moment check, not an atomic tag lock. Configure repository
+          # rules to prohibit release-tag updates/deletion before first publication;
+          # immutable releases are useful additional protection after publication only.
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          from urllib.parse import quote
+
+          def unique_object(pairs):
+              result = {}
+              for key, value in pairs:
+                  if key in result:
+                      raise ValueError("duplicate provenance/API field")
+                  result[key] = value
+              return result
+
+          def json_object(raw):
+              if len(raw) > 65536:
+                  raise ValueError("oversized provenance/API response")
+              value = json.loads(raw, object_pairs_hook=unique_object)
+              if not isinstance(value, dict):
+                  raise ValueError("expected provenance/API object")
+              return value
+
+          def object_id(value):
+              return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value)
+
+          def verify():
+              tag, repo = os.environ["GITHUB_REF_NAME"], os.environ["GITHUB_REPOSITORY"]
+              if (not re.fullmatch(r"v[0-9][0-9A-Za-z.+_-]{0,95}", tag)
+                      or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo)):
+                  raise ValueError("invalid release tag/repository")
+              proof = Path("release-provenance.json")
+              if proof.is_symlink() or not proof.is_file() or proof.stat().st_size > 2048:
+                  raise ValueError("missing or invalid checked release provenance")
+              checked = json_object(proof.read_bytes())
+              archive = Path(f"agent2api-ksu-{tag}.zip")
+              if (set(checked) != {"schema", "tag", "commit", "tag_object", "archive", "archive_sha256"}
+                      or type(checked["schema"]) is not int or checked["schema"] != 1
+                      or checked["tag"] != tag or checked["archive"] != archive.name
+                      or not all(object_id(checked[key]) for key in ("commit", "tag_object"))
+                      or not isinstance(checked["archive_sha256"], str)
+                      or not re.fullmatch(r"[0-9a-f]{64}", checked["archive_sha256"])
+                      or archive.is_symlink() or not archive.is_file()):
+                  raise ValueError("invalid checked release provenance")
+              digest = hashlib.sha256()
+              with archive.open("rb") as src:
+                  for block in iter(lambda: src.read(1024 * 1024), b""):
+                      digest.update(block)
+              if digest.hexdigest() != checked["archive_sha256"]:
+                  raise ValueError("release archive differs from checked provenance")
+
+              def api(endpoint):
+                  return json_object(subprocess.check_output(["gh", "api", "--method", "GET", endpoint], timeout=60))
+
+              def target(response):
+                  obj = response.get("object")
+                  if (not isinstance(obj, dict) or obj.get("type") not in ("commit", "tag")
+                          or not object_id(obj.get("sha"))):
+                      raise ValueError("invalid remote tag target")
+                  return {"type": obj["type"], "sha": obj["sha"]}
+
+              endpoint = f"repos/{repo}/git/ref/tags/{quote(tag, safe='')}"
+              def read_ref():
+                  response = api(endpoint)
+                  if response.get("ref") != "refs/tags/" + tag:
+                      raise ValueError("remote tag ref mismatch")
+                  return target(response)
+
+              ref = current = read_ref()
+              if ref["sha"] != checked["tag_object"]:
+                  raise ValueError("remote tag changed since release validation")
+              seen = set()
+              for _ in range(16):
+                  if current["type"] == "commit":
+                      break
+                  sha = current["sha"]
+                  if sha in seen:
+                      raise ValueError("cyclic remote annotated tag")
+                  seen.add(sha)
+                  response = api(f"repos/{repo}/git/tags/{sha}")
+                  if response.get("sha") != sha:
+                      raise ValueError("remote annotated tag object mismatch")
+                  current = target(response)
+              else:
+                  raise ValueError("remote annotated tag chain is too deep")
+              if current["sha"] != checked["commit"] or read_ref() != ref:
+                  raise ValueError("remote tag commit changed since release validation")
+              print(f"Verified remote release tag {tag}: {current['sha']}")
+
+          try:
+              verify()
+          except (KeyError, ValueError, OSError, subprocess.SubprocessError) as error:
+              raise SystemExit(f"release provenance check failed: {error}")
+          PY
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "$GITHUB_REF_NAME" --generate-notes "${flags[@]}" "$zip" "$zip.sha256"

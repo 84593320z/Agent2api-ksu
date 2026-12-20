@@ -321,6 +321,7 @@ function adoptPluginPages(data) {
   for (const [key, page] of next) pluginPages.set(key, page);
   // 交给侧边栏模型（它负责「新菜单补进哪一组」与落盘校验）
   window.wbSidebarLayout?.setDynamicMenus?.([...pluginPages.values()]);
+  // 动态菜单更新只重画导航，不能重新执行初始页恢复而覆盖当前页。
   renderSidebar();
   window.wbCheckin?.invalidate?.();
   // 当前正停在某个插件页、而它刚被卸载：退回默认页，别让用户对着一块空白
@@ -452,9 +453,13 @@ function pluginPageUrl(page) {
  * 「切页即干净」—— 与「切走时清空」是同一条纪律的两面。
  *
  * ── 令牌怎么给 ──────────────────────────────────────────────
- * iframe 加载的是网关地址，跨源、带不上 cookie。所以 `load` 之后用
+ * iframe 加载的是网关地址；桌面壳与它跨源，带不上 cookie。所以 `load` 之后用
  * `postMessage` 把面板令牌递进去（不用 URL 参数：那会进 referrer 与历史）。
  * 插件页面按 `agent2api:panel-credentials` 这条消息取令牌。
+ *
+ * 插件页面是受信任的管理扩展，不是第三方沙箱内容：Web 模式下它可能与
+ * 宿主同源，且会收到管理 API 凭证。这里不能盲目加 `sandbox`，否则会破坏
+ * 现有插件 API；因此只应安装可信来源的插件包。
  */
 function showPluginPage(key, { persist = true } = {}) {
   const page = pluginPages.get(key);
@@ -508,11 +513,14 @@ function clearPluginPage() {
 async function pushPanelToken(target) {
   if (!target) return;
   try {
+    const expected = currentPluginFrame();
+    if (!expected || target !== expected.target || !apiTargetMatches(expected.origin)) return;
     const headers = await api.directCredentials?.();
     if (!headers) return;
-    const base = api.target?.base || window.wbPortPanel?.gatewayBase?.();
-    if (!base || target !== pluginPageHost()?.querySelector('iframe')?.contentWindow) return;
-    target.postMessage({ type: 'agent2api:panel-credentials', headers }, new URL(base).origin);
+    const current = currentPluginFrame();
+    if (!current || current.frame !== expected.frame || current.target !== target
+      || current.origin !== expected.origin || !apiTargetMatches(current.origin)) return;
+    target.postMessage({ type: 'agent2api:panel-credentials', headers }, expected.origin);
   } catch {
     /* 没有凭证就不传 */
   }
@@ -536,13 +544,55 @@ async function pushPanelToken(target) {
 function pushPanelTheme(target) {
   if (!target || typeof target.postMessage !== 'function') return;
   try {
-    if (target !== pluginPageHost()?.querySelector('iframe')?.contentWindow) return;
+    const current = currentPluginFrame();
+    if (!current || target !== current.target) return;
     const mode = readPreference('workbuddy-desktop-theme') || 'system';
-    const base = api.target?.base || window.wbPortPanel?.gatewayBase?.() || window.location.href;
-    target.postMessage({ type: 'agent2api:panel-theme', theme: mode }, new URL(base).origin);
+    target.postMessage({ type: 'agent2api:panel-theme', theme: mode }, current.origin);
   } catch {
     /* 目标已销毁：下次打开会再推一次 */
   }
+}
+
+// An origin check alone also accepts same-origin siblings and stale frames;
+// a source check alone still accepts the current frame after foreign navigation.
+// Require both at the message boundary, before invoking a credential/theme bridge.
+function pluginGatewayOrigin() {
+  try {
+    // Plugin URLs are built from gatewayBase (or the web panel's own origin).
+    // Do not use api.target.base here: it may be refreshed independently and
+    // must not authorize a frame whose configured URL points elsewhere.
+    const base = window.wbPortPanel?.gatewayBase?.()
+      || (isWebPanel() ? window.location.href : '');
+    if (!base) return '';
+    const url = new URL(base);
+    return url.protocol === 'http:' || url.protocol === 'https:' ? url.origin : '';
+  } catch { return ''; }
+}
+
+function apiTargetMatches(origin) {
+  const base = api?.target?.base;
+  if (base == null) return true;
+  if (typeof base !== 'string' || !base) return false;
+  try {
+    const url = new URL(base);
+    return (url.protocol === 'http:' || url.protocol === 'https:') && url.origin === origin;
+  } catch { return false; }
+}
+
+function currentPluginFrame() {
+  const frame = pluginPageHost()?.querySelector('iframe');
+  const target = frame?.contentWindow;
+  if (!frame || !target) return null;
+  const origin = pluginGatewayOrigin();
+  let frameOrigin = '';
+  try { frameOrigin = new URL(frame.src, window.location.href).origin; } catch { /* reject */ }
+  return origin && frameOrigin === origin ? { frame, target, origin } : null;
+}
+
+function isCurrentPluginMessage(event) {
+  const current = currentPluginFrame();
+  return !!current && event?.source === current.target
+    && typeof event?.origin === 'string' && event.origin === current.origin;
 }
 
 /**
@@ -555,19 +605,19 @@ function pushPanelTheme(target) {
  *     是主路径，`load` 那次是页面重新加载后的补发。
  *   · `agent2api:request-theme` —— 插件页主动索取主题模式。与凭证同一套时序
  *     理由：页面首帧就要正确的深浅，不能等宿主的 `load`。
- *   · `agent2api:open-zcode-plans` —— 插件页的「活动福利」行要打开宿主的套餐
+ *   · `agent2api:open-zcode-plans` —— 当前插件页的「活动福利」行要打开宿主的套餐
  *     明细弹窗（`wbZcodePlans` 是 React 岛，iframe 里拿不到）。让插件页自己
  *     重画一份弹窗等于把那个界面复制一遍，两份会各自漂移。
+ *
+ * 所有三种消息都要求 `event.source` 是当前 iframe，且 `event.origin` 等于
+ * 当前网关 origin；旧 iframe、同源兄弟窗口、`null`/缺失 origin 都会被忽略。
  */
 function onPluginMessage(event) {
   const data = event.data;
   if (!data || typeof data !== 'object') return;
+  if (!isCurrentPluginMessage(event)) return;
   if (data.type === 'agent2api:request-credentials') {
-    // 回给发消息的那个 frame（可能是插件页，也可能是将来的其它嵌入方）
-    const source = event.source;
-    if (source && typeof source.postMessage === 'function') {
-      void pushPanelToken(source);
-    }
+    void pushPanelToken(event.source);
     return;
   }
   if (data.type === 'agent2api:request-theme') {
@@ -1273,6 +1323,7 @@ function renderAccountsView() {
 
 let refreshRequested = 0;
 let refreshTask = null;
+let lastSessionRev = '';
 let refreshStatus = { pending: false, error: '' };
 const refreshListeners = new Set();
 
@@ -1343,12 +1394,17 @@ function applyAccounts(next, redraw = true) {
     return JSON.stringify({ ...fields, sorting: order });
   };
   const accountsUnchanged = compare(previous) === compare(cleanNext);
-  if (accountsUnchanged && !sidecarChanged) return false;
+  if (accountsUnchanged && !sidecarChanged) {
+    if (redraw && refreshStatus.error) publishRefreshStatus({ error: '' });
+    return false;
+  }
   if (accountsUnchanged) {
     state = { ...state, ...nextSidecars };
     if (iconsChanged) {
       window.wbCheckin?.invalidate?.();
-      publishRefreshStatus({});
+      publishRefreshStatus({ error: '' });
+    } else if (redraw && refreshStatus.error) {
+      publishRefreshStatus({ error: '' });
     }
     return true;
   }
@@ -1365,6 +1421,59 @@ function applyAccounts(next, redraw = true) {
     renderTopbarStatus();
     publishRefreshStatus({ error: '' });
   }
+  return true;
+}
+
+function applySessionSnapshot(rawNext) {
+  if (!rawNext || typeof rawNext !== 'object') {
+    throw new Error(wbI18n.t('账号列表响应异常'));
+  }
+  if (rawNext.unchanged === true && state && Array.isArray(state.accounts?.accounts)) {
+    if (typeof rawNext.rev === 'string' && rawNext.rev) lastSessionRev = rawNext.rev;
+    stateError = '';
+    publishRefreshStatus({ error: '' });
+    markInitialLoadSettled();
+    return true;
+  }
+  if (!Array.isArray(rawNext.accounts?.accounts)) {
+    throw new Error(wbI18n.t('账号列表响应异常'));
+  }
+  if (typeof rawNext.rev === 'string' && rawNext.rev) lastSessionRev = rawNext.rev;
+  const iconSource = state?.providerIcons && typeof state?.providerIconsRev === 'string' && state.providerIconsRev
+    ? { rev: state.providerIconsRev, icons: state.providerIcons }
+    : persistedProviderIcons;
+  const previousState = state;
+  const next = rawNext.providerIconsUnchanged === true && iconSource?.icons
+    ? { ...rawNext, providerIcons: iconSource.icons }
+    : rawNext;
+  if (next.providerIconsUnchanged !== true && typeof next.providerIconsRev === 'string' && next.providerIconsRev
+    && next.providerIcons && typeof next.providerIcons === 'object' && !Array.isArray(next.providerIcons)) {
+    persistedProviderIcons = { rev: next.providerIconsRev, icons: next.providerIcons };
+    writeCachedProviderIcons(next.providerIconsRev, next.providerIcons);
+  }
+  const previousAccounts = state?.accounts;
+  applyAccounts(next.accounts, false);
+  const accounts = state.accounts;
+  state = { ...next, accounts };
+  if (previousState && (previousState.pluginStartup !== next.pluginStartup
+    && JSON.stringify(previousState.pluginStartup) !== JSON.stringify(next.pluginStartup)
+    || previousState.providerIcons !== next.providerIcons
+    && JSON.stringify(previousState.providerIcons) !== JSON.stringify(next.providerIcons))) {
+    window.wbCheckin?.invalidate?.();
+  }
+  stateError = '';
+  const validIds = new Set(accounts.accounts.map(account => account.id));
+  window.wbAccountsView?.refreshCaches(validIds);
+  renderGateway();
+  renderModels();
+  renderProxyStatus();
+  renderTopbarStatus();
+  if (accounts !== previousAccounts) renderAccountsView();
+  publishRefreshStatus({ error: '' });
+  if (Array.isArray(next.claimVerificationPending) && next.claimVerificationPending.length > 0) {
+    window.wbZcodeClaimVerification?.wake?.(next.claimVerificationPending);
+  }
+  markInitialLoadSettled();
   return true;
 }
 
@@ -1386,41 +1495,14 @@ function refresh({ force = true } = {}) {
         const cachedIconsRev = iconSource?.icons && typeof iconSource.rev === 'string' && iconSource.rev
           ? iconSource.rev
           : '';
-        const rawNext = await api.getState(cachedIconsRev ? { iconsRev: cachedIconsRev } : undefined);
-        if (!rawNext || typeof rawNext !== 'object' || !Array.isArray(rawNext.accounts?.accounts)) {
-          throw new Error(wbI18n.t('账号列表响应异常'));
+        const query = { models: '0' };
+        if (cachedIconsRev) query.iconsRev = cachedIconsRev;
+        if (lastSessionRev && cachedIconsRev && state && Array.isArray(state.accounts?.accounts)) {
+          query.rev = lastSessionRev;
         }
+        const rawNext = await api.getState(query);
         if (completed !== refreshRequested) continue;
-        const previousState = state;
-        const next = rawNext.providerIconsUnchanged === true && iconSource?.icons
-          ? { ...rawNext, providerIcons: iconSource.icons }
-          : rawNext;
-        if (next.providerIconsUnchanged !== true && typeof next.providerIconsRev === 'string' && next.providerIconsRev
-          && next.providerIcons && typeof next.providerIcons === 'object' && !Array.isArray(next.providerIcons)) {
-          persistedProviderIcons = { rev: next.providerIconsRev, icons: next.providerIcons };
-          writeCachedProviderIcons(next.providerIconsRev, next.providerIcons);
-        }
-        const previousAccounts = state?.accounts;
-        applyAccounts(next.accounts, false);
-        const accounts = state.accounts;
-        state = { ...next, accounts };
-        if (previousState && (previousState.pluginStartup !== next.pluginStartup
-          && JSON.stringify(previousState.pluginStartup) !== JSON.stringify(next.pluginStartup)
-          || previousState.providerIcons !== next.providerIcons
-          && JSON.stringify(previousState.providerIcons) !== JSON.stringify(next.providerIcons))) {
-          window.wbCheckin?.invalidate?.();
-        }
-        stateError = '';
-        const validIds = new Set(accounts.accounts.map(account => account.id));
-        window.wbAccountsView?.refreshCaches(validIds);
-        renderGateway();
-        renderModels();
-        renderProxyStatus();
-        renderTopbarStatus();
-        if (accounts !== previousAccounts) renderAccountsView();
-        publishRefreshStatus({ error: '' });
-        applied = true;
-        markInitialLoadSettled();
+        applied = applySessionSnapshot(rawNext);
       } catch (error) {
         if (completed !== refreshRequested) continue;
         applied = false;
@@ -1518,6 +1600,22 @@ applyZoom(storedZoom());
  *
  * 也不能挪进 DOMContentLoaded：那会让首帧闪一下空侧边栏。
  */
+/**
+ * 初始页解析（与 desktop-shell::resolveInitialPage 同源规则）：在 renderSidebar 前
+ * 先定好 currentPage，避免首帧同步绘制把刚按记忆激活的页面重新冲回「报表」。
+ */
+function restoredPage() {
+  const saved = readPreference(PAGE_KEY) || 'overview';
+  if (saved.startsWith(PLUGIN_PAGE_PREFIX)) pendingPluginPage = saved;
+  const sidebar = sidebarApi();
+  const layout = sidebar?.readLayout?.();
+  if (!layout || !sidebar) return saved;
+  if (sidebar.isVisible(layout, saved)) return saved;
+  return sidebar.firstVisibleKey(layout) || saved;
+}
+const initialPage = restoredPage();
+currentPage = PAGES.includes(initialPage) ? initialPage : 'overview';
+
 renderSidebar();
 
 /**
@@ -1546,9 +1644,19 @@ window.addEventListener('wb:sidebar-layout', () => {
 });
 
 api.onStateChanged(next => {
-  if (!next?.accounts && !next?.session && !next?.health) return;
-  // 账号页由实时通知负责补读；其他页面仍使用共享状态刷新。
-  if (currentPage !== 'accounts') void refresh();
+  if (!next) return;
+  // 账号页由实时通知负责补读；其他页面复用推送快照或触发轻量刷新。
+  if (currentPage === 'accounts') return;
+  if (next.refreshNeeded) {
+    void refresh({ force: true });
+    return;
+  }
+  if (!next.accounts && !next.session && !next.health) return;
+  if (Array.isArray(next.accounts?.accounts)) {
+    applySessionSnapshot(next);
+    return;
+  }
+  void refresh({ force: false });
 });
 
 // ─── 共享给子模块（账号视图 / 词表面板 / 日志面板 / 账号设置面板）───
@@ -1609,16 +1717,7 @@ window.wbApp = {
 // 隐藏了。停在一个侧边栏里找不到入口的页面上，看起来就像页面丢了 —— 这时落到
 // 第一个可见页。一个菜单都不剩时保持原值（那种情况下用户会看到侧边栏的提示语，
 // 页面本身仍是可用的，没必要再猜一个）。
-function restoredPage() {
-  const saved = readPreference(PAGE_KEY) || 'overview';
-  if (saved.startsWith(PLUGIN_PAGE_PREFIX)) pendingPluginPage = saved;
-  const sidebar = sidebarApi();
-  const layout = sidebar?.readLayout?.();
-  if (!layout || !sidebar) return saved;
-  if (sidebar.isVisible(layout, saved)) return saved;
-  return sidebar.firstVisibleKey(layout) || saved;
-}
-const initialPage = restoredPage();
+// restoredPage 已在首帧 renderSidebar 前执行（见上文）。
 function notifyWindowReady() {
   if (!api?.windowReady) return;
   let sent = false;
@@ -1646,13 +1745,18 @@ async function restoreInitialPage() {
   window.dispatchEvent(new Event('wb:app-ready'));
   notifyWindowReady();
 }
-if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', () => { void restoreInitialPage(); }, { once: true });
-} else {
-  void restoreInitialPage();
+// app.js 是静态 defer 脚本：DOMContentLoaded 会等待它和后续 defer/module 脚本执行完。
+// interactive 只说明文档解析结束，不代表后续面板脚本已加载；不能用 timer 抢先初始化。
+function whenDomReady(fn) {
+  if (document.readyState === 'complete') {
+    fn();
+    return;
+  }
+  document.addEventListener('DOMContentLoaded', fn, { once: true });
 }
+whenDomReady(() => { void restoreInitialPage(); });
 
-refresh();
+refresh({ force: false });
 
 /**
  * 启动即与库对齐一次侧边栏布局。
@@ -1702,7 +1806,7 @@ function restorePortPanel() {
  *
  * 面板的 load() 同样只读缓存，所以这里这一下不会和它重复请求。
  */
-document.addEventListener('DOMContentLoaded', () => {
+function runUpgradeAndPostInit() {
   // 数据结构升级：这次更新把数据存储换成了单个 SQLite 库，启动时后端只探测
   // 「还有没有旧文件没搬进库」，有待迁移就直接导入（**不弹窗** —— 升级没有
   // 选项也不能取消，弹窗只是多余的一道坎）。它关系到账号是否为空，保持尽早跑。
@@ -1712,7 +1816,8 @@ document.addEventListener('DOMContentLoaded', () => {
     void window.wbUpdatePanel?.syncFromCache?.();
     if (api.target) void window.wbClientUpdatePanel?.syncOnStartup?.();
   });
-}, { once: true });
+}
+whenDomReady(runUpgradeAndPostInit);
 
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) return;
@@ -1750,11 +1855,10 @@ setInterval(() => {
   }
 }, 20_000);
 
-// 「软件版本检查」结果的轮询：读**后端缓存**，不自己打 GitHub。
+// 「软件版本检查」结果的轮询：读**后端缓存**，不直接发公网检查请求。
 //
-// 真正的检查在后端定时任务里跑（定时任务页的「软件版本检查」，默认每 20 分钟一次，
-// 排期与结果都持久化在库里）；这里只是读一次缓存来亮/灭侧栏徽标与弹更新弹窗 ——
-// 匿名限额 60 次/小时且**按出口 IP 计**，前端再自己查一遍就是白白多花一份额度。
+// 真正的检查在后端定时任务里跑（定时任务页的「软件检查更新」，默认每 60 分钟一次，
+// 排期与结果都持久化在库里）；这里只是读一次缓存来亮/灭侧栏徽标与弹更新弹窗。
 //
 // ── 为什么是自适应节奏而不是固定 1 分钟 ──────────────────────
 // 首屏可能正好落在「后端刚起、定时任务那一轮还在跑」的窗口里：这时缓存还没有

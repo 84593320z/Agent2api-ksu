@@ -210,12 +210,11 @@ test('plugin theme is sent only to the current iframe at the gateway origin', ()
   const match = appSource.match(/function pushPanelTheme\(target\) \{[\s\S]*?^\}/m);
   assert.ok(match, 'theme bridge source exists');
   const sent = [], frame = { postMessage: (...args) => sent.push(args) };
-  let hosted = frame;
+  const current = { src: origin + '/plugins/example/ui', contentWindow: frame };
   const context = vm.createContext({
-    pluginPageHost: () => ({ querySelector: () => hosted ? { contentWindow: hosted } : null }),
+    currentPluginFrame: () => current.contentWindow === frame ? { frame: current, target: frame, origin } : null,
     readPreference: () => 'dark',
-    api: { target: { base: origin + '/' } },
-    window: { location: { href: origin + '/index.html' } }, URL,
+    window: {},
   });
   vm.runInContext(match[0], context);
   context.pushPanelTheme(frame);
@@ -223,9 +222,185 @@ test('plugin theme is sent only to the current iframe at the gateway origin', ()
   assert.deepEqual({ ...sent[0][0] }, { type: 'agent2api:panel-theme', theme: 'dark' });
   assert.equal(sent[0][1], origin);
   context.pushPanelTheme({ postMessage: (...args) => sent.push(args) });
-  hosted = null;
+  current.contentWindow = null;
   context.pushPanelTheme(frame);
   assert.equal(sent.length, 1);
+});
+
+const pluginMessageSource = appSource.match(
+  /function pluginGatewayOrigin\(\) \{[\s\S]*?window\.addEventListener\('message', onPluginMessage\);/,
+)[0];
+
+function pluginMessageHarness({ base = origin, gatewayBase = null, web = false } = {}) {
+  const plans = [], bridgeCalls = [];
+  let hosted = { src: origin + '/plugins/example/ui', contentWindow: { postMessage() {} } };
+  const window = {
+    location: { href: origin + '/index.html' },
+    wbPortPanel: gatewayBase ? { gatewayBase: () => gatewayBase } : undefined,
+    wbZcodePlans: { open: value => plans.push({ ...value }) },
+    addEventListener(type, listener) { if (type === 'message') this.message = listener; },
+  };
+  const api = { platform: web ? 'web' : 'desktop', target: base ? { base } : {} };
+  const context = vm.createContext({
+    window, api, URL, isWebPanel: () => web,
+    pluginPageHost: () => ({ querySelector: () => hosted }),
+    pushPanelToken: target => bridgeCalls.push(['credentials', target]),
+    pushPanelTheme: target => bridgeCalls.push(['theme', target]),
+  });
+  vm.runInContext(pluginMessageSource, context);
+  return {
+    get frame() { return hosted.contentWindow; },
+    replaceFrame(frame, src = origin + '/plugins/example/next') { hosted = { src, contentWindow: frame }; },
+    send(source, eventOrigin, data) {
+      context.onPluginMessage({ source, origin: eventOrigin, data });
+    },
+    plans, bridgeCalls, window,
+  };
+}
+
+test('plugin bridge accepts only current frame and exact web gateway origin', () => {
+  const h = pluginMessageHarness({ web: true });
+  const first = h.frame;
+  h.send(first, origin, { type: 'agent2api:request-credentials' });
+  h.send(first, origin, { type: 'agent2api:request-theme' });
+  h.send(first, origin, { type: 'agent2api:open-zcode-plans', accountId: 'acct-1', name: 'One' });
+  assert.deepEqual(h.bridgeCalls, [['credentials', first], ['theme', first]]);
+  assert.deepEqual(h.plans, [{ id: 'acct-1', name: 'One' }]);
+
+  const sibling = { postMessage() {} };
+  for (const [source, eventOrigin] of [
+    [sibling, origin],
+    [first, 'https://evil.example.test'],
+    [first, 'null'],
+    [first, undefined],
+  ]) {
+    h.send(source, eventOrigin, { type: 'agent2api:request-credentials' });
+    h.send(source, eventOrigin, { type: 'agent2api:request-theme' });
+    h.send(source, eventOrigin, { type: 'agent2api:open-zcode-plans', accountId: 'bad' });
+  }
+  assert.deepEqual(h.bridgeCalls, [['credentials', first], ['theme', first]]);
+  assert.deepEqual(h.plans, [{ id: 'acct-1', name: 'One' }]);
+
+  const second = { postMessage() {} };
+  h.replaceFrame(second);
+  h.send(first, origin, { type: 'agent2api:open-zcode-plans', accountId: 'stale' });
+  h.send(second, origin, { type: 'agent2api:open-zcode-plans', accountId: 'acct-2' });
+  assert.deepEqual(h.plans, [{ id: 'acct-1', name: 'One' }, { id: 'acct-2', name: undefined }]);
+
+  h.replaceFrame({ postMessage() {} }, 'https://foreign.example.test/plugins/example');
+  h.send(h.frame, 'https://foreign.example.test', { type: 'agent2api:open-zcode-plans', accountId: 'foreign' });
+  assert.equal(h.plans.length, 2, 'a frame URL outside the configured gateway origin is never trusted');
+});
+
+test('plugin bridge uses the desktop gatewayBase when the API target has no base', () => {
+  const gateway = 'http://127.0.0.1:3065';
+  const h = pluginMessageHarness({ base: null, gatewayBase: gateway });
+  h.replaceFrame(h.frame, gateway + '/plugins/example/ui');
+  h.send(h.frame, gateway, { type: 'agent2api:open-zcode-plans', accountId: 'desktop' });
+  h.send(h.frame, origin, { type: 'agent2api:open-zcode-plans', accountId: 'wrong-origin' });
+  assert.deepEqual(h.plans, [{ id: 'desktop', name: undefined }]);
+});
+
+test('plugin bridge fails closed when desktop gateway origin is unavailable', () => {
+  const h = pluginMessageHarness({ base: null, gatewayBase: null });
+  h.replaceFrame(h.frame, origin + '/plugins/example/ui');
+  h.send(h.frame, origin, { type: 'agent2api:open-zcode-plans', accountId: 'unconfigured' });
+  assert.deepEqual(h.plans, []);
+});
+
+test('plugin bridge rejects malformed and non-HTTP gateway origins for every verb', () => {
+  for (const gatewayBase of ['not a URL', 'null', 'file:///tmp/plugin', 'data:text/html,hello', 'tauri://localhost']) {
+    const h = pluginMessageHarness({ base: null, gatewayBase });
+    for (const eventOrigin of [origin, 'null', undefined, '']) {
+      h.send(h.frame, eventOrigin, { type: 'agent2api:request-credentials' });
+      h.send(h.frame, eventOrigin, { type: 'agent2api:request-theme' });
+      h.send(h.frame, eventOrigin, { type: 'agent2api:open-zcode-plans', accountId: 'rejected' });
+    }
+    assert.deepEqual(h.plans, []);
+    assert.deepEqual(h.bridgeCalls, []);
+  }
+});
+
+test('plugin credentials revalidate the frame and gateway after the async bridge', async () => {
+  const push = appSource.match(/async function pushPanelToken\(target\) \{[\s\S]*?^\}/m)[0];
+  for (const change of ['none', 'frame', 'gateway', 'src', 'target-after']) {
+    const sent = [], frameWindow = { postMessage: (...args) => sent.push(args) };
+    const original = { src: origin + '/plugins/example/ui', contentWindow: frameWindow };
+    let hosted = original, gatewayBase = origin, finish, calls = 0;
+    const target = { base: origin };
+    const context = vm.createContext({
+      URL, isWebPanel: () => false,
+      pluginPageHost: () => ({ querySelector: () => hosted }),
+      api: { target, directCredentials() { calls++; return new Promise(resolve => { finish = resolve; }); } },
+      window: {
+        location: { href: 'tauri://localhost/index.html' },
+        wbPortPanel: { gatewayBase: () => gatewayBase }, addEventListener() {},
+      },
+    });
+    vm.runInContext(push + '\n' + pluginMessageSource, context);
+    const pending = context.pushPanelToken(frameWindow);
+    assert.equal(calls, 1);
+    if (change === 'frame') hosted = { ...original, contentWindow: { postMessage() {} } };
+    if (change === 'gateway') gatewayBase = 'http://127.0.0.1:4999';
+    if (change === 'src') original.src = 'https://foreign.example.test/plugins/example/ui';
+    if (change === 'target-after') target.base = 'http://127.0.0.1:4999';
+    finish({ Authorization: 'Bearer fixture' });
+    await pending;
+    assert.equal(sent.length, change === 'none' ? 1 : 0, change);
+    if (sent.length) {
+      assert.equal(sent[0][1], origin);
+      assert.deepEqual({ ...sent[0][0] }, {
+        type: 'agent2api:panel-credentials', headers: { Authorization: 'Bearer fixture' },
+      });
+    }
+    await context.pushPanelToken({ postMessage() {} });
+    assert.equal(calls, 1, 'a rejected target never fetches credentials');
+  }
+});
+
+test('plugin credentials reject an explicit mismatched or invalid API target before requesting headers', async () => {
+  const push = appSource.match(/async function pushPanelToken\(target\) \{[\s\S]*?^\}/m)[0];
+  for (const base of ['http://127.0.0.1:4999', 'not a URL', 'file:///tmp/api', 'tauri://localhost', '']) {
+    let calls = 0;
+    const frameWindow = { postMessage() { assert.fail('must not send credentials'); } };
+    const hosted = { src: origin + '/plugins/example/ui', contentWindow: frameWindow };
+    const context = vm.createContext({
+      URL, isWebPanel: () => false,
+      pluginPageHost: () => ({ querySelector: () => hosted }),
+      api: { target: { base }, directCredentials() { calls++; return Promise.resolve({ Authorization: 'fixture' }); } },
+      window: {
+        location: { href: 'tauri://localhost/index.html' },
+        wbPortPanel: { gatewayBase: () => origin }, addEventListener() {},
+      },
+    });
+    vm.runInNewContext(push + '\n' + pluginMessageSource, context);
+    await context.pushPanelToken(frameWindow);
+    assert.equal(calls, 0, base);
+  }
+});
+
+test('plugin credentials allow a matching explicit API target and an absent API target base', async () => {
+  const push = appSource.match(/async function pushPanelToken\(target\) \{[\s\S]*?^\}/m)[0];
+  for (const target of [{ base: origin }, {}]) {
+    const sent = [];
+    const frameWindow = { postMessage: (...args) => sent.push(args) };
+    const hosted = { src: origin + '/plugins/example/ui', contentWindow: frameWindow };
+    let calls = 0;
+    const context = vm.createContext({
+      URL, isWebPanel: () => false,
+      pluginPageHost: () => ({ querySelector: () => hosted }),
+      api: { target, directCredentials() { calls++; return Promise.resolve({ Authorization: 'fixture' }); } },
+      window: {
+        location: { href: 'tauri://localhost/index.html' },
+        wbPortPanel: { gatewayBase: () => origin }, addEventListener() {},
+      },
+    });
+    vm.runInNewContext(push + '\n' + pluginMessageSource, context);
+    await context.pushPanelToken(frameWindow);
+    assert.equal(calls, 1);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0][1], origin);
+  }
 });
 
 test('mobile theme defines the tokens consumed by upstream mobile styles', () => {
@@ -241,7 +416,8 @@ const snapshot = { packs: [{ id: 'example', ui: [{ id: 'sample', url: '/example'
 
 // Run the unmodified startup sequence with a fake shell and bridge. No iframe load,
 // poll timer, external request or browser storage is involved.
-function desktop({ storage = 'normal', saved = 'overview', checkUpdate = false } = {}) {
+function desktop({ storage = 'normal', saved = 'overview', checkUpdate = false,
+  readyState = 'loading', autoDomReady = true } = {}) {
   const values = new Map([[pageKey, saved], ['workbuddy-desktop-theme', 'system']]);
   const frames = [], renders = [], saves = [], zoom = [], timers = [];
   const localStorage = {
@@ -260,7 +436,7 @@ function desktop({ storage = 'normal', saved = 'overview', checkUpdate = false }
   const media = new EventTarget();
   const host = { querySelector: () => null, appendChild: frame => frames.push(frame) };
   const document = Object.assign(new EventTarget(), {
-    readyState: 'loading', documentElement: { dataset: {}, style: {} },
+    readyState, documentElement: { dataset: {}, style: {} },
     getElementById: () => null, querySelectorAll: () => [], querySelector: () => host,
     createElement: () => ({ dataset: {}, setAttribute() {}, addEventListener() {} }),
   });
@@ -280,19 +456,40 @@ function desktop({ storage = 'normal', saved = 'overview', checkUpdate = false }
   });
   vm.runInContext(earlyTheme, context);
   vm.runInContext(sidebarSource, context);
-  vm.runInContext(appSource, context);
   const ready = new Promise(resolve => window.addEventListener('wb:app-ready', resolve, { once: true }));
-  document.dispatchEvent(new Event('DOMContentLoaded'));
-  async function startMenus() {
-    // A tray check may complete after several cross-context microtasks.
-    await ready;
+  vm.runInContext(appSource, context);
+  if (autoDomReady) document.dispatchEvent(new Event('DOMContentLoaded'));
+  function runTimers() {
     const pending = [];
     while (timers.length) pending.push(timers.shift()());
     return Promise.all(pending);
   }
+  async function startMenus() {
+    // A tray check may complete after several cross-context microtasks.
+    await ready;
+    return runTimers();
+  }
   return { app: window.wbApp, sidebar: window.wbSidebarLayout, bridge, values, frames, renders,
-    saves, media, zoom, document, context, startMenus };
+    saves, media, zoom, document, window, context, ready, runTimers, startMenus };
 }
+
+test('interactive startup waits for deferred dependencies and runs once at DOMContentLoaded', async () => {
+  const d = desktop({ readyState: 'interactive', autoDomReady: false });
+  let appReady = 0, upgradeChecks = 0;
+  d.window.addEventListener('wb:app-ready', () => { appReady++; });
+  // The event loop can run timers while the next defer script is still loading.
+  await d.runTimers();
+  assert.equal(appReady, 0, 'interactive is not evidence that later defer scripts have run');
+  d.window.wbUpgradePanel = { check() { upgradeChecks++; } };
+  d.document.dispatchEvent(new Event('DOMContentLoaded'));
+  await d.ready;
+  assert.equal(appReady, 1);
+  assert.equal(upgradeChecks, 1, 'the late upgrade panel must receive its startup check');
+  await d.runTimers();
+  d.document.dispatchEvent(new Event('DOMContentLoaded'));
+  assert.equal(appReady, 1);
+  assert.equal(upgradeChecks, 1, 'initialization stays one-shot');
+});
 
 test('desktop startup, display preferences and navigation tolerate blocked reads and full storage', async () => {
   for (const storage of ['normal', 'blocked', 'full']) {
@@ -380,6 +577,25 @@ test('removing the current plugin drops its menu and exits the plugin page', asy
   assert.equal(app.currentPage, 'overview');
   assert.equal(sidebar.menuOf(pluginKey), undefined);
   assert.equal(sidebar.locate(sidebar.readLayout(), pluginKey), null);
+});
+
+test('plugin and layout updates preserve active navigation without rereading stored initial page', async () => {
+  for (const storage of ['normal', 'blocked', 'full']) {
+    const d = desktop({ storage, saved: 'docs' });
+    await d.app.refreshPluginPages(snapshot);
+    d.app.showPage(pluginKey, { persist: false });
+    assert.equal(d.app.currentPage, pluginKey);
+    // Dispatch in the VM: window is the actual navigation event target.
+    vm.runInContext("window.dispatchEvent(new Event('wb:sidebar-layout'))", d.context);
+    assert.equal(d.app.currentPage, pluginKey, storage);
+    const renamed = structuredClone(snapshot);
+    renamed.packs[0].ui[0].title = 'Renamed plugin';
+    await d.app.refreshPluginPages(renamed);
+    assert.equal(d.app.currentPage, pluginKey, storage);
+    d.app.showPage('settings', { persist: false });
+    vm.runInContext("window.dispatchEvent(new Event('wb:sidebar-layout'))", d.context);
+    assert.equal(d.app.currentPage, 'settings', storage);
+  }
 });
 
 test('initial plugin restoration waits for both responses and respects hiding, navigation and tray intent', async () => {

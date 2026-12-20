@@ -369,6 +369,46 @@ class Lifecycle(unittest.TestCase):
         must_not grep -q '^signal' "$D/trace"
         ''')
 
+    def test_boot_retries_only_incomplete_proc_reads_once_and_rechecks_stop_intent(self):
+        trace, _ = self.shell(r'''
+        _boot_start=1; _before_stop=absent; A2A_AUTOSTART=1; n=0
+        A2A_AUTOSTART=0; must_not boot_still_requested
+        A2A_AUTOSTART=1; must boot_still_requested
+        quiescent() { n=$((n+1)); if [ "$n" = 1 ]; then _quiet_reason=fd_list; return 3; fi; _quiet_reason=; return 0; }
+        sleep() { must test "$1" = 1; trace retry-wait; }
+        must start_quiet; must test "$n" = 2; must grep -qx retry-wait "$D/trace"
+        n=0; sleep() { trace forbidden-wait; }
+        quiescent() { n=$((n+1)); _quiet_reason=db_open; return 1; }
+        must_not start_quiet; must test "$n" = 1; must_not grep -qx forbidden-wait "$D/trace"
+        n=0; _boot_start=0
+        quiescent() { n=$((n+1)); _quiet_reason=fd_list; return 3; }
+        must_not start_quiet; must test "$n" = 1
+        n=0; _boot_start=1; sleep() { : > "$STOPF"; }
+        quiescent() { n=$((n+1)); _quiet_reason=fd_target; return 3; }
+        must_not start_quiet; must test "$n" = 1; must test "$_quiet_reason" = stop_requested
+        ''')
+        self.assertEqual(trace.count('retry-wait'), 1)
+        self.assertNotIn('forbidden-wait', trace)
+
+    def test_boot_wait_releases_handoff_and_stops_observing_when_settings_change(self):
+        trace, out = self.shell(r'''
+        SUP_REF='411 9'; _start_wait_lock=1; _before_stop=absent; rc=0
+        owned_ref() { echo "$SUP_REF"; }
+        lock_drop() { trace "lock-drop $1"; }
+        boot_still_requested() { _boot_request_reason=autostart_off; trace boot-setting-changed; return 1; }
+        mono_ms() { echo 1000; }
+        remaining_ms() { echo 10000; }
+        wait_healthy 30 '' "$SUP_REF" '' handoff 1 2> "$D/wait.err" || rc=$?
+        must test "$rc" = 75; must test "$_start_wait_lock" = 0
+        must grep -qx 'lock-drop lifecycle' "$D/trace"
+        must grep -qx boot-setting-changed "$D/trace"
+        must grep -q '开机自启已关闭（仅影响后续开机）' "$D/wait.err"
+        must grep -q '本次已登记的守护进程仍会继续启动' "$D/wait.err"
+        must_not test -e "$STOPF"
+        ''')
+        self.assertIn('PENDING:', out)
+        self.assertLess(trace.index('lock-drop lifecycle'), trace.index('boot-setting-changed'))
+
     def test_modern_pid_record_rejects_nul_bytes_even_when_shell_read_discards_them(self):
         self.shell(r'''
         proc 401 123 401 401 S sh

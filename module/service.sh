@@ -48,6 +48,9 @@ case "$autostart" in
   *) boot_warn "开机自启配置无效，跳过启动"; exit 1 ;;
 esac
 
+# 三条日志路径共用同一标记。只允许控制器内部重新观察，不重发 start。
+export A2A_BOOT_START=1
+
 # 先打开并试写日志；一旦调用了 controller，即使后续日志写入失败也不重试。
 # 修剪失败时走无日志路径，但仍只调用一次 controller。
 if make_dir "$DATA" && make_dir "$LOGD" && trim_bootlog; then

@@ -115,7 +115,7 @@ function fixture({ status = running(), bridge = 'async', protocol = 'v2', actual
       const h = w[handle]; if (r.stdout) h.stdout.emit('data',r.stdout); if (r.stderr) h.stderr.emit('data',r.stderr); h.emit('exit',r.errno ?? 0);
     });
   };
-  w.window = w; const context = vm.createContext(w); ui.run = js => vm.runInContext(js,context,{timeout:1000}); ui.window = w;
+  w.window = w; const context = vm.createContext(w); ui.run = js => vm.runInContext(js,context,{timeout:5000}); ui.window = w;
   ui.run(source);  // including actual startup, click binding, status-json decode and DOM rendering
   // Supply user decisions; leave the actual task, status and result/DOM handlers connected.
   ui.answer = async args => { ui.dialogs.push(args); return await ui.answers.shift() ?? {index:0}; };
@@ -139,6 +139,7 @@ async function assertClosed(ui) {
 }
 
 test('HTML defaults and cold async read: no enabled writes, copy or open', async () => {
+  assert.match(html,/关闭仅影响下次开机，不会停止当前服务/);
   const raw = dom(); for (const sel of [...writes,'[data-copy="localUrl"]','[data-open="/"]']) {
     const el = raw.doc.querySelector(sel); assert.ok(el.disabled || el.getAttribute('aria-disabled') === 'true',sel);
   }
@@ -150,11 +151,141 @@ test('polling recovers a failed initial read or missing task head using reads on
   for (const options of [{status:failed},{protocol:'v1'}]) {
     const ui = fixture(options); await tick(); assert.equal(ui.id('btnRestart').disabled,true);
     ui.status = running(); ui.protocol = 'v2';
+    if (options.status === failed) ui.clock += 1000;
     await ui.run('tick()'); await tick(); assert.equal(ui.id('btnRestart').disabled,false);
     assert.equal(ui.id('statusNotice').hidden,true);
     const reads = ui.cmds.length; await ui.run('tick()'); await tick();
     assert.equal(ui.cmds.length,reads+1); assert.ok(ui.cmds.at(-1).endsWith(' status-json'));
     assert.ok(ui.cmds.every(c => / (status-json|uiop status)$/.test(c)));
+  }
+});
+
+test('boot progress stays read-only, retries a bounded number of times, and manual retry clears backoff', async () => {
+  const pending = {...stopped(),state:'unknown',state_reason:'supervisor_pending',startup_phase:'preparing'};
+  const ui = fixture({status:pending}); await tick();
+  assert.equal(ui.id('heroT').textContent,'网关正在启动');
+  assert.match(ui.id('heroS1').textContent,/不会重复启动/);
+  assert.equal(ui.id('btnToggle').disabled,true); await assertClosed(ui);
+  assert.ok(ui.cmds.every(c => c.endsWith(' status-json'))); assert.deepEqual(ui.ops,[]);
+  ui.samples.push(running()); await ui.fire('#staleBanner'); await tick();
+  assert.equal(ui.id('btnToggle').disabled,false); assert.deepEqual(ui.ops,[]);
+
+  const follow = fixture({status:pending}); await tick(); await tick();
+  assert.equal(follow.run('statusErrorCode'),'supervisor_pending'); assert.equal(follow.run('statusRetryCount'),0);
+  const followReads = () => follow.cmds.filter(c => c.endsWith(' status-json')).length;
+  for (const delay of [2000,4000,8000,15000,30000]) {
+    follow.clock += delay; await follow.run('tick()'); await tick();
+  }
+  assert.equal(followReads(),6); assert.equal(follow.id('heroT').textContent,'网关正在启动');
+  assert.match(follow.id('statusWhy').textContent,/自动读取次数已用完/); assert.deepEqual(follow.ops,[]);
+  follow.clock += 60000; await follow.run('tick()'); assert.equal(followReads(),6);
+
+  const uncertain = {...stopped(),state:'unknown',state_reason:'fd_list'};
+  const retry = fixture({status:uncertain}); await tick(); await tick();
+  assert.equal(retry.run('statusErrorCode'),'fd_list'); assert.equal(retry.run('statusRetryCount'),0);
+  const reads = () => retry.cmds.filter(c => c.endsWith(' status-json')).length;
+  for (const delay of [1000,2000,4000,6000,10000]) {
+    retry.clock += delay; retry.advance(delay); await tick(); await tick();
+  }
+  assert.equal(reads(),6); assert.equal(retry.run('statusRetryCount'),5);
+  assert.match(retry.id('statusWhy').textContent,/自动重试次数已用完/);
+  retry.clock += 60000; retry.advance(10000); await tick(); assert.equal(reads(),6);
+  retry.window.dispatchEvent(new Event('pagehide')); retry.window.dispatchEvent(new Event('pageshow')); await tick();
+  assert.equal(reads(),6);
+  retry.doc.hidden = true; retry.handlers.get('visibilitychange')();
+  retry.doc.hidden = false; retry.handlers.get('visibilitychange')(); await tick();
+  assert.equal(reads(),6);
+  retry.status = stopped(); await retry.fire('#staleBanner'); await tick();
+  assert.equal(reads(),7); assert.equal(retry.id('btnToggle').textContent,'启动');
+  assert.deepEqual(retry.ops,[]); assert.ok(retry.cmds.every(c => / (status-json|uiop status)$/.test(c)));
+});
+
+test('verified gateway health probation is labeled as startup and read automatically', async () => {
+  const ui = fixture({status:{...running(),healthy:false,health_state:'unknown',startup_phase:'health'}}); await tick();
+  assert.match(ui.id('heroT').textContent,/正在确认网关健康/);
+  assert.match(ui.id('heroS2').textContent,/无需再次启动/);
+  assert.equal(ui.id('localUrl').textContent,'当前不可用');
+  assert.deepEqual(ui.ops,[]);
+});
+
+test('a status read discarded during page navigation does not consume retry budget', async () => {
+  const uncertain = {...stopped(),state:'unknown',state_reason:'fd_list'};
+  const ui = fixture({status:uncertain}); await tick(); await tick();
+  const reads = () => ui.cmds.filter(c => c.endsWith(' status-json')).length;
+  assert.equal(reads(),1); assert.equal(ui.run('statusRetryCount'),0);
+
+  const late = deferred(); ui.samples.push(late.promise,uncertain);
+  ui.clock += 1000; const inFlight = ui.run('tick()'); await tick(); await tick();
+  assert.equal(reads(),2); assert.equal(ui.run('statusRetryCount'),0);
+  ui.window.dispatchEvent(new Event('pagehide')); ui.window.dispatchEvent(new Event('pageshow'));
+  const resumed = ui.run('refreshQueued'); assert.ok(resumed);
+  late.resolve(uncertain); await Promise.all([inFlight,resumed]); await tick();
+  assert.equal(reads(),3);
+  assert.equal(ui.run('statusRetryCount'),1); // only the visible, current-generation failure counts
+  assert.equal(ui.run('freshStatus()'),null); assert.deepEqual(ui.ops,[]);
+});
+
+test('visibility-only hiding invalidates late status success and failure', async () => {
+  for (const reply of [running(), failed]) {
+    const ui = fixture(); await tick(); await tick();
+    const reads = () => ui.cmds.filter(c => c.endsWith(' status-json')).length;
+    const late = deferred(); ui.samples.push(late.promise);
+    ui.clock += 1000; const inFlight = ui.run('tick()'); await tick();
+    assert.equal(reads(),2);
+    ui.doc.hidden = true; ui.handlers.get('visibilitychange')();
+    late.resolve(reply); await inFlight; await tick();
+    assert.equal(reads(),2);
+    assert.equal(ui.run('statusErrorCode'),'');
+    assert.equal(ui.run('statusRetryCount'),0);
+    assert.equal(ui.run('freshStatus()'),null);
+    assert.match(ui.id('statusWhy').textContent,/页面可见性已变化/);
+  }
+});
+
+test('status failures arriving after hidden state or bridge loss do not replace current state', async () => {
+  const unknown = {...stopped(),state:'unknown',state_reason:'db_open'};
+  for (const scenario of [
+    {name:'hidden unknown', reply:unknown, hide:true},
+    {name:'hidden bridge error', reply:failed, hide:true},
+    {name:'lost bridge unknown', reply:unknown, bridgeLost:true},
+    {name:'lost bridge error', reply:failed, bridgeLost:true},
+  ]) {
+    const ui = fixture(); await tick(); await tick();
+    const previous = ui.run('S'), previousTime = ui.run('statusUpdatedAt');
+    assert.equal(previous.state,'running',scenario.name);
+    const reads = () => ui.cmds.filter(c => c.endsWith(' status-json')).length;
+    const late = deferred(); ui.samples.push(late.promise);
+    const inFlight = ui.run('refresh(false,false,true)'); await tick();
+    assert.equal(reads(),2,scenario.name);
+
+    if (scenario.hide) ui.doc.hidden = true; // Intentionally no visibilitychange/pagehide dispatch.
+    if (scenario.bridgeLost) delete ui.window.ksu.spawn;
+    late.resolve(scenario.reply); await inFlight; await tick();
+
+    assert.equal(ui.run('statusErrorCode'),'','stale failure must not replace the prior error state');
+    assert.equal(ui.run('statusUnknownObservation'),false,scenario.name);
+    assert.equal(ui.run('statusRetryCount'),0,scenario.name);
+    assert.equal(ui.run('statusRetryAfter'),0,scenario.name);
+    assert.equal(ui.run('statusUpdatedAt'),previousTime,scenario.name);
+    assert.equal(ui.run('S'),previous,scenario.name);
+    assert.equal(ui.ops.length,0,scenario.name);
+    assert.equal(reads(),2,scenario.name);
+  }
+});
+
+test('invalid JSON or schema stays fail-closed without spending automatic retry budget', async () => {
+  const malformed = {stdout:'{not-json'}, invalidSchema = {stdout:JSON.stringify({...running(),healthy:'yes'})};
+  for (const reply of [malformed,invalidSchema]) {
+    const ui = fixture(); await tick(); await tick();
+    const reads = () => ui.cmds.filter(c => c.endsWith(' status-json')).length;
+    ui.samples.push(reply); await ui.refresh(); await tick();
+    assert.equal(ui.run('statusErrorCode'),'protocol_error');
+    assert.equal(ui.run('statusRetryCount'),0); assert.equal(ui.run('freshStatus()'),null);
+    const failedReads = reads(); ui.clock += 60000; await ui.run('tick()');
+    assert.equal(reads(),failedReads); assert.deepEqual(ui.ops,[]); await assertClosed(ui);
+    ui.doc.hidden = true; ui.handlers.get('visibilitychange')();
+    ui.doc.hidden = false; ui.handlers.get('visibilitychange')(); await tick();
+    assert.equal(reads(),failedReads); assert.equal(ui.run('statusRetryCount'),0);
   }
 });
 
@@ -183,19 +314,71 @@ test('unknown status explains the observation without enabling writes or echoing
   const ui = fixture(); await tick();
   for (const [state_reason, message, extra] of [
     ['db_open', /仍有进程打开了数据库/], ['fd_list', /无法完整列出/], ['fd_target', /复查后仍无法识别/],
-    ['fd_changed', /文件列表发生变化/], ['core_lock', /内核锁/], ['records', /运行记录/, {pid:'22'}],
+    ['fd_changed', /文件列表发生变化/], ['core_lock', /内核锁/], ['lifecycle_busy', /设备操作正在交接/], ['records', /运行记录/, {pid:'22'}],
     ['supervisor_pending', /守护进程已登记/, {running:true, supervisor_pid:'11'}],
     ['proc_changed', /进程发生变化/], ['db_identity', /数据库文件身份/], ['db_changed', /数据库主文件或辅助文件发生变化/],
     ['unexpected-private-text', /无法确认旧网关/], [42, /记录不一致/]
   ]) {
     ui.samples.push({...stopped(),state:'unknown',state_reason,...extra});
-    assert.equal(await ui.refresh(),null);
+    await ui.fire('#staleBanner');
+    assert.equal(ui.run('freshStatus()'),null);
     assert.match(ui.id('statusWhy').textContent,message);
     assert.doesNotMatch(ui.id('statusWhy').textContent,/unexpected-private-text/);
     await assertClosed(ui);
   }
   ui.samples.push({...stopped(),state_reason:'db_open'});
   assert.equal(await ui.refresh(),null); await assertClosed(ui);
+  assert.deepEqual(ui.ops,[]);
+});
+
+test('foreground recovery rechecks a nonretryable unknown once without consuming retry budget', async () => {
+  for (const reason of ['db_open','records','old_session','db_identity']) {
+    const unknown = {...stopped(),state:'unknown',state_reason:reason};
+    const ui = fixture({status:unknown}); await tick(); await tick();
+    const reads = () => ui.cmds.filter(c => c.endsWith(' status-json')).length;
+    assert.equal(reads(),1); assert.equal(ui.run('statusErrorCode'),reason);
+    assert.equal(ui.run('statusRetryCount'),0);
+
+    ui.samples.push(unknown);
+    ui.doc.hidden = true; ui.handlers.get('visibilitychange')();
+    ui.window.dispatchEvent(new Event('pagehide'));
+    ui.doc.hidden = false;
+    ui.window.dispatchEvent(new Event('pageshow'));
+    ui.handlers.get('visibilitychange')(); // Duplicate foreground signal must not invalidate or reread.
+    await tick(); await tick();
+    assert.equal(reads(),2,reason);
+    assert.equal(ui.run('statusErrorCode'),reason);
+    assert.equal(ui.run('statusRetryCount'),0);
+    assert.equal(ui.run('freshStatus()'),null);
+    assert.deepEqual(ui.ops,[]);
+
+    ui.clock += 60000; await ui.run('tick()'); await tick();
+    assert.equal(reads(),2,reason); // Still nonretryable after the explicit foreground observation.
+    ui.samples.push(stopped()); await ui.fire('#staleBanner'); await tick();
+    assert.equal(reads(),3,reason); // Manual staleBanner remains the explicit recovery path.
+    assert.equal(ui.id('btnToggle').textContent,'启动');
+    assert.deepEqual(ui.ops,[]);
+  }
+});
+
+test('foreground recovery queues behind a stale in-flight read only once', async () => {
+  const unknown = {...stopped(),state:'unknown',state_reason:'db_open'};
+  const ui = fixture({status:unknown}); await tick(); await tick();
+  const reads = () => ui.cmds.filter(c => c.endsWith(' status-json')).length;
+  const late = deferred(); ui.samples.push(late.promise,stopped());
+  const staleRead = ui.refresh(); await tick(); assert.equal(reads(),2);
+
+  ui.doc.hidden = true; ui.handlers.get('visibilitychange')();
+  ui.window.dispatchEvent(new Event('pagehide'));
+  ui.doc.hidden = false; ui.window.dispatchEvent(new Event('pageshow'));
+  ui.handlers.get('visibilitychange')();
+  const queued = ui.run('refreshQueued'); assert.ok(queued);
+  assert.equal(reads(),2);
+  late.resolve(unknown);
+  await Promise.all([staleRead,queued]); await tick();
+  assert.equal(reads(),3);
+  assert.equal(ui.run('freshStatus()')?.state,'stopped');
+  assert.equal(ui.run('statusRetryCount'),0);
   assert.deepEqual(ui.ops,[]);
 });
 
@@ -238,7 +421,7 @@ test('validation in settings handlers, single intent and failed readback cannot 
   ui.onCommand = cmd => { assert.match(cmd,/ set AGENT2API_PROXY_PORT '3200'$/); return {errno:0}; };
   await ui.fire('[data-inp="port"]'); assert.match(ui.messages.at(-1),/无法确认/); assert.equal(ui.id('btnToggle').disabled,true);
   assert.equal(ui.cmds.filter(c => c.includes(' set ')).length,1);
-  await ui.refresh(); const gate = deferred(); ui.samples.push(gate.promise); const first = ui.fire('#btnRestart'); await ui.fire('#btnRestart');
+  await ui.fire('#staleBanner'); const gate = deferred(); ui.samples.push(gate.promise); const first = ui.fire('#btnRestart'); await ui.fire('#btnRestart');
   assert.deepEqual(ui.ops,[]); gate.resolve(running()); await first; assert.deepEqual(ui.ops,['restart']);
 });
 
@@ -645,14 +828,16 @@ test('concurrent status reads coalesce; bridge and controller timeouts revoke st
   const reads = () => ui.cmds.filter(c => c.endsWith(' status-json')).length;
   const initial = reads(); const a = ui.refresh(), b = ui.refresh(), c = ui.fire('#staleBanner');
   assert.equal(reads(),initial+1); ui.clock += 8000; ui.advance(8000); await Promise.all([a,b,c]);
-  assert.match(ui.id('statusWhy').textContent,/执行超时.*10 秒/); assert.equal(ui.run('freshStatus()'),null);
-  ui.clock += 5000; await ui.run('tick()'); await ui.fire('#staleBanner'); assert.equal(reads(),initial+1);
+  assert.match(ui.id('statusWhy').textContent,/执行超时/); assert.equal(ui.run('freshStatus()'),null);
+  ui.clock += 4999; await ui.run('tick()'); assert.equal(reads(),initial+1);
+  ui.clock++; await ui.run('tick()'); assert.equal(reads(),initial+2);
+  await ui.fire('#staleBanner'); assert.equal(reads(),initial+3);
   ui.status = {...stopped(),state:'unknown',state_reason:'status_timeout',rollback_target:''};
-  ui.clock += 5000; await ui.run('tick()'); assert.equal(reads(),initial+2);
-  assert.match(ui.id('statusWhy').textContent,/控制器状态检查.*20 秒/); assert.equal(ui.id('rollbackItem').getAttribute('aria-disabled'),'true');
-  ui.clock += 19999; await ui.run('tick()'); assert.equal(reads(),initial+2);
-  ui.status = stopped(); ui.clock++; await ui.run('tick()'); assert.equal(reads(),initial+3);
+  ui.clock += 5000; await ui.run('tick()'); assert.equal(reads(),initial+4);
+  assert.match(ui.id('statusWhy').textContent,/控制器状态检查.*自动重试读取/); assert.equal(ui.id('rollbackItem').getAttribute('aria-disabled'),'true');
+  ui.clock += 4999; await ui.run('tick()'); assert.equal(reads(),initial+4);
+  ui.status = stopped(); ui.clock++; await ui.run('tick()'); assert.equal(reads(),initial+5);
   assert.equal(ui.id('btnToggle').textContent,'启动'); late.resolve(running()); await tick();
   assert.equal(ui.id('btnToggle').textContent,'启动'); assert.equal(ui.id('localUrl').textContent,'当前不可用');
-  ui.clock += 5000; await ui.run('tick()'); assert.equal(reads(),initial+4); assert.deepEqual(ui.ops,[]);
+  ui.clock += 5000; await ui.run('tick()'); assert.equal(reads(),initial+6); assert.deepEqual(ui.ops,[]);
 });

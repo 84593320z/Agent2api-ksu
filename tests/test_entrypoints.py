@@ -20,7 +20,8 @@ sh() {
   case "$1" in
     get) echo "${AUTO-1}"; return "${GET_RC:-0}" ;;
     is-running) return "${CHECK_RC:-1}" ;;
-    start|stop) [ ! -f verbose ] || cat verbose; echo "$1 called"; return "${OP_RC:-0}" ;;
+    start|stop) [ "$1" != start ] || [ "${A2A_BOOT_START:-}" != 1 ] || echo marked > boot-mark
+             [ ! -f verbose ] || cat verbose; echo "$1 called"; return "${OP_RC:-0}" ;;
     status|desc) return "${STATUS_RC:-0}" ;;
     *) return 97 ;;
   esac
@@ -71,6 +72,7 @@ class Entries(EntryRunner):
         calls = ['get A2A_AUTOSTART', 'start']
         log = self.data / 'logs/boot.log'
         self.entry('service.sh', calls, OP_RC='75', rc=75)
+        self.assertTrue((self.base / 'boot-mark').is_file())
         self.assertIn('start exit=75', log.read_text())
         log.unlink()
         log.mkdir()

@@ -32,7 +32,7 @@
  */
 
 const CACHE_PREFIX = 'agent2api-mobile-'
-const CACHE = CACHE_PREFIX + '703eda9aeaee-ksu2'
+const CACHE = CACHE_PREFIX + '63e84ff61445-ksu2'
 
 /** 入口页、主脚本、样式和翻译运行库必须来自同一份完整缓存。 */
 const REQUIRED_SHELL = [

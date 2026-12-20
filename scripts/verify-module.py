@@ -9,6 +9,7 @@ sidecar next to the ZIP. Neither the source tree nor its seal is ever rewritten.
 import argparse
 import hashlib
 from html.parser import HTMLParser
+import json
 from pathlib import Path
 import re
 import shutil
@@ -42,6 +43,8 @@ REQUIRED = {
         "libnss_files.so.2", "libpthread.so.0", "libresolv.so.2", "librt.so.1")),
 }
 CHUNK = 1024 * 1024
+RELEASE_PROVENANCE = "release-provenance.json"
+GIT_OID = re.compile(r"[0-9a-f]{40}")  # GitHub repositories currently expose SHA-1 object IDs.
 
 
 def safe_name(name):
@@ -122,7 +125,7 @@ def module_version(path):
 
 
 def check_release(root, tag, hashes):
-    """Only for a tag build with full local history. Never fetch or modify Git state."""
+    """Return the checked tag identity; never fetch or modify local Git state."""
     version, code = module_metadata((root / "module.prop").read_text(encoding="utf-8"))
     if tag != "v" + version or root.resolve().name != "module":
         raise ValueError("release check requires --tag matching module/module.prop")
@@ -133,10 +136,17 @@ def check_release(root, tag, hashes):
     ref = "refs/tags/" + tag
     if git("rev-parse", "--is-shallow-repository").strip() != b"false":
         raise ValueError("release check requires complete Git history and tags")
-    if (git("rev-parse", "HEAD") != git("rev-parse", ref + "^{commit}")
+    tag_object = git("rev-parse", ref)
+    commit = git("rev-parse", ref + "^{commit}")
+    if (git("rev-parse", "HEAD") != commit
             or git("status", "--porcelain", "--untracked-files=all")):
         raise ValueError("release requires a clean checkout of the exact tag")
-    tracked = git("ls-tree", "-rz", "--name-only", ref + ":module").decode("utf-8").split("\0")[:-1]
+    identity = {"tag": tag, "commit": commit.decode("ascii").removesuffix("\n"),
+                "tag_object": tag_object.decode("ascii").removesuffix("\n")}
+    if any(not GIT_OID.fullmatch(identity[key]) for key in ("commit", "tag_object")):
+        raise ValueError("release requires canonical GitHub commit and tag object IDs")
+    # Pin the tree lookup to the verified commit, not a tag that could move.
+    tracked = git("ls-tree", "-rz", "--name-only", identity["commit"] + ":module").decode("utf-8").split("\0")[:-1]
     if set(tracked) != set(hashes):
         raise ValueError("package file list differs from the release tag")
     for old in git("tag", "--list", "v[0-9]*").decode("utf-8").splitlines():
@@ -145,6 +155,9 @@ def check_release(root, tag, hashes):
         _, prior = module_metadata(git("show", f"refs/tags/{old}:module/module.prop").decode("utf-8"))
         if code <= prior:
             raise ValueError(f"versionCode {code} must exceed {old} ({prior})")
+    if git("rev-parse", ref) != tag_object:
+        raise ValueError("release tag changed during validation")
+    return identity
 
 
 class InlineScripts(HTMLParser):
@@ -326,11 +339,11 @@ def verify_zip(path, root, hashes):
     print(f"Verified ZIP and sidecar: {line.decode('utf-8').rstrip()}")
 
 
-def build(root, output, version, hashes):
+def build(root, output, version, hashes, release=None):
     if output.resolve().is_relative_to(root.resolve()):
         raise ValueError("build directory must be outside module/")
-    # Publish the verified pair with one same-filesystem directory rename.
-    # Never overwrite a previous release or leave a new ZIP beside an old sum.
+    # Publish the verified ZIP/sum and optional provenance with one same-filesystem
+    # directory rename. Never overwrite a previous release or mispair its evidence.
     if output.exists() or output.is_symlink():
         raise ValueError("build directory must be new; keep existing outputs intact")
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -347,6 +360,14 @@ def build(root, output, version, hashes):
         sidecar = path.with_name(path.name + ".sha256")
         sidecar.write_bytes(checksum_line(path))
         verify_zip(path, root, hashes)
+        if release is not None:
+            if (set(release) != {"tag", "commit", "tag_object"} or release["tag"] != "v" + version
+                    or any(not isinstance(release[key], str) or not GIT_OID.fullmatch(release[key])
+                           for key in ("commit", "tag_object"))):
+                raise ValueError("invalid checked release identity")
+            provenance = {"schema": 1, **release, "archive": path.name, "archive_sha256": file_sha(path)}
+            (Path(tmp) / RELEASE_PROVENANCE).write_bytes(
+                (json.dumps(provenance, sort_keys=True, indent=2) + "\n").encode("ascii"))
         Path(tmp).rename(output)
     verify_zip(output / path.name, root, hashes)
 
@@ -364,10 +385,9 @@ def main():
     args = parser.parse_args()
     try:
         version, hashes = verify_source(args.module, args.tag, args.upstream_archive)
-        if args.release_check:
-            check_release(args.module, args.tag, hashes)
+        release = check_release(args.module, args.tag, hashes) if args.release_check else None
         if args.build:
-            build(args.module, args.build, version, hashes)
+            build(args.module, args.build, version, hashes, release)
         elif args.verify_zip:
             verify_zip(args.verify_zip, args.module, hashes)
     except (ValueError, OSError, EOFError, RuntimeError, tarfile.TarError, zipfile.BadZipFile, subprocess.CalledProcessError) as exc:
