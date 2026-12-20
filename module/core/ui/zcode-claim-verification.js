@@ -1,7 +1,8 @@
 /* 只协作后端正在等待的领取任务；按账号轮询，不预生成票据或直接领取。 */
 (() => {
   const POLL_MS = 5000;
-  const IDLE_MS = 30000;
+  const WATCH_POLL_MS = 400;
+  const WAKE_WINDOW_MS = 45000;
   const clientId = window.crypto?.randomUUID?.() || `claim-${Date.now()}-${Math.random().toString(36).slice(2)}`;
   let timer = 0;
   let polling = false;
@@ -12,11 +13,32 @@
   let active = null;
   let value = null;
   let pausedUntil = 0;
+  let wakeUntil = 0;
+  let wakeQueue = [];
   let unsubscribe = null;
+  let watchSeq = 0;
+  const watchers = new Map();
+  const watcherWaiters = new Set();
   const handled = new Map();
   const t = (key, params) => window.wbI18n?.t?.(key, params) || key;
-  const providerValid = provider => provider === 'zcode' || provider === 'zcode-intl';
+  const isZcode = provider => provider === 'zcode' || provider === 'zcode-intl';
+  const hasExactWatcher = accountId => {
+    if (!accountId) return false;
+    for (const watched of watchers.values()) if (watched === accountId) return true;
+    return false;
+  };
+  const notifyWatchers = () => {
+    for (const wake of [...watcherWaiters]) {
+      try { wake(); } catch {}
+    }
+  };
   const text = item => typeof item === 'string' && item.trim().length > 0 && item.length <= 512 && !/[\u0000-\u001f\u007f]/.test(item);
+  function allowedProviders() {
+    const declared = window.wbApp?.getState?.()?.claimVerificationProviders;
+    if (Array.isArray(declared)) return new Set(declared.filter(text));
+    return new Set(['zcode', 'zcode-intl']);
+  }
+  const providerValid = provider => allowedProviders().has(provider);
   const cancelled = () => new DOMException('请求已取消', 'AbortError');
   const accountKey = account => JSON.stringify([account.provider, account.id]);
 
@@ -35,9 +57,30 @@
     window.dispatchEvent(new CustomEvent('zcode-claim-verification', { detail: next }));
   }
 
-  function schedule(delay) {
+  function hasWake() {
+    if (Date.now() >= wakeUntil) {
+      wakeQueue = [];
+      wakeUntil = 0;
+      return false;
+    }
+    return wakeQueue.length > 0;
+  }
+
+  function webHidden() {
+    return window.workbuddyDesktop?.platform === 'web' && document.visibilityState !== 'visible';
+  }
+
+  function shouldPoll() {
+    if (stopped) return false;
+    if (active) return true;
+    if (webHidden()) return false;
+    return watchers.size > 0 || hasWake();
+  }
+
+  function scheduleNext(delay) {
     window.clearTimeout(timer);
-    if (!stopped) timer = window.setTimeout(() => void poll(), Math.max(delay, nextPollAt - Date.now(), 0));
+    timer = 0;
+    if (shouldPoll()) timer = window.setTimeout(() => void poll(), Math.max(delay, nextPollAt - Date.now(), 0));
   }
 
   function accounts() {
@@ -80,6 +123,9 @@
   function bindingOf(config, accountId, provider) {
     if (!config || typeof config !== 'object' || Array.isArray(config) || config.enabled !== true
       || ![config.prefix, config.sceneId, config.region].every(text)) throw new Error('invalid_claim_config');
+    if (Object.prototype.hasOwnProperty.call(config, 'protocol') && config.protocol !== 'v2' && config.protocol !== 'v3') {
+      throw new Error('invalid_claim_config');
+    }
     if (!['engine', 'provider', 'accountId', 'configId'].some(key => Object.prototype.hasOwnProperty.call(config, key))) return null;
     if (config.engine !== 'aliyun' || config.provider !== provider || config.accountId !== accountId || !text(config.configId)) {
       throw new Error('invalid_claim_binding');
@@ -151,24 +197,70 @@
 
   async function poll() {
     if (stopped) return;
-    if (polling) { schedule(POLL_MS); return; }
+    const watching = watchers.size > 0;
+    const waking = !active && !watching && hasWake();
+    if (!active && !watching && !waking) {
+      window.clearTimeout(timer);
+      timer = 0;
+      return;
+    }
+    if (!active && webHidden()) {
+      window.clearTimeout(timer);
+      timer = 0;
+      return;
+    }
+    if (polling) { scheduleNext(watching || waking ? WATCH_POLL_MS : POLL_MS); return; }
     subscribe();
     guard();
     const bridge = window.workbuddyDesktop;
-    if (!bridge?.zcodeClaimVerification || active?.controller.signal.aborted) { schedule(IDLE_MS); return; }
+    if (!bridge?.zcodeClaimVerification || active?.controller.signal.aborted) {
+      wakeQueue = [];
+      wakeUntil = 0;
+      window.clearTimeout(timer);
+      timer = 0;
+      return;
+    }
+    if (active?.awaitingFollowup) { scheduleNext(WATCH_POLL_MS); return; }
     const list = accounts();
     const owned = active;
-    const selected = owned ? list.find(account => account.id === owned.task.accountId && account.provider === owned.task.provider)
-      : list[(list.findIndex(account => accountKey(account) === lastAccount) + 1) % Math.max(1, list.length)];
-    if (!selected) { schedule(IDLE_MS); return; }
-    if (!owned) lastAccount = accountKey(selected);
+    let selected = null;
+    if (owned) {
+      selected = list.find(account => account.id === owned.task.accountId && account.provider === owned.task.provider);
+    } else if (watching) {
+      const watchedIds = new Set([...watchers.values()].filter(Boolean));
+      const preferred = watchedIds.size > 0
+        ? list.filter(account => watchedIds.has(account.id))
+        : list;
+      const candidates = preferred.length > 0 ? preferred : list;
+      selected = candidates[(candidates.findIndex(account => accountKey(account) === lastAccount) + 1) % Math.max(1, candidates.length)];
+      if (selected) lastAccount = accountKey(selected);
+    } else if (waking) {
+      while (wakeQueue.length > 0) {
+        const target = wakeQueue.shift();
+        const match = list.find(account => account.id === target.id && account.provider === target.provider);
+        if (match) {
+          selected = match;
+          break;
+        }
+      }
+      if (!hasWake() && !selected) wakeUntil = 0;
+    }
+    if (!selected) {
+      if (watching || hasWake()) scheduleNext(WATCH_POLL_MS);
+      else {
+        window.clearTimeout(timer);
+        timer = 0;
+      }
+      return;
+    }
     polling = true;
     const epoch = generation;
     const origin = window.location.origin;
     const selectedReady = !owned && canVerify();
     const startedAt = performance.now();
-    nextPollAt = Date.now() + POLL_MS;
-    let delay = POLL_MS;
+    const interval = !owned && (watching || hasWake()) ? WATCH_POLL_MS : POLL_MS;
+    nextPollAt = Date.now() + interval;
+    let delay = interval;
     try {
       const result = await bridge.zcodeClaimVerification({ action: 'poll', provider: selected.provider,
         accountId: selected.id, clientId, ready: selectedReady });
@@ -187,7 +279,7 @@
             const next = taskOf(result.task, selected);
             if (next.task.requestId !== owned.task.requestId || next.task.planId !== owned.task.planId
               || next.binding?.configId !== owned.binding?.configId
-              || ['prefix', 'sceneId', 'region'].some(key => next.task.config[key] !== owned.task.config[key])) abort(owned, 'timeout');
+              || ['prefix', 'sceneId', 'region', 'protocol'].some(key => next.task.config[key] !== owned.task.config[key])) abort(owned, 'timeout');
             else {
               owned.deadline = Math.min(owned.deadline, startedAt + next.task.remainingMs - 750);
               if (performance.now() >= owned.deadline) abort(owned, 'timeout');
@@ -196,15 +288,42 @@
         }
         return;
       }
-      if (result?.supported === false) { delay = list.length > 1 ? POLL_MS : IDLE_MS; return; }
+      if (result?.supported === false) { delay = watching || hasWake() ? WATCH_POLL_MS : POLL_MS; return; }
       if (!active && result?.task && selectedReady && canVerify()) void verify(taskOf(result.task, selected), bridge, epoch, startedAt);
     } catch {
       // 不重试领取或回传票据；下一拍只发新的只读账号轮询。
-      delay = active ? POLL_MS : IDLE_MS;
+      delay = active || watching || hasWake() ? interval : POLL_MS;
     } finally {
       polling = false;
-      if (epoch === generation) schedule(delay);
+      if (epoch === generation) scheduleNext(delay);
     }
+  }
+
+  function waitFollowup(ms, signal, accountId, watchedExact) {
+    return new Promise((resolve, reject) => {
+      if (signal.aborted) { reject(cancelled()); return; }
+      if (watchedExact && !hasExactWatcher(accountId)) { resolve(); return; }
+      let done = false;
+      const cleanup = () => {
+        window.clearTimeout(waitTimer);
+        signal.removeEventListener('abort', onAbort);
+        watcherWaiters.delete(onWatchChange);
+      };
+      const finish = error => {
+        if (done) return;
+        done = true;
+        cleanup();
+        if (error) reject(error);
+        else resolve();
+      };
+      const onAbort = () => finish(cancelled());
+      const onWatchChange = () => {
+        if (watchedExact && !hasExactWatcher(accountId)) finish();
+      };
+      const waitTimer = window.setTimeout(() => finish(), ms);
+      signal.addEventListener('abort', onAbort, { once: true });
+      if (watchedExact) watcherWaiters.add(onWatchChange);
+    });
   }
 
   async function verify(candidate, bridge, epoch, startedAt) {
@@ -215,16 +334,37 @@
     const controller = new AbortController();
     const flow = { task, binding, bridge, origin: window.location.origin, generation: epoch, controller,
       deadline: performance.now() + remaining - 750, validated: Boolean(binding), submitted: false,
-      completion: null, completionStatus: '', cancelStatus: 'cancelled' };
+      awaitingFollowup: false, completion: null, completionStatus: '', cancelStatus: 'cancelled' };
     active = flow;
     const account = accounts().find(account => account.id === task.accountId && account.provider === task.provider);
-    const info = { requestId: task.requestId, provider: task.provider, accountId: task.accountId,
+    const providerLabel = window.wbProviders?.labelOf?.(task.provider) || task.provider;
+    const info = { requestId: task.requestId, provider: task.provider, providerLabel, accountId: task.accountId,
       accountName: account?.displayName || account?.name || task.accountId, planName: task.planName };
     const phase = next => {
       if (current(flow) && !controller.signal.aborted && performance.now() < flow.deadline) publish({ ...info, phase: next });
     };
     phase('preparing');
-    const timeout = window.setTimeout(() => abort(flow, 'timeout'), remaining - 750);
+    let timeout = 0;
+    const armLeaseTimeout = ms => {
+      window.clearTimeout(timeout);
+      timeout = window.setTimeout(() => abort(flow, 'timeout'), Math.max(100, ms));
+    };
+    armLeaseTimeout(remaining - 750);
+    const submitVerifiedParam = async param => {
+      requireCurrent(flow);
+      if (typeof param !== 'string' || !param.trim() || param.length > 16384 || /[\r\n\0]/.test(param)) {
+        throw new Error('invalid_claim_token');
+      }
+      phase('submitting');
+      const result = await complete(flow, 'verified', param);
+      if (current(flow) && result?.accepted !== true) {
+        window.wbApp?.toast(isZcode(flow.task.provider)
+          ? t('领取验证任务已结束，请到套餐明细查看结果')
+          : t('领取验证任务已结束，请查看签到记录'), 'warn');
+        return false;
+      }
+      return true;
+    };
     try {
       requireCurrent(flow);
       if (!binding) {
@@ -236,19 +376,68 @@
           || ['prefix', 'sceneId', 'region'].some(key => official[key] !== task.config[key])) throw new Error('legacy_claim_changed');
         flow.validated = true;
       }
-      const token = await abortable(window.wbAliyunCaptcha.requestToken(task.config, controller.signal, { onPhase: phase }), controller.signal);
-      requireCurrent(flow);
-      if (typeof token?.param !== 'string' || !token.param.trim() || token.param.length > 16384 || /[\r\n\0]/.test(token.param)) {
-        throw new Error('invalid_claim_token');
-      }
-      phase('submitting');
-      const result = await complete(flow, 'verified', token.param);
-      if (current(flow) && result?.accepted !== true) {
-        window.wbApp?.toast(t('领取验证任务已结束，请到套餐明细查看结果'), 'warn');
+      if (flow.task.config.protocol === 'v2' && typeof window.wbAliyunCaptcha?.solve === 'function') {
+        await abortable(window.wbAliyunCaptcha.solve(flow.task.config, async param => {
+          const accepted = await submitVerifiedParam(param);
+          if (!accepted) return { captchaResult: true, bizResult: true };
+          const prevRequestId = flow.task.requestId;
+          const watchedExact = hasExactWatcher(flow.task.accountId);
+          const followupEnd = performance.now() + (watchedExact ? 15000 : 3500);
+          flow.awaitingFollowup = true;
+          try {
+            while (current(flow) && !controller.signal.aborted && performance.now() < followupEnd) {
+              await waitFollowup(250, controller.signal, flow.task.accountId, watchedExact);
+              if (watchedExact && !hasExactWatcher(flow.task.accountId)) break;
+              if (!current(flow) || controller.signal.aborted) break;
+              const pollStarted = performance.now();
+              let nextPoll = null;
+              try {
+                nextPoll = await abortable(bridge.zcodeClaimVerification({
+                  action: 'poll',
+                  provider: flow.task.provider,
+                  accountId: flow.task.accountId,
+                  clientId,
+                  ready: true,
+                }), controller.signal);
+              } catch (pollErr) {
+                if (controller.signal.aborted || pollErr?.name === 'AbortError') throw pollErr;
+                continue;
+              }
+              if (!nextPoll?.task || nextPoll.task.requestId === prevRequestId) continue;
+              const currentAcc = accounts().find(a => a.id === flow.task.accountId && a.provider === flow.task.provider);
+              if (!currentAcc) break;
+              let nextCandidate = null;
+              try { nextCandidate = taskOf(nextPoll.task, currentAcc); } catch { continue; }
+              if (nextCandidate.task.planId !== flow.task.planId
+                || ['prefix', 'sceneId', 'region', 'protocol'].some(key => nextCandidate.task.config[key] !== flow.task.config[key])) {
+                continue;
+              }
+              const nextRem = Math.min(50000, nextCandidate.task.remainingMs) - (performance.now() - pollStarted);
+              if (nextRem <= 1000 || !rememberTask(nextCandidate.task)) continue;
+              flow.task = nextCandidate.task;
+              flow.binding = nextCandidate.binding;
+              flow.validated = Boolean(nextCandidate.binding);
+              flow.submitted = false;
+              flow.completion = null;
+              flow.completionStatus = '';
+              flow.deadline = performance.now() + nextRem - 750;
+              info.requestId = nextCandidate.task.requestId;
+              info.planName = nextCandidate.task.planName;
+              armLeaseTimeout(nextRem - 750);
+              return { captchaResult: false, bizResult: false, continueVerification: true };
+            }
+          } finally {
+            flow.awaitingFollowup = false;
+          }
+          return { captchaResult: true, bizResult: true };
+        }, controller.signal, { protocol: 'v2', onPhase: phase }), controller.signal);
+      } else {
+        const token = await abortable(window.wbAliyunCaptcha.requestToken(task.config, controller.signal, { onPhase: phase }), controller.signal);
+        await submitVerifiedParam(token?.param);
       }
       // accepted 只代表后端接收了验证结果，不代表套餐领取成功。
     } catch (error) {
-      if (epoch === generation && sourceCurrent(flow)) pausedUntil = Date.now() + 5 * 60000;
+      if (epoch === generation && sourceCurrent(flow) && watchers.size === 0) pausedUntil = Date.now() + 5 * 60000;
       const wasCancelled = controller.signal.aborted || ['CaptchaCancelledError', 'AbortError'].includes(error?.name);
       if (!flow.submitted) {
         try { await complete(flow, wasCancelled ? flow.cancelStatus : 'failed'); } catch {}
@@ -256,13 +445,48 @@
       if (!stopped && epoch === generation && sourceCurrent(flow)) {
         window.wbApp?.toast(flow.completionStatus === 'verified'
           ? t('验证提交结果未确认，请查看签到记录，勿重复领取')
-          : t('本次自动领取未完成验证，请在套餐明细中手动领取'), 'warn');
+          : isZcode(task.provider)
+            ? t('本次自动领取未完成验证，请在套餐明细中手动领取')
+            : t('本次领取未完成验证，请重新签到'), 'warn');
       }
     } finally {
       window.clearTimeout(timeout);
       if (active === flow) { active = null; publish(null); }
-      if (epoch === generation) schedule(POLL_MS);
+      if (epoch === generation) scheduleNext(watchers.size > 0 || hasWake() ? WATCH_POLL_MS : POLL_MS);
     }
+  }
+
+  function wake(targets) {
+    if (stopped || !window.workbuddyDesktop?.zcodeClaimVerification) return;
+    wakeUntil = Math.max(wakeUntil, Date.now() + WAKE_WINDOW_MS);
+    const seen = new Set(wakeQueue.map(accountKey));
+    const candidates = Array.isArray(targets) && targets.length > 0
+      ? targets
+          .filter(target => target && text(target.accountId) && providerValid(target.provider))
+          .map(target => ({ id: target.accountId.trim(), provider: target.provider }))
+      : accounts().map(account => ({ id: account.id, provider: account.provider }));
+    for (const candidate of candidates) {
+      const key = accountKey(candidate);
+      if (!seen.has(key)) {
+        seen.add(key);
+        wakeQueue.push(candidate);
+      }
+    }
+    if (!active && watchers.size === 0 && wakeQueue.length === 0) return;
+    nextPollAt = 0;
+    scheduleNext(0);
+  }
+
+  function watch(accountId = '') {
+    const token = ++watchSeq;
+    watchers.set(token, typeof accountId === 'string' ? accountId.trim() : '');
+    pausedUntil = 0;
+    nextPollAt = 0;
+    if (!stopped) scheduleNext(0);
+    return () => {
+      watchers.delete(token);
+      notifyWatchers();
+    };
   }
 
   function cancel() {
@@ -272,13 +496,18 @@
   function start() {
     stopped = false;
     subscribe();
-    schedule(1000);
+    scheduleNext(0);
   }
 
   function stop() {
     stopped = true;
     generation++;
     window.clearTimeout(timer);
+    timer = 0;
+    wakeQueue = [];
+    wakeUntil = 0;
+    watchers.clear();
+    notifyWatchers();
     const flow = active;
     if (flow) { abort(flow); active = null; }
     publish(null);
@@ -286,11 +515,11 @@
     unsubscribe = null;
   }
 
-  window.wbZcodeClaimVerification = { cancel, status: () => value };
-  window.addEventListener('wb:app-ready', () => { subscribe(); if (!stopped) schedule(0); });
+  window.wbZcodeClaimVerification = { cancel, status: () => value, watch, wake };
+  window.addEventListener('wb:app-ready', () => { subscribe(); scheduleNext(0); });
   window.addEventListener('pagehide', stop);
   window.addEventListener('pageshow', start);
-  window.addEventListener('visibilitychange', () => { if (!stopped) { guard(); schedule(0); } });
+  window.addEventListener('visibilitychange', () => { if (!stopped) { guard(); scheduleNext(0); } });
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });
   else start();
 })();

@@ -18,7 +18,10 @@
   <script>
     // 与主题持久化配合：在 CSS 解析前先贴上 data-theme，避免深色模式首屏闪烁
     (() => {
-      const mode = localStorage.getItem('workbuddy-desktop-theme') || 'system';
+      const read = key => {
+        try { return localStorage.getItem(key); } catch { return null; }
+      };
+      const mode = read('workbuddy-desktop-theme') || 'system';
       document.documentElement.dataset.theme = mode;
       const dark = mode === 'dark'
         || (mode === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
@@ -28,7 +31,7 @@
       // 这只是**尽力而为**的反闪烁：桥（workbuddyDesktop）此时已由壳注入（初始化脚本
       // 先于页面脚本执行），但命令异步生效且失败不重试；权威的一次在 app.js 的启动
       // 路径上（applyZoom(storedZoom())）—— 同一份 localStorage，重复应用无副作用。
-      const zoom = Number(localStorage.getItem('workbuddy-desktop-zoom'));
+      const zoom = Number(read('workbuddy-desktop-zoom'));
       if (Number.isFinite(zoom) && zoom >= 80 && zoom <= 130) {
         try { window.workbuddyDesktop?.setZoom?.(zoom / 100); } catch { /* 浏览器直开忽略 */ }
       }
@@ -122,23 +125,26 @@
   <script src="units.js"></script>
   <script src="sidebar-layout.js"></script>
   <script src="filter-memory.js"></script>
-  <script src="islands/ui.js"></script>
-  <script src="app.js"></script>
-  <script src="clipboard.js"></script>
-  <script src="web-login.js"></script>
-  <script src="aliyun-captcha.js"></script>
-  <script src="autoclaw-oauth.js"></script>
-  <script src="zcode-claim.js"></script>
-  <script src="zcode-claim-verification.js"></script>
-  <script src="codearts-welfare.js"></script>
-  <script src="zcode-captcha-pool.js"></script>
-  <script src="providers.js"></script>
-  <script src="preset-providers.js"></script>
-  <script src="table-columns.js"></script>
-  <script src="mobile-columns.js"></script>
-  <script src="conversation-preview.js"></script>
-  <script src="custom-provider-ui.js"></script>
-  <script src="markdown.js"></script>
-  <script src="upgrade-panel.js"></script>
+  <!-- 主面板岛入口已升级为 ESM 按页面拆包：type="module" 与后续 defer 经典脚本
+       按 HTML 规范严格依文档顺序在解析后、DOMContentLoaded 前依次执行，确保
+       desktop-shell / wbShell / wbSegmented / wbInput 先于 app.js 同步就绪。 -->
+  <script type="module" src="islands/ui.js"></script>
+  <script defer src="app.js"></script>
+  <script defer src="clipboard.js"></script>
+  <script defer src="web-login.js"></script>
+  <script defer src="aliyun-captcha.js"></script>
+  <script defer src="autoclaw-oauth.js"></script>
+  <script defer src="zcode-claim.js"></script>
+  <script defer src="zcode-claim-verification.js"></script>
+  <script defer src="codearts-welfare.js"></script>
+  <script defer src="zcode-captcha-pool.js"></script>
+  <script defer src="providers.js"></script>
+  <script defer src="preset-providers.js"></script>
+  <script defer src="table-columns.js"></script>
+  <script defer src="mobile-columns.js"></script>
+  <script defer src="conversation-preview.js"></script>
+  <script defer src="custom-provider-ui.js"></script>
+  <script defer src="markdown.js"></script>
+  <script defer src="upgrade-panel.js"></script>
 </body>
 </html>

@@ -32,16 +32,20 @@
  */
 
 const CACHE_PREFIX = 'agent2api-mobile-'
-// 换用新缓存，避免继续读取旧版可能误存的重定向响应。
-const CACHE = CACHE_PREFIX + 'be890d9c28c0-ksu-cache-v1'
+const CACHE = CACHE_PREFIX + '63e84ff61445-ksu2'
 
-/** 预缓存的外壳文件（相对 SW 所在目录，即 `ui/` 根） */
-const SHELL = [
+/** 入口页、主脚本、样式和翻译运行库必须来自同一份完整缓存。 */
+const REQUIRED_SHELL = [
   './m.html',
   './m/mobile.js',
   './m/mobile.css',
-  './m/manifest.webmanifest',
   './i18n.js',
+]
+
+/** 预缓存的外壳文件（相对 SW 所在目录，即 `ui/` 根） */
+const SHELL = [
+  ...REQUIRED_SHELL,
+  './m/manifest.webmanifest',
   './aliyun-captcha.js',
   './assets/app-icon-192.png',
   './assets/app-icon-512.png',
@@ -70,29 +74,44 @@ function isEntryNavigation(request, url) {
 async function precache(cache, item) {
   try {
     const response = await fetch(item, { cache: 'no-store' })
-    if (response.ok && !response.redirected) await cache.put(item, response)
+    if (canCache(response, item)) await cache.put(item, response)
   } catch {
     /* 单个文件失败不影响其余（比如图标缺失） */
   }
+}
+
+function canCache(response, path) {
+  if (!response || response.status !== 200 || response.redirected) return false
+  // 有些静态服务器在找不到脚本时仍以 200 返回 HTML。
+  return !/\.(js|css)$/.test(path) || !/^text\/html\b/i.test(response.headers.get('content-type') || '')
+}
+
+async function cachedEntry() {
+  try {
+    const files = await Promise.all(REQUIRED_SHELL.map(item => caches.match(item, { cacheName: CACHE })))
+    if (files.every((file, i) => canCache(file, REQUIRED_SHELL[i]))) return files[0]
+  } catch { /* 缓存不可用也按外壳不完整处理 */ }
 }
 
 self.addEventListener('install', event => {
   event.waitUntil(
     caches
       .open(CACHE)
-      // 逐个而不是 addAll：任何一个文件缺失不该让整次预缓存失败
+      // 图标等非关键资源缺失不影响安装。
       .then(cache => Promise.all(SHELL.map(item => precache(cache, item))))
-      .then(() => {
-        // 不在这里 skipWaiting：等页面决定何时切换（见 message 分支）
+      .then(async () => {
+        // 更新失败时保留原来正在服务的 worker；首次安装仍能显示离线提示。
+        if (self.registration?.active && !(await cachedEntry())) throw new Error('Incomplete mobile shell')
       }),
   )
 })
 
 self.addEventListener('activate', event => {
   event.waitUntil(
-    caches
-      .keys()
+    cachedEntry()
+      .then(entry => entry ? caches.keys() : [])
       .then(keys => Promise.all(keys.filter(key => key.startsWith(CACHE_PREFIX) && key !== CACHE).map(key => caches.delete(key))))
+      .catch(() => undefined) // 清理失败不影响当前页面
       .then(() => self.clients.claim()),
   )
 })
@@ -127,24 +146,24 @@ self.addEventListener('fetch', event => {
           // 只缓存「直接命中」的响应。会话过期时服务器会 302 到 /login，
           // fetch 跟随重定向后拿到的是一张 200 的登录页 —— 存进入口页缓存
           // 的话，下次离线打开看到的就是登录页（而离线根本登不了）。
-          if (response.ok && !response.redirected) {
+          if (canCache(response, url.pathname)) {
             const copy = response.clone()
-            void caches
+            event.waitUntil(caches
               .open(CACHE)
               .then(cache => cache.put('./m.html', copy))
-              .catch(() => undefined)
+              .catch(() => undefined))
           }
           return response
         })
         .catch(async () => {
-          const cached = await (await caches.open(CACHE)).match('./m.html')
+          const cached = await cachedEntry()
           if (cached) return cached
-          // 连外壳都没有（首次访问就断网）：给一句可读的话，别让浏览器报网络错误
+          // 外壳不完整时不能只给入口 HTML，否则主脚本缺失会导致白屏。
           return new Response(
             '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
               '<body style="font:15px/1.7 -apple-system,system-ui,sans-serif;padding:40px 24px;color:#333">' +
               '<h1 style="font-size:18px;margin:0 0 8px">Offline · 离线</h1>' +
-              '<p style="margin:0;color:#666">Cannot connect to the gateway. Ensure this device and the gateway are on the same LAN, then refresh. / 连不上网关。确认手机与网关在同一局域网，然后刷新。</p>' +
+              '<p style="margin:0;color:#666">Cannot connect to the gateway. Check your connection and refresh. / 连不上网关。请检查网络连接后刷新。</p>' +
               '</body>',
             { headers: { 'Content-Type': 'text/html; charset=utf-8' } },
           )
@@ -157,14 +176,15 @@ self.addEventListener('fetch', event => {
   if (isShell) {
     // 外壳：stale-while-revalidate —— 首屏秒开，后台拉新版留给下次
     event.respondWith(
-      caches.open(CACHE).then(async cache => {
-        const cached = await cache.match(request)
+      caches.open(CACHE).catch(() => null).then(async cache => {
+        const cached = await cache?.match(request).catch(() => undefined)
         const network = fetch(request)
-          .then(response => {
-            if (response.ok && !response.redirected) void cache.put(request, response.clone())
+          .then(async response => {
+            if (cache && canCache(response, url.pathname)) await cache.put(request, response.clone()).catch(() => undefined)
             return response
           })
-          .catch(() => cached)
+        // 后台更新失败不影响命中的缓存；没有缓存时保留真实网络结果或错误。
+        event.waitUntil(network.then(() => undefined, () => undefined))
         return cached || network
       }),
     )
@@ -173,16 +193,16 @@ self.addEventListener('fetch', event => {
 
   // 手机端其余资源：network-first，离线时回退缓存
   event.respondWith(
-    caches.open(CACHE).then(async cache => {
+    caches.open(CACHE).catch(() => null).then(async cache => {
       try {
         const response = await fetch(request)
-        if (response.ok && !response.redirected) {
+        if (cache && response.ok && !response.redirected) {
           const copy = response.clone()
           event.waitUntil(cache.put(request, copy).catch(() => undefined))
         }
         return response
       } catch {
-        const cached = await cache.match(request)
+        const cached = await cache?.match(request)
         if (cached) return cached
         throw new Error('offline')
       }

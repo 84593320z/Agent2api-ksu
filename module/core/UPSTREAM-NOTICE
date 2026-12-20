@@ -1,13 +1,17 @@
-MODIFICATION NOTICE: The bundled upstream admin UI is based on official Agent2API v3.6.1-beta.1 but is not byte-for-byte upstream. Four UI files are locally modified: `module/core/ui/app.js` restricts `postMessage` target origins (`pushPanelToken` and `pushPanelTheme`) from `'*'` to `window.location.origin`; `module/core/ui/login.html` adapts to the single-token cookie probe, syncs `workbuddy-desktop-theme`, and wraps UI strings with `t(...)`; `module/core/ui/sw.js` scopes cache deletion, avoids caching redirected responses, and provides bilingual offline text; and `module/core/ui/m/mobile.css` defines missing `--fc-line`, `--fc-text-dim`, and `--fc-text-muted` CSS variables. The other 165 of 169 UI files retain upstream bytes.
+MODIFICATION NOTICE (2026-12-19): The ARM64 server is the unmodified Agent2API v3.7.3 binary. The bundled UI contains 302 files. 297 match the upstream archive. Local changes in the other five files are included as source:
+- ui/app.js sends theme updates to the active plugin frame at the gateway origin, accepts plugin bridge messages only from the current frame at that origin, validates an explicit API target before sending credentials, uses in-memory preferences when storage fails and defers plugin page restoration until menus and layout settle. Initial-page restoration runs only at startup, not again on plugin-menu or sidebar-layout updates, preserving active navigation and tray update intent. Startup waits for DOMContentLoaded so later deferred panel dependencies, including the migration check, cannot be skipped by an interactive-state timer. Plugin UI remains a trusted, unsandboxed management extension by design.
+- ui/index.html tolerates unavailable browser storage during theme and zoom initialization.
+- ui/sidebar-layout.js preserves pending plugin layout entries and keeps a memory fallback for unavailable browser storage.
+- ui/sw.js scopes mobile cache cleanup and lookup, keeps asynchronous writes alive, skips redirected responses, checks the required shell before retiring old caches and shows a bilingual message if the shell is incomplete offline. Registration is unchanged.
+- ui/m/mobile.css defines --fc-line, --fc-text-dim and --fc-text-muted using existing theme variables.
 
-The ARM64 server bytes match the official Agent2API v3.6.1-beta.1 release asset.
-Release: https://github.com/aimod-cc/Agent2API/releases/tag/v3.6.1-beta.1
-Source commit: 96bbc07cf947913a295a0d9a08c38e2e048a2d84
-ARM64 asset: https://github.com/aimod-cc/Agent2API/releases/download/v3.6.1-beta.1/agent2api-server-linux-arm64.tar.gz
-GitHub checksum: https://github.com/aimod-cc/Agent2API/releases/download/v3.6.1-beta.1/agent2api-server-linux-arm64.tar.gz.sha256
-Asset SHA-256: 26eccca18cc34e48aa313e918e69d668ad5a41a34320c64faf74de923cad2c2f
-Server SHA-256: 2916780dc015baa9c72c970e79537dca50492e4634904e0f3880e2bb7d47a60c
-Server crate: https://github.com/aimod-cc/Agent2API/tree/96bbc07cf947913a295a0d9a08c38e2e048a2d84/desktop-tauri/src-tauri/server
-Cargo.lock: https://github.com/aimod-cc/Agent2API/blob/96bbc07cf947913a295a0d9a08c38e2e048a2d84/desktop-tauri/src-tauri/Cargo.lock
-ARM64 build: https://github.com/aimod-cc/Agent2API/blob/96bbc07cf947913a295a0d9a08c38e2e048a2d84/Dockerfile
-License: AGPL-3.0-only; see licenses/Agent2API-LICENSE-AGPL-3.0.txt. The upstream server was not rebuilt locally. The locally modified UI source files are included under module/core/ui/ and are disclosed above.
+Release: https://github.com/aimod-cc/Agent2API/releases/tag/v3.7.3
+Source commit: f1f77a082ddfc76733e9c6980f1136a9388bad84
+ARM64 asset: https://github.com/aimod-cc/Agent2API/releases/download/v3.7.3/agent2api-server-linux-arm64.tar.gz
+GitHub checksum: https://github.com/aimod-cc/Agent2API/releases/download/v3.7.3/agent2api-server-linux-arm64.tar.gz.sha256
+Asset SHA-256: 02d331e9255351fc9d41f494f50d4b5fc873f287d8afef879c717c67b7919976
+Server SHA-256: 3d91459d35e5b6c70472731617157a22a95dea964803ec5465812c67cac625f5
+Server crate: https://github.com/aimod-cc/Agent2API/tree/f1f77a082ddfc76733e9c6980f1136a9388bad84/desktop-tauri/src-tauri/server
+Cargo.lock: https://github.com/aimod-cc/Agent2API/blob/f1f77a082ddfc76733e9c6980f1136a9388bad84/desktop-tauri/src-tauri/Cargo.lock
+ARM64 build: https://github.com/aimod-cc/Agent2API/blob/f1f77a082ddfc76733e9c6980f1136a9388bad84/Dockerfile
+License: AGPL-3.0-only. See licenses/Agent2API-LICENSE-AGPL-3.0.txt.
