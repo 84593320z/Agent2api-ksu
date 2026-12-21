@@ -27,6 +27,7 @@ umask 077
 SELF=$MODDIR/agent2api-ctl; LIB=$D/inert/lib; LD=$LIB/ld-linux-aarch64.so.1; BUNDLED=$D/inert/core
 A2A_BB=; AGENT2API_HOST=127.0.0.2; AGENT2API_PROXY_PORT=3065; A2A_DB_BACKUP_MAX_MB=1024
 B=abcdef01-2345-6789-abcd-0123456789ab
+READY_PID=712; READY_START=6409; OLD_TICK_PID=958
 trace() { printf '%s\n' "$*" >> "$D/trace"; }
 nope() { trace "FORBIDDEN $*"; exit 91; }
 kill() { trace "signal $*"; }
@@ -219,7 +220,7 @@ class Lifecycle(unittest.TestCase):
         printf '401\nother\n' > "$SUPF"; must_not read_pid_record "$SUPF"
         printf '401' > "$SUPF"; must_not read_pid_record "$SUPF"
         rm "$SUPF"; ln -s "$D/missing" "$SUPF"; must_not quiescent; rm "$SUPF"
-        rec "$SUPF" 401 9 00000000-0000-0000-0000-000000000001
+        rec "$SUPF" 401 9 10000000-0000-4000-8000-000000000001
         must_not owned_ref "$SUPF"; must quiescent
         rec "$SUPF" 401 9; proc 401 9 401 401 Z
         must_not sup_pid; must quiescent
@@ -227,7 +228,7 @@ class Lifecycle(unittest.TestCase):
 
     def test_installer_attested_bare_pid_is_stale_only_after_reboot_and_if_unchanged(self):
         self.shell(r'''
-        new=fedcba98-7654-3210-fedc-ba9876543210
+        new=20000000-0000-4000-8000-000000000002
         proc 401 123 401 401 S sh
         mkdir -p "$D/system/bin"; : > "$D/system/bin/sh"; ln -s "$D/system/bin/sh" "$P/401/exe"
         printf '%s\0' sh "$SELF" _supervise > "$P/401/cmdline"
@@ -260,7 +261,7 @@ class Lifecycle(unittest.TestCase):
 
     def test_legacy_listener_requires_exact_prior_boot_file_and_clean_exit(self):
         self.shell(r'''
-        mark=$LIVEF.legacy-boot; old=fedcba98-7654-3210-fedc-ba9876543210
+        mark=$LIVEF.legacy-boot; old=20000000-0000-4000-8000-000000000002
         stamp() { sig=$(stat -c '%i:%s:%Y:%Z' "$LIVEF"); printf '%s %s %s\n' "$1" "$sig" "$2" > "$mark"; }
         line='::1|3065|3066'; echo "$line" > "$LIVEF"; echo stopped > "$STATEF"
         must_not quiescent
@@ -281,6 +282,15 @@ class Lifecycle(unittest.TestCase):
           printf "$fmt" "$line" > "$LIVEF"; stamp "$old" "$line"; must_not quiescent
         done
         echo "$line" > "$LIVEF"; stamp "$old" "$line"; must quiescent
+        printf '%s %s %s\n' "$READY_PID" "$READY_START" "$old" > "$READYF"; must quiescent; rm "$READYF"
+        printf '%s %s %s\n' "$READY_PID" "$READY_START" "$B" > "$READYF"; must_not quiescent; rm "$READYF"
+        printf '%s %s invalid-boot\n' "$READY_PID" "$READY_START" > "$READYF"; must_not quiescent; rm "$READYF"
+        printf '%s 0 %s\n' "$READY_PID" "$old" > "$READYF"; must_not quiescent; rm "$READYF"
+        printf '%s 123456789012345678901 %s\n' "$READY_PID" "$old" > "$READYF"; must_not quiescent; rm "$READYF"
+        printf '%s %s %s\nextra\n' "$READY_PID" "$READY_START" "$old" > "$READYF"; must_not quiescent; rm "$READYF"
+        printf '%s %s %s\n' "$READY_PID" "$READY_START" "$old" > "$D/old-ready"; ln -s "$D/old-ready" "$READYF"
+        must_not quiescent; rm "$READYF"
+        mkdir "$READYF"; must_not quiescent; rmdir "$READYF"
         for state in running crashloop 'stopped\n' 'stopped\0'; do
           printf '%b\n' "$state" > "$STATEF"; must_not quiescent
         done
@@ -288,6 +298,91 @@ class Lifecycle(unittest.TestCase):
         : > "$READYF"; must_not quiescent; rm "$READYF"
         ln -s "$D/missing" "$STOPF"; must_not quiescent; rm "$STOPF"
         rec "$PIDF" 412 20 "$old"; must_not quiescent; rm "$PIDF"; must quiescent
+        ''')
+
+    def test_boot_log_command_reads_bounded_tail_without_modifying_source(self):
+        self.shell(r'''
+        printf 'one\ntwo\nthree\n' > "$LOGD/boot.log"
+        expected=$(printf '[已截断：仅显示末尾最多 2 行、256 KiB 以内]\ntwo\nthree')
+        must test "$(cmd_boot_log 2)" = "$expected"
+        must test "$(cat "$LOGD/boot.log")" = "$(printf 'one\ntwo\nthree')"
+        ''')
+
+    def test_dead_modern_supervisor_and_listener_are_stopped_not_legacy_listener(self):
+        self.shell(r'''
+        # A normal v1.8 generation keeps its modern supervisor record as a
+        # dead session anchor. That is enough to classify the shutdown as
+        # stopped; legacy_listener requires the old launch.conf path without
+        # a trusted session anchor.
+        rec "$SUPF" 999 20 "$B"
+        echo stopped > "$STATEF"
+        printf '%s\n' "998 20 $B|0.0.0.0|3065|3066" > "$LIVEF"
+        status_observe
+        must test "$_state:$_state_reason" = stopped:
+        ''')
+
+    def test_device_shape_old_ready_record_and_v17_listener_pass_after_reboot(self):
+        self.shell(r'''
+        current=30000000-0000-4000-8000-000000000003
+        launch_boot=20000000-0000-4000-8000-000000000002
+        ready_boot=10000000-0000-4000-8000-000000000001
+        echo "$current" > "$P/sys/kernel/random/boot_id"
+        line='0.0.0.0|3065|3065'
+        echo stopped > "$STATEF"; : > "$STOPF"; echo "$line" > "$LIVEF"
+        sig=$(stat -c '%i:%s:%Y:%Z' "$LIVEF")
+        printf '%s %s %s\n' "$launch_boot" "$sig" "$line" > "$LIVEF.legacy-boot"
+        # Match the later gateway PID/start so only the old boot blocks readiness.
+        printf '%s %s %s\n' 420 7 "$ready_boot" > "$READYF"
+        echo "$OLD_TICK_PID" > "$TICKF"; sig=$(stat -c '%i:%s:%Y:%Z' "$TICKF")
+        printf '%s %s %s\n' "$launch_boot" "$OLD_TICK_PID" "$sig" > "$TICKF.legacy-boot"
+        must test "$launch_boot" != "$ready_boot"; must test "$ready_boot" != "$current"
+        must test "$launch_boot" != "$current"
+        # The three historical facts are separate: a marked listener/config
+        # from boot N-1, readiness from boot N-2, and a bare but installer-
+        # attested ticker from boot N-1. None is a live current generation.
+        must quiescent
+        must observe_lifecycle; must test -z "$_super"
+        status_observe; must test "$_state:$_state_reason" = stopped:
+        must test -z "$_sref$_gref"; must_not db_exists "$SUPF"; must_not db_exists "$PIDF"
+        status_snapshot
+        must test "$_state:$_state_reason:$_health_state" = stopped::inactive
+        must test "$A2A_LIVE_KNOWN" != true
+        # Status must not turn stale READY into a health/live witness.
+        must_not status_same_launch; must_not startup_phase
+        must_not grep -q '^signal' "$D/trace"
+
+        # With the old READY still present, an open DB/WAL writer vetoes start.
+        echo original > "$DBF"; echo original-wal > "$DBF-wal"
+        proc 410 12 410 410 S holder 1
+        ln -s "$DBF" "$P/410/fd/5"; ln -s "$DBF-wal" "$P/410/fd/6"
+        handoffs=0; launches=0; health_calls=0
+        start_detached() { handoffs=$((handoffs+1)); trace handoff; }
+        must_not cmd_start; must test -f "$STOPF"; must_not db_exists "$SUPF"; must_not db_exists "$PIDF"
+        must test "$(cat "$DBF")/$(cat "$DBF-wal")" = original/original-wal
+        must test "$(cat "$READYF")" = "420 7 $ready_boot"
+        must_not grep -qx handoff "$D/trace"; must_not grep -q '^signal' "$D/trace"
+        rm "$P/410/fd/5" "$P/410/fd/6"; rm -rf "$P/410"
+
+        start_detached() {
+          handoffs=$((handoffs+1)); trace "handoff $handoffs"
+          must test -d "$D/held-lifecycle"; must_not test -d "$D/held-core"
+          must_not observe_before_stage; must admit_supervisor
+          must test "$(owned_ref "$SUPF")" = "$$ 20"
+          proc 420 7 $$ $$ S child $$; rec "$PIDF" 420 7 "$current"
+          rm "$P/self"; ln -s 420 "$P/self"
+          launch_gateway() { launches=$((launches+1)); trace "launch $launches"; }
+          # The prior boot's READY cannot bless this newly registered child.
+          must_not supervisor_ready '420 7'
+          must registered_gateway sha
+          rec "$READYF" 420 7 "$current"
+          must supervisor_ready '420 7'
+        }
+        health() { health_calls=$((health_calls+1)); must_not test -d "$D/held-lifecycle"; return 0; }
+        must cmd_start; must test "$(gw_pid)" = 420; must_not test -d "$D/held-lifecycle"
+        must test "$handoffs:$launches:$health_calls" = 1:1:1
+        rm "$P/self"; ln -s "$$" "$P/self"
+        must cmd_start; must test "$handoffs:$launches" = 1:1
+        must_not grep -q '^signal' "$D/trace"
         ''')
 
     def test_proc_scan_ignores_numeric_prefix_non_pid_directories(self):
@@ -307,7 +402,7 @@ class Lifecycle(unittest.TestCase):
     def test_stale_listener_still_requires_complete_writer_scan_and_child_recheck(self):
         self.shell(r'''
         line='0.0.0.0|3065|3065'; echo "$line" > "$LIVEF"; echo stopped > "$STATEF"
-        echo "fedcba98-7654-3210-fedc-ba9876543210 $(stat -c '%i:%s:%Y:%Z' "$LIVEF") $line" > "$LIVEF.legacy-boot"
+        echo "20000000-0000-4000-8000-000000000002 $(stat -c '%i:%s:%Y:%Z' "$LIVEF") $line" > "$LIVEF.legacy-boot"
         touch "$STOPF"; echo original > "$DBF"; must quiescent
         proc 410 12 410 410 S agent2api-serve; must_not quiescent
         proc 410 12 410 410 S sh; printf '%s\0' sh "$MODDIR/libexec/launch.sh" > "$P/410/cmdline"
@@ -327,9 +422,16 @@ class Lifecycle(unittest.TestCase):
 
     def test_start_rechecks_legacy_listener_after_writer_scan(self):
         self.shell(r'''
-        old=fedcba98-7654-3210-fedc-ba9876543210; line='0.0.0.0|3065|3065'
+        old=20000000-0000-4000-8000-000000000002
+        ready_old=10000000-0000-4000-8000-000000000001
+        other_old=40000000-0000-4000-8000-000000000004
+        current=30000000-0000-4000-8000-000000000003
+        line='0.0.0.0|3065|3065'
+        echo "$current" > "$P/sys/kernel/random/boot_id"
         echo original > "$DBF"; touch "$STOPF"
         mkdirs() { nope initialize; }; start_detached() { nope detach; }
+        # Prepare a distinct inode before rename; no timestamp-resolution wait.
+        publish_ready() { printf '%s %s %s\n' "$READY_PID" "$READY_START" "$1" > "$D/ready-new" && mv -f "$D/ready-new" "$READYF"; }
         # Model a successful scan that overlaps a change to the original proof.
         # The second validation must catch it before start removes the stop flag.
         writers_quiet() {
@@ -338,12 +440,30 @@ class Lifecycle(unittest.TestCase):
             stamp) echo invalid > "$LIVEF.legacy-boot" ;;
             state) echo running > "$STATEF" ;;
             stop) : > "$STOPF" ;;
+            ready-appear) publish_ready "$ready_old" ;;
+            ready-disappear) rm -f "$READYF" ;;
+            ready-current) publish_ready "$current" ;;
+            ready-old)
+              _ready_inode=$(stat -c '%i' "$READYF")
+              printf '%s %s %s\n' "$READY_PID" "$READY_START" "$other_old" > "$READYF"
+              must test "$(stat -c '%i' "$READYF")" = "$_ready_inode" ;;
+            ready-same-content)
+              _ready_inode=$(stat -c '%i' "$READYF"); publish_ready "$ready_old"
+              must test "$(stat -c '%i' "$READYF")" != "$_ready_inode"
+              must test "$(cat "$READYF")" = "$READY_PID $READY_START $ready_old" ;;
+            ready-nul) printf '%s %s %s\0\n' "$READY_PID" "$READY_START" "$ready_old" > "$READYF" ;;
+            ready-no-newline) printf '%s %s %s' "$READY_PID" "$READY_START" "$ready_old" > "$READYF" ;;
           esac
           trace "scan $change"; return 0
         }
-        for change in listener stamp state stop; do
+        for change in listener stamp state stop ready-appear ready-disappear ready-current ready-old ready-same-content ready-nul ready-no-newline; do
           echo "$line" > "$LIVEF"; echo stopped > "$STATEF"
           echo "$old $(stat -c '%i:%s:%Y:%Z' "$LIVEF") $line" > "$LIVEF.legacy-boot"
+          case "$change" in
+            ready-disappear|ready-current|ready-old|ready-same-content|ready-nul|ready-no-newline)
+              printf '%s %s %s\n' "$READY_PID" "$READY_START" "$ready_old" > "$READYF" ;;
+            *) rm -f "$READYF" ;;
+          esac
           [ "$change" != stop ] || rm "$STOPF"
           must_not cmd_start; must grep -qx "scan $change" "$D/trace"
           must test -f "$STOPF"; must_not db_exists "$SUPF"; must_not db_exists "$PIDF"

@@ -4,6 +4,7 @@
 #
 #   agent2api-ctl start | stop | restart | status | status-json | is-running
 #   agent2api-ctl log [行数]              网关日志（默认 200 行）
+#   agent2api-ctl boot-log [行数]         开机日志（默认 100 行）
 #   agent2api-ctl get KEY                 读取配置
 #   agent2api-ctl set KEY VALUE           写入配置（重启网关后生效）
 #   agent2api-ctl unset KEY               删除配置（回落默认值）
@@ -741,6 +742,23 @@ drain_anchor() {
   [ "$_rec_boot" != "$1" ] || _drain=$_rec_pid
 }
 
+# READYF is only a readiness witness, not a live-session handle. Accept it here
+# solely when it is an exact, bounded record from a different boot.
+legacy_ready_capture() {
+  local _rr_sig _rr_after _rr_size _rec_pid _rec_start _rec_boot
+  _legacy_ready_state=missing
+  [ -e "$READYF" ] || [ -L "$READYF" ] || return 0
+  db_file "$READYF" || return 1
+  _rr_sig=$(stat -c '%i:%s:%Y:%Z' "$READYF") || return 1
+  _rr_size=${_rr_sig#*:}; _rr_size=${_rr_size%%:*}
+  case $_rr_size in ''|*[!0-9]*) return 1 ;; esac
+  [ "${#_rr_size}" -le 2 ] && [ "$_rr_size" -le 69 ] || return 1
+  read_pid_record "$READYF" || return 1
+  case $_rec_start in ''|0*|*[!0-9]*) return 1 ;; esac
+  [ "${#_rec_start}" -le 20 ] && valid_boot_id "$_rec_boot" && [ "$_rec_boot" != "$1" ] || return 1
+  db_file "$READYF" && _rr_after=$(stat -c '%i:%s:%Y:%Z' "$READYF") && [ "$_rr_after" = "$_rr_sig" ] || return 1
+  _legacy_ready_state="$_rr_sig|$_rec_pid $_rec_start $_rec_boot"
+}
 # A clean v1.7 exit can leave host|port|panel behind after unlinking both
 # PIDs. Only exempt the exact launch file seen by the installer on a prior
 # boot. Never use this hint as listener evidence, a PID, or a substitute for
@@ -748,7 +766,8 @@ drain_anchor() {
 legacy_launch_stale() {
   local _mark=$LIVEF.legacy-boot _old _rest _sig _host _port _panel
   db_dir "$DATA" && db_dir "$RUND" && db_file "$LIVEF" && db_file "$_mark" && db_file "$STATEF" || return 1
-  ! db_exists "$SUPF" && ! db_exists "$PIDF" && ! db_exists "$READYF" || return 1
+  ! db_exists "$SUPF" && ! db_exists "$PIDF" || return 1
+  legacy_ready_capture "$1" || return 1
   if db_exists "$STOPF"; then db_file "$STOPF" || return 1; fi
   printf 'stopped\n' | cmp -s - "$STATEF" || return 1
   [ "$(stat -c %s "$LIVEF")" -le 64 ] && [ "$(stat -c %s "$_mark")" -le 192 ] || return 1
@@ -764,7 +783,7 @@ legacy_launch_stale() {
 }
 
 quiescent() {  # $1 admitted supervisor; $2 saved SID; $3 unadmitted self to exclude during admission
-  local _except=${1:-} _saved=${2:-} _boot _group _observed _drain _legacy_launch=0
+  local _except=${1:-} _saved=${2:-} _boot _group _observed _drain _legacy_launch=0 _legacy_ready _legacy_ready_state
   _quiet_reason=records
   # Missing role paths (or two empty references) cannot prove ownership or absence.
   [ -n "$SUPF" ] && [ -n "$PIDF" ] && [ -n "$TICKF" ] && [ -n "$DBF" ] || return 1
@@ -785,6 +804,7 @@ quiescent() {  # $1 admitted supervisor; $2 saved SID; $3 unadmitted self to exc
     if [ -e "$LIVEF" ] || [ -L "$LIVEF" ]; then
       _quiet_reason=legacy_listener
       legacy_launch_stale "$_boot" || return 1
+      _legacy_ready=$_legacy_ready_state
       _legacy_launch=1
     elif [ -e "$STATEF" ] || [ -L "$STATEF" ]; then
       [ -f "$STATEF" ] && [ ! -L "$STATEF" ] && [ "$(cat "$STATEF")" = stopped ] || return 1
@@ -794,6 +814,7 @@ quiescent() {  # $1 admitted supervisor; $2 saved SID; $3 unadmitted self to exc
   if [ "$_legacy_launch" = 1 ]; then
     _quiet_reason=legacy_listener
     legacy_launch_stale "$_boot" || return 1
+    [ "$_legacy_ready_state" = "$_legacy_ready" ] || return 1
   fi
   _quiet_reason=
 }
@@ -1508,6 +1529,7 @@ log_read() {  # file, requested lines (excluding the notice)
   rm -f "$_tmp"
   return "$_rc"
 }
+cmd_boot_log() { log_read "$LOGD/boot.log" "${1:-100}"; }
 
 # Publish a bounded suffix on the archive filesystem; never truncate after a
 # failed or short copy. All rotators and launch checkpoints use the logs lock.
@@ -4369,6 +4391,7 @@ case "$1" in
   is-running)     [ -n "$(sup_pid)" ] ;;
   log|logs)       log_read "$LOG" "${2:-200}" ;;
   supervisor-log) log_read "$SUPLOG" "${2:-100}" ;;
+  boot-log)       cmd_boot_log "${2:-100}" ;;
   get)            [ -n "$2" ] || die "用法：get KEY"; cmd_get "$2" ;;
   set)            [ -n "$2" ] || die "用法：set KEY VALUE"; _k=$2; shift 2; cmd_set "$_k" "$@" ;;
   unset)          [ -n "$2" ] || die "用法：unset KEY"; cmd_unset "$2" ;;

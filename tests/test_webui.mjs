@@ -472,6 +472,7 @@ test('unknown status explains the observation without enabling writes or echoing
   for (const [state_reason, message, extra] of [
     ['db_open', /仍有进程打开了数据库/], ['fd_list', /无法完整列出/], ['fd_target', /复查后仍无法识别/],
     ['fd_changed', /文件列表发生变化/], ['core_lock', /内核锁/], ['lifecycle_busy', /设备操作正在交接/], ['records', /运行记录/, {pid:'22'}],
+    ['legacy_listener', /无法确认旧网关已停止/],
     ['supervisor_pending', /守护进程已登记/, {running:true, supervisor_pid:'11'}],
     ['proc_changed', /进程发生变化/], ['db_identity', /数据库文件身份/], ['db_changed', /数据库主文件或辅助文件发生变化/],
     ['unexpected-private-text', /无法确认旧网关/], [42, /记录不一致/]
@@ -737,6 +738,38 @@ test('rollback requires a second, still-current DB confirmation; never auto-resu
     assert.deepEqual(ui.ops, decision === 'confirm' ? [rollback,`rollback --with-db-if ${'01'.repeat(16)} ${'a'.repeat(64)}`] : [rollback]);
     const count = ui.dialogs.length; await ui.run(`finishOpResult('rollback',{rc:2,out:'x'},true)`); assert.equal(ui.dialogs.length,count);
   }
+});
+
+test('unknown state keeps writes disabled while boot log is read once and redacted', async () => {
+  const ui = fixture({status:{...stopped(),state:'unknown',state_reason:'legacy_listener',live_listener_known:false}});
+  await tick();
+  assert.equal(ui.id('btnToggle').disabled,true);
+  assert.match(ui.id('statusWhy').textContent,/无法确认旧网关已停止/);
+  assert.equal(ui.cmds.filter(c => c.endsWith(' boot-log 100')).length,0,'unknown status does not read boot log automatically');
+
+  const raw = '[boot fixture] token=sample-value\npublic detail\n';
+  const expected = '[boot fixture] token=[已隐藏]\npublic detail\n';
+  ui.onCommand = cmd => cmd.endsWith(' boot-log 100') ? {stdout:raw} : {stdout:'supervisor sample\n'};
+  await ui.fire('[data-tab="boot"]'); await tick(); await tick();
+  assert.equal(ui.id('logOut').textContent,expected.trimEnd());
+  assert.equal(ui.id('logOut').getAttribute('aria-label'),'当前日志');
+  assert.equal(ui.id('btnLogRefresh').disabled,false);
+  await ui.fire('#btnLogCopy'); assert.equal(ui.clipboard.at(-1),expected);
+  await ui.fire('#btnLogExport'); assert.equal(await ui.blobs.at(-1).text(),expected);
+  assert.match(ui.downloads.at(-1).name,/agent2api-boot-redacted\.txt$/);
+  assert.deepEqual(ui.ops,[]);
+  assert.equal(ui.cmds.filter(c => c.endsWith(' boot-log 100')).length,1);
+  const statusReads = ui.cmds.filter(c => c.endsWith(' status-json')).length;
+
+  ui.clock += 120000; await ui.run('tick()'); await tick();
+  assert.equal(ui.cmds.filter(c => c.endsWith(' status-json')).length,statusReads,'nonretryable legacy unknown does not start a status polling loop');
+  assert.equal(ui.cmds.filter(c => c.endsWith(' boot-log 100')).length,1,'unknown legacy state does not trigger a boot-log polling loop');
+  await ui.fire('[data-tab="sup"]'); await tick(); await tick();
+  assert.equal(ui.id('logOut').textContent,'supervisor sample');
+  assert.equal(ui.cmds.filter(c => c.endsWith(' boot-log 100')).length,1,'switching tabs does not reread or mix the boot log');
+  assert.deepEqual(ui.ops,[]);
+  assert.ok(ui.cmds.every(c => / (status-json|uiop status|boot-log 100|supervisor-log 200)$/.test(c)));
+  await assertClosed(ui);
 });
 
 test('log filters AND locally, redact or preserve whole original on copy and export, never jump a reader to bottom', async () => {

@@ -99,12 +99,29 @@ remember_legacy_launch() (
   file=$DATA/run/launch.conf; mark=$file.legacy-boot
   [ -d "$DATA/run" ] && [ ! -L "$DATA/run" ] && [ -f "$file" ] && [ ! -L "$file" ] || exit 1
   [ ! -L "$mark" ] && { [ ! -e "$mark" ] || [ -f "$mark" ]; } || exit 1
-  sig=$(stat -c '%i:%s:%Y:%Z' "$file") && [ -n "$sig" ] && [ "$(stat -c %s "$file")" -le 64 ] || exit 1
-  IFS= read -r boot < /proc/sys/kernel/random/boot_id || exit 1
-  printf '%s\n' "$boot" | grep -Eq '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' || exit 1
+  # Bound the read from stat data first. Keep this signature across the read so
+  # a replacement or in-place rewrite cannot be attested as the observed row.
+  sig=$(stat -c '%i:%s:%Y:%Z' "$file") || exit 1
+  size=${sig#*:}; size=${size%%:*}
+  case "$size" in ''|*[!0-9]*) exit 1 ;; esac
+  [ "${#size}" -le 3 ] && [ "$size" -le 192 ] || exit 1
   IFS= read -r line < "$file" || exit 1
+  [ "$(stat -c '%i:%s:%Y:%Z' "$file")" = "$sig" ] || exit 1
+  # A matching first line is not enough: reject trailing rows, NULs, and
+  # missing final LF before either silently skipping or creating a marker.
+  printf '%s\n' "$line" | cmp -s - "$file" || exit 1
+  # Modern records are already boot-bound (pid start boot|host|proxy|panel);
+  # they need no migration mark. A private success token distinguishes this
+  # case without reserving a failure status that an external tool can return.
+  if printf '%s\n' "$line" | grep -Eq '^[1-9][0-9]{0,9} [1-9][0-9]{0,19} [0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}[|][0-9a-fA-F:.]+[|][1-9][0-9]{0,4}[|][1-9][0-9]{0,4}$'; then
+    printf '%s' modern
+    exit 0
+  fi
   # Only the old three-field shape. The controller also validates the IP and port ranges.
   printf '%s\n' "$line" | grep -Eq '^[0-9a-fA-F:.]+[|][1-9][0-9]{0,4}[|][1-9][0-9]{0,4}$' || exit 1
+  [ "$size" -le 64 ] || exit 1
+  IFS= read -r boot < /proc/sys/kernel/random/boot_id || exit 1
+  printf '%s\n' "$boot" | grep -Eq '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' || exit 1
   if [ -f "$mark" ] && [ ! -L "$mark" ]; then
     oldboot= oldsig= oldline= extra=
     { IFS=' ' read -r oldboot oldsig oldline && ! IFS= read -r extra && [ -z "$extra" ]; } < "$mark" || :
@@ -255,7 +272,13 @@ fi
 for role in supervisor gateway ticker; do
   remember_legacy_pid "$DATA/run/$role.pid" 2>/dev/null || :
 done
-remember_legacy_launch 2>/dev/null || :
+if [ -e "$DATA/run/launch.conf" ] || [ -L "$DATA/run/launch.conf" ]; then
+  if launch_result=$(remember_legacy_launch 2>/dev/null); then
+    [ "$launch_result" = modern ] || ui_print "  已为现存监听记录登记跨重启核验线索；重启后控制器会重新检查"
+  else
+    ui_print "⚠️ 发现现存监听记录，但未能登记跨重启核验线索；保留记录与数据。若管理页仍显示状态未知，请查看安装日志和开机日志，不要强行启动或删除记录。"
+  fi
+fi
 
 # 仅在所有安装检查和写入成功后废止旧决定。此前任何一步中止，仍可按原决定重试卸载。
 PURGE_MARKER="$DATA/.purge-on-uninstall"

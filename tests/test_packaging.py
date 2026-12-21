@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("verify_module", ROOT / "scripts/verify-module.py")
 v = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(v)
-PINNED_CORE = "c1d25d25010ee03553af6204533dac562da98356eaacc3f612d920a8be305d18"
+PINNED_CORE = "d45684ad30506ee80843ba7ae13b9d1bc240bd829ee480ed53877c17146b8154"
 DB_HELPERS = ("libexec/db-snapshot.sh", "libexec/db-transaction.sh")
 
 
@@ -289,6 +289,7 @@ class Installer(FixtureTest):
         loader.write_text('#!/bin/sh\n: > "$LOADER_CALLED"\n')
         loader.chmod(0o755)
         self.entry_called = self.base / "unexpected-entry"
+        self.failure_hit = self.base / "injected-failure-hit"
         for name in ("agent2api-ctl", "libexec/launch.sh", "defaults/agent2api.env", *DB_HELPERS):
             (self.root / name).write_text(': > "$ENTRY_CALLED"; exit 97\n')
         # xargs launches sha256sum as a separate program. A failing child still
@@ -301,12 +302,13 @@ class Installer(FixtureTest):
         sha_tool.chmod(0o755)
 
     def install(self, fail="", ok=False):
+        self.failure_hit.unlink(missing_ok=True)
         busybox = os.environ.get("A2A_TEST_BUSYBOX")
         shell = [busybox, "sh"] if busybox else ["sh"]
         env = {**os.environ, "ARCH": "arm64", "API": "24",
             "PATH": str(self.tools) + os.pathsep + os.defpath,
             "MODPATH": str(self.root), "FAIL": fail, "LOADER_CALLED": str(self.loader_called),
-            "ENTRY_CALLED": str(self.entry_called)}
+            "ENTRY_CALLED": str(self.entry_called), "FAIL_HIT": str(self.failure_hit)}
         if busybox:
             env["ASH_STANDALONE"] = "1"
         proc = subprocess.run([*shell, "-c", '''
@@ -329,6 +331,47 @@ class Installer(FixtureTest):
             set_perm() {
                 [ "$FAIL:$1" != "perm:$MODPATH/action.sh" ] || return 1
                 [ "$FAIL" = noop-perm ] || command chmod "$4" "$1"
+            }
+            stat() {
+                if [ "$FAIL" = legacy-launch-stat ] && [ "$1:$2" = "-c:%i:%s:%Y:%Z" ]; then
+                    case "$3" in */run/launch.conf) : > "$FAIL_HIT"; return 1 ;; esac
+                fi
+                command stat "$@"
+            }
+            grep() {
+                if [ "$FAIL" = legacy-launch-grep ]; then
+                    # ash may pass -Eq as one option or -E -q separately; find
+                    # the exact old-record pattern instead of assuming an arg index.
+                    for arg do
+                        case "$arg" in
+                            '^[0-9a-fA-F:.]+[|][1-9][0-9]{0,4}[|][1-9][0-9]{0,4}$')
+                                : > "$FAIL_HIT"
+                                return 1
+                                ;;
+                        esac
+                    done
+                fi
+                command grep "$@"
+            }
+            cmp() {
+                if [ "$FAIL:$1:$3" = "legacy-launch-cmp:-s:$DATA/run/launch.conf" ]; then
+                    : > "$FAIL_HIT"
+                    return 1
+                fi
+                command cmp "$@"
+            }
+            mktemp() {
+                case "$FAIL:$1" in
+                    *legacy-launch-mktemp:*launch.conf.legacy-boot.XXXXXX) : > "$FAIL_HIT"; return 1 ;;
+                esac
+                command mktemp "$@"
+            }
+            mv() {
+                case "$FAIL:$3" in
+                    legacy-launch-mv:*launch.conf.legacy-boot) : > "$FAIL_HIT"; return 1 ;;
+                    legacy-launch-mv2:*launch.conf.legacy-boot) : > "$FAIL_HIT"; return 2 ;;
+                esac
+                command mv "$@"
             }
             mkdir() { [ "$FAIL" != mkdir ] && command mkdir "$@"; }
             chmod() { [ "$FAIL" != "chmod-$1" ] && command chmod "$@"; }
@@ -488,6 +531,75 @@ class Installer(FixtureTest):
         self.install()
         self.assertFalse(self.loader_called.exists())
         self.assertFalse(self.data.exists())
+
+    def test_legacy_launch_mark_failures_are_visible_and_preserve_record(self):
+        run = self.data / "run"
+        run.mkdir(parents=True)
+        boot = self.base / "proc/sys/kernel/random/boot_id"
+        boot.parent.mkdir(parents=True, exist_ok=True)
+        boot.write_text(self.BOOT + "\n")
+        live = run / "launch.conf"
+        live.write_text("0.0.0.0|3065|3066\n")
+        mark = run / "launch.conf.legacy-boot"
+        success = self.install(ok=True)
+        self.assertIn("已为现存监听记录登记跨重启核验线索", success)
+        self.assertTrue(mark.is_file())
+        self.assertEqual(live.read_text(), "0.0.0.0|3065|3066\n")
+        for fail in ("legacy-launch-stat", "legacy-launch-grep",
+                     "legacy-launch-cmp", "legacy-launch-mktemp", "legacy-launch-mv"):
+            with self.subTest(fail=fail):
+                mark.unlink(missing_ok=True)
+                output = self.install(fail, ok=True)
+                self.assertTrue(self.failure_hit.is_file(), f"fault injection was not reached: {fail}")
+                self.assertIn("未能登记跨重启核验线索", output)
+                self.assertNotIn("已为现存监听记录登记跨重启核验线索", output)
+                self.assertEqual(live.read_text(), "0.0.0.0|3065|3066\n")
+                self.assertFalse(mark.exists())
+                self.assertFalse(list(run.glob("launch.conf.legacy-boot.*")))
+        old_proof = "fedcba98-7654-3210-fedc-ba9876543210 1:2:3:4 0.0.0.0|3065|3066\n"
+        mark.write_text(old_proof)
+        output = self.install("legacy-launch-mv2", ok=True)
+        self.assertTrue(self.failure_hit.is_file(), "mv status 2 fault injection was not reached")
+        self.assertIn("未能登记跨重启核验线索", output)
+        self.assertEqual(mark.read_text(), old_proof)
+        self.assertFalse(list(run.glob("launch.conf.legacy-boot.*")))
+
+    def test_modern_launch_record_needs_no_legacy_mark_or_notice(self):
+        run = self.data / "run"
+        run.mkdir(parents=True)
+        boot = self.base / "proc/sys/kernel/random/boot_id"
+        boot.parent.mkdir(parents=True, exist_ok=True)
+        boot.write_text(self.BOOT + "\n")
+        live = run / "launch.conf"
+        record = f"4321 1683912 {self.BOOT}|0.0.0.0|3065|3066\n"
+        live.write_text(record)
+        output = self.install(ok=True)
+        self.assertNotIn("登记跨重启核验线索", output)
+        self.assertEqual(live.read_text(), record)
+        self.assertFalse((run / "launch.conf.legacy-boot").exists())
+        for malformed in (record.encode() + b"extra\n", record.encode() + b"\0tail"):
+            with self.subTest(malformed=malformed):
+                live.write_bytes(malformed)
+                output = self.install(ok=True)
+                self.assertIn("未能登记跨重启核验线索", output)
+                self.assertNotIn("已为现存监听记录登记跨重启核验线索", output)
+                self.assertEqual(live.read_bytes(), malformed)
+                self.assertFalse((run / "launch.conf.legacy-boot").exists())
+        oversized_modern = (f"4321 1683912 {self.BOOT}|" + "a" * 140 + "|3065|3066\n").encode()
+        live.write_bytes(oversized_modern)
+        output = self.install(ok=True)
+        self.assertIn("未能登记跨重启核验线索", output)
+        self.assertEqual(live.read_bytes(), oversized_modern)
+        self.assertFalse((run / "launch.conf.legacy-boot").exists())
+        oversized_legacy = ("a" * 60 + "|3065|3066\n").encode()
+        live.write_bytes(oversized_legacy)
+        output = self.install(ok=True)
+        self.assertIn("未能登记跨重启核验线索", output)
+        self.assertEqual(live.read_bytes(), oversized_legacy)
+        self.assertFalse((run / "launch.conf.legacy-boot").exists())
+        live.unlink()
+        output = self.install(ok=True)
+        self.assertNotIn("登记跨重启核验线索", output)
 
     def test_setup_failures_do_not_report_success_or_publish_partial_config(self):
         for fail in ("recursive", "noop-perm", "perm", "mkdir", "chmod-0700", "write", "chmod-0600", "publish"):

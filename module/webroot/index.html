@@ -452,6 +452,7 @@ button.mini{cursor:pointer}
   <div class="chips" id="chips" role="tablist" aria-label="日志类别">
     <button type="button" class="chip on" data-tab="gw" role="tab" aria-selected="true" aria-controls="logOut" tabindex="0">网关日志</button>
     <button type="button" class="chip" data-tab="sup" role="tab" aria-selected="false" aria-controls="logOut" tabindex="-1">守护日志</button>
+    <button type="button" class="chip" data-tab="boot" role="tab" aria-selected="false" aria-controls="logOut" tabindex="-1">开机日志</button>
     <button type="button" class="chip" data-tab="doctor" role="tab" aria-selected="false" aria-controls="logOut" tabindex="-1">环境自检</button>
     <button type="button" class="chip" data-tab="probe" role="tab" aria-selected="false" aria-controls="logOut" tabindex="-1">隔离环境自检</button>
   </div>
@@ -1125,7 +1126,7 @@ function unknownStatusMessage(code) {
     case 'proc_changed': return '检查期间进程发生变化或无法复核，请重试读取。';
     case 'proc_stat': case 'proc_cmd': return '无法完整读取进程信息，请重试读取。';
     case 'old_session': return '检测到旧会话或相关进程，请等待其退出后重试读取。';
-    case 'legacy_listener': return '旧版监听记录未通过校验。请保留记录并查看启动日志。';
+    case 'legacy_listener': return '无法确认旧网关已停止。请保留运行记录，查看开机和守护日志；安装提示请查看模块管理器的安装输出。不要盲目重刷或强行启动。';
     case 'records': return '无法从运行记录确认旧网关已停止。请保留记录并查看日志。';
     default: return '无法确认旧网关及其写入进程已停止。请稍后重试或查看守护日志';
   }
@@ -1699,7 +1700,7 @@ $('rollbackItem').onclick = () => withIntent('rollback', async (s, verify) => {
 
 /* ── 日志页 ───────────────────────────────────────────────── */
 // In-memory samples only. A filter never changes what is copied/exported or enters a shell command.
-const logs = Object.fromEntries(['gw','sup','doctor','probe'].map(t => [t, { raw: '', note: '', loading: false, top: 0 }]));
+const logs = Object.fromEntries(['gw','sup','boot','doctor','probe'].map(t => [t, { raw: '', note: '', loading: false, top: 0 }]));
 const diagnostic = t => t === 'doctor' || t === 'probe';
 function saveDiagnostic(tab, r) {
   const rec = logs[tab], done = r && Number.isInteger(r.rc) && r.rc >= 0;
@@ -1760,7 +1761,8 @@ async function loadLog() {
         // finishOpResult already restored a previous DONE for this tab, if one existed.
         if (r?.restoredCommand !== cmd) saveDiagnostic(tab, r);
       } else {
-        const r = await sh(CTL + (tab === 'gw' ? ' log 300' : ' supervisor-log 200'), 20000);
+        const cmd = tab === 'gw' ? ' log 300' : tab === 'sup' ? ' supervisor-log 200' : ' boot-log 100';
+        const r = await sh(CTL + cmd, 20000);
         rec.raw = r.errno === 0 ? r.stdout : '';
         rec.note = r.errno !== 0 ? '读取失败（' + r.errno + '）：' + redactLog(lastLine(r)) : rec.raw ? '已读取 ' + new Date().toLocaleTimeString() : '日志为空';
       }

@@ -281,6 +281,42 @@ esac
         must test "$(cat "$DBF")/$(cat "$DBF-wal")" = sentinel/wal
         ''')
 
+    def test_reinstall_can_attest_v17_listener_after_marker_failure_then_reboot(self):
+        fixture = self.fixture
+        run = fixture.data / 'run'
+        run.mkdir(parents=True)
+        boot = fixture.base / 'proc/sys/kernel/random/boot_id'
+        boot.parent.mkdir(parents=True)
+        boot.write_text('abcdef01-2345-6789-abcd-0123456789ab\n')
+        (run / 'state').write_text('stopped\n')
+        live = run / 'launch.conf'
+        live.write_text('0.0.0.0|3065|3066\n')
+
+        failed = fixture.install(fail='legacy-launch-stat', ok=True)
+        self.assertIn('未能登记跨重启核验线索', failed)
+        mark = Path(str(live) + '.legacy-boot')
+        self.assertFalse(mark.exists())
+        self.run_controller(r'''
+        status_observe; must test "$_state:$_state_reason" = unknown:legacy_listener
+        must_not cmd_start
+        echo fedcba98-7654-3210-fedc-ba9876543210 > "$P/sys/kernel/random/boot_id"
+        status_observe; must test "$_state:$_state_reason" = unknown:legacy_listener
+        must_not cmd_start
+        ''')
+
+        repair = fixture.install(ok=True)
+        self.assertIn('已为现存监听记录登记跨重启核验线索', repair)
+        self.assertTrue(mark.is_file())
+        self.assertEqual(mark.read_text().split()[0], 'fedcba98-7654-3210-fedc-ba9876543210')
+        self.run_controller(r'''
+        echo fedcba98-7654-3210-fedc-ba9876543210 > "$P/sys/kernel/random/boot_id"
+        status_observe; must test "$_state:$_state_reason" = unknown:legacy_listener
+        echo 12345678-1234-5678-abcd-0123456789ab > "$P/sys/kernel/random/boot_id"
+        status_observe; must test "$_state:$_state_reason" = stopped:
+        must test "$(cat "$LIVEF")" = '0.0.0.0|3065|3066'
+        must_not grep -q '^signal' "$D/trace"
+        ''')
+
     def test_installed_records_with_reused_pids_and_open_wal(self):
         fixture = self.fixture
         run = fixture.data / 'run'
