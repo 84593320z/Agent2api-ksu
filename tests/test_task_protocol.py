@@ -28,6 +28,7 @@ die() { echo "$*" >&2; exit 1; }
 lock_take() { mkdir "$RUND/$1.mock-lock" 2>/dev/null; }
 lock_drop() { rmdir "$RUND/$1.mock-lock"; }
 lock_busy() { [ -d "$RUND/$1.mock-lock" ]; }
+leave_app_cgroup() { : > "$BOX/escaped"; [ ! -e "$BOX/contained" ]; }
 group_alive() { [ -e "$BOX/live-child" ]; }
 is_ours() {
   if [ -f "$BOX/late-rc" ]; then command mv "$BOX/late-rc" "$UIOP/rc"; fi
@@ -96,6 +97,24 @@ class TaskProtocol(unittest.TestCase):
         self.assertEqual(self.actions('launches'), [A + ' lan on'])
         self.assertEqual(self.actions(), ['lan on'])
         self.assertEqual(self.call('status', A).splitlines(), ['V2 DONE ' + A + ' 0', 'lan on', '0', 'result: lan on'])
+
+    def test_worker_leaves_the_manager_cgroup_first_and_reports_containment(self):
+        self.submit(A, '-', 'lan', 'on')
+        self.call('worker', A, 'lan', 'on')
+        self.assertTrue((self.box / 'escaped').exists())
+        self.assertEqual(self.call('status', A).splitlines()[3:], ['result: lan on'])
+        (self.box / 'escaped').unlink()
+        (self.box / 'contained').touch()
+        self.submit(B, A, 'lan', 'off')
+        self.call('worker', B, 'lan', 'off')
+        self.assertTrue((self.box / 'escaped').exists())
+        receipt = self.call('status', B).splitlines()
+        self.assertEqual(receipt[:3], ['V2 DONE ' + B + ' 0', 'lan off', '0'])
+        self.assertIn('未能把后台任务移出管理器的进程分组', receipt[3])
+        self.assertEqual(receipt[4:], ['result: lan off'])
+        # A repeated delivery may move itself, but never runs the action again.
+        self.call('worker', B, 'lan', 'off', rc=1)
+        self.assertEqual(self.actions(), ['lan on', 'lan off'])
 
     def test_stale_reader_clear_and_submit_cannot_consume_or_replay(self):
         self.submit(A, '-', 'update', 'v1.2.3'); self.call('worker', A, 'update', 'v1.2.3')

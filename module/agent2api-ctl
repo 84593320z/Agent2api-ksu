@@ -845,20 +845,32 @@ boot_retry_in_window() {
 }
 
 start_quiet() {
-  local _result
+  local _result _retry=0
   if quiescent "$@"; then return 0; else _result=$?; fi
+  if [ "${_boot_start:-0}" = 1 ] || [ "${_retry_incomplete:-0}" = 1 ]; then _retry=1; fi
   case "$_result:$_quiet_reason" in
     3:fd_changed) ;;  # Also supported on manual start, as before.
     3:fd_list|3:fd_target|3:proc_changed|3:proc_stat|3:proc_cmd)
-      [ "${_boot_start:-0}" = 1 ] || return "$_result" ;;
+      [ "$_retry" = 1 ] || return "$_result" ;;
     *) return "$_result" ;;
   esac
-  if [ "${_boot_start:-0}" = 1 ]; then
+  # Boot and the registered supervisor may catch procfs between two snapshots
+  # of a short-lived process. Re-observe once after a pause; a positive DB or
+  # old-session hit is never retried, and a second incomplete result still fails.
+  if [ "$_retry" = 1 ]; then
     boot_retry_in_window || return "$_result"
-    boot_still_requested || { _quiet_reason=${_boot_request_reason:-boot_request_changed}; return 1; }
-    echo "开机检查暂时无法完成（$_quiet_reason），1 秒后重新核验一次。" >&2
+    if [ "${_boot_start:-0}" = 1 ]; then
+      boot_still_requested || { _quiet_reason=${_boot_request_reason:-boot_request_changed}; return 1; }
+    fi
+    if [ "${_retry_incomplete:-0}" = 1 ]; then
+      sup_log "停写检查暂时无法完成（$_quiet_reason），1 秒后重新核验一次"
+    else
+      echo "开机检查暂时无法完成（$_quiet_reason），1 秒后重新核验一次。" >&2
+    fi
     sleep 1 || return "$_result"
-    boot_still_requested || { _quiet_reason=${_boot_request_reason:-boot_request_changed}; return 1; }
+    if [ "${_boot_start:-0}" = 1 ]; then
+      boot_still_requested || { _quiet_reason=${_boot_request_reason:-boot_request_changed}; return 1; }
+    fi
     boot_retry_in_window || return "$_result"
   fi
   quiescent "$@"
@@ -866,6 +878,7 @@ start_quiet() {
 
 # Unlike the parent, a supervisor must never consume an existing stop flag.
 supervisor_start_quiet() {
+  local _retry_incomplete=1
   _quiet_reason=stop_requested
   ! db_exists "$STOPF" || return 1
   start_quiet "$@" || return $?
@@ -2138,7 +2151,9 @@ apply_pending() { # core-only update or manual keep-DB rollback
 
 # 从 App（KSU 管理器 / WebUI）里启动时，进程会落在该 App 的 cgroup 里：App 被划掉或进后台
 # 冻结（Android 11+ cached apps freezer）时网关会被一起杀掉 / 冻住，cpuset 也会被限制在小核。
-escape_cgroup() {
+# Returns nonzero only if this shell is verifiably still inside an app cgroup.
+leave_app_cgroup() {
+  local _f
   grep -q 'uid_' /proc/self/cgroup 2>/dev/null || return 0
   for _f in /sys/fs/cgroup/cgroup.procs /acct/cgroup.procs; do
     [ -w "$_f" ] && echo $$ > "$_f" 2>/dev/null
@@ -2147,7 +2162,10 @@ escape_cgroup() {
     /top-app|/foreground|/background|/restricted)
       [ -w /dev/cpuset/cgroup.procs ] && echo $$ > /dev/cpuset/cgroup.procs 2>/dev/null ;;
   esac
-  grep -q 'uid_' /proc/self/cgroup 2>/dev/null && sup_log "⚠️ 未能脱离 App 的 cgroup，关闭管理器可能连带停止网关"
+  ! grep -q 'uid_' /proc/self/cgroup 2>/dev/null
+}
+escape_cgroup() {
+  leave_app_cgroup || sup_log "⚠️ 未能脱离 App 的 cgroup，关闭管理器可能连带停止网关"
   return 0
 }
 
@@ -2423,6 +2441,26 @@ supervisor_backoff() {
   sup_log "网关异常退出 rc=$rc（运行 ${dur}s），连续第 $fails 次，${d}s 后重启"
 }
 
+# A transient procfs/descriptor listing failure is not proof that a writer is
+# present, but it is also not permission to launch. After one in-process
+# recheck, retry the supervisor gate with a short bounded backoff instead of
+# sleeping the ordinary 30 seconds used for real lifecycle failures.
+supervisor_gate_nap() {
+  local _gate_reason=${_quiet_reason:-records} _gate_delay=30
+  case "$_gate_reason" in
+    fd_list|fd_target|fd_changed|proc_changed|proc_stat|proc_cmd)
+      quiet_fails=$(( ${quiet_fails:-0} + 1 ))
+      case $quiet_fails in
+        1) _gate_delay=1 ;; 2) _gate_delay=2 ;; 3) _gate_delay=4 ;;
+        4) _gate_delay=8 ;; 5) _gate_delay=15 ;; *) _gate_delay=30 ;;
+      esac
+      sup_log "停写检查暂时无法完成（$_gate_reason），${_gate_delay}s 后复核"
+      ;;
+    *) quiet_fails=0 ;;
+  esac
+  sup_nap "$_gate_delay"
+}
+
 # Called under core. This test may only skip work, never authorize a write.
 # Validate the tree once in the ordinary no-switch case. Unknown versions,
 # migrations, repairs and upgrades must take the full offline path instead.
@@ -2470,7 +2508,7 @@ local _initial_sync=1 _boot_start=${A2A_BOOT_START:-0} _before_stop=absent _stag
   if [ "$_boot_start" = 1 ]; then
     case $_boot_deadline in ''|*[!0-9]*) case $_stage_start in ''|*[!0-9]*) _boot_deadline=0 ;; *) _boot_deadline=$((_stage_start + 30000)) ;; esac ;; esac
   else _boot_deadline=; fi
-  fails=0; KICK=0; GW=; _gw_id=; _last_ready_digest=
+  fails=0; quiet_fails=0; KICK=0; GW=; _gw_id=; _last_ready_digest=
   admit_supervisor || { sup_log "❌ 无法确认旧实例已经停止或登记新会话；未启动（${_quiet_reason:-registration}）"; return 1; }
   mkdirs || return 1
   trap on_term TERM INT
@@ -2484,14 +2522,14 @@ local _initial_sync=1 _boot_start=${A2A_BOOT_START:-0} _before_stop=absent _stag
     # One admission/commit boundary: consume even marker-only or DONE cleanup
     # before considering fallback, backup or publishing another PID. The DB
     # consumer verifies both images and budgets the restore peak under this lock.
-    if ! lock_take core 120; then sup_log '无法获取内核锁（core_lock）'; sup_nap 30; continue; fi
+    if ! lock_take core 120; then sup_log '无法获取内核锁（core_lock）'; quiet_fails=0; sup_nap 30; continue; fi
     if db_exists "$STOPF"; then lock_drop core; break; fi
     if [ "$(owned_ref "$SUPF")" != "$SUP_REF" ]; then
       lock_drop core; sup_log '无法核实守护登记；暂停启动'; sup_nap 30; continue
     fi
     if ! supervisor_start_quiet "$$"; then
       sup_log "主循环停写检查未通过（${_quiet_reason:-records}）；保留数据库与内核"
-      lock_drop core; sup_nap 30; continue
+      lock_drop core; supervisor_gate_nap; continue
     fi
     # A settings change plus restart may have won core while we were waiting.
     load_env
@@ -2503,14 +2541,14 @@ local _initial_sync=1 _boot_start=${A2A_BOOT_START:-0} _before_stop=absent _stag
     _quiet_reason=
     if ! prepare_launch_core; then
       sup_log "启动准备未通过（${_quiet_reason:-core_or_transaction}），保留现场"
-      lock_drop core; sup_nap 30; continue
+      lock_drop core; supervisor_gate_nap; continue
     fi
     _cs=$(db_hash "$ACTIVE/agent2api-server")
     startup_stage 内核与事务检查
     _quiet_reason=
     if [ -z "$_cs" ] || ! supervisor_start_quiet "$$" || pending_transaction_present || ! backup_db_for "$_cs"; then
       sup_log "启动前备份检查未通过（${_quiet_reason:-backup}）"
-      update_desc '⚠️ 未能确认停写并校验数据库备份 · 网关保持停止'; lock_drop core; sup_nap 30; continue
+      update_desc '⚠️ 未能确认停写并校验数据库备份 · 网关保持停止'; lock_drop core; supervisor_gate_nap; continue
     fi
     startup_stage 停写复核与备份
     # Cheap display hint only; never read this to authorize recovery. A .next
@@ -2527,8 +2565,9 @@ local _initial_sync=1 _boot_start=${A2A_BOOT_START:-0} _before_stop=absent _stag
     # the last evidence of an old PID (or release the registered child) on doubt.
     if pending_transaction_present || ! supervisor_start_quiet "$$"; then
       sup_log "网关登记前检查未通过（${_quiet_reason:-transaction}）"
-      lock_drop core; sup_nap 30; continue
+      lock_drop core; supervisor_gate_nap; continue
     fi
+    quiet_fails=0
     if ! guard_first_launch "$_cs"; then
       sup_log '❌ 无法保存初次启动保护记录；保留数据库并等待重试'
       lock_drop core; sup_nap 30; continue
@@ -4367,8 +4406,14 @@ uiop_exec_action() (
   exec sh "$SELF" "$@"
 )
 cmd_uiop_run() {
-  local _req=$1 _exit=0 _dir _id _state _cmd _age _rc
-  shift && uiop_id "$_req" && uiop_write_args "$@" && lock_take uiop 5 || return 1
+  local _req=$1 _exit=0 _dir _id _state _cmd _age _rc _contained=0
+  shift && uiop_id "$_req" && uiop_write_args "$@" || return 1
+  # The WebUI spawns this worker from the manager app's cgroup. Leave it before
+  # forking the action: a cached-app freeze or kill of the manager must not
+  # suspend or end the task. This only moves our own process; the task lease,
+  # generation and argv checks below still decide whether anything runs.
+  leave_app_cgroup 2>/dev/null || _contained=1
+  lock_take uiop 5 || return 1
   uiop_load
   if [ "$_dir" != "$UIOP" ] || [ "$_req" != "$_id" ] || [ "$*" != "$_cmd" ] || [ "$_state" != RUNNING ] ||
      ! cd "$UIOP" || [ -e pid ] || [ -e cleared ] || ! lock_take uiop-worker 0; then
@@ -4377,6 +4422,9 @@ cmd_uiop_run() {
   # Pin the directory, not the mutable slot name, for BOTH output and exit code.
   if ! : > ./guarded || ! atomic_record ./pid "$$"; then lock_drop uiop-worker; lock_drop uiop; return 1; fi
   lock_drop uiop
+  if [ "$_contained" = 1 ]; then
+    echo '⚠️ 未能把后台任务移出管理器的进程分组；管理器进入后台时任务可能暂停，回到管理页后继续。' >> ./out
+  fi
   uiop_exec_action "$@" >> ./out 2>&1 || _exit=$?
   atomic_record ./rc "$_exit"; _exit=$?
   lock_drop uiop-worker; return "$_exit"

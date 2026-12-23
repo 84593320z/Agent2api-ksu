@@ -109,6 +109,17 @@ function beforeLoad(origin) {
   const ctl = 'sh /data/adb/modules/agent2api/agent2api-ctl ';
   const replies = new Map([[ctl + 'status-json', JSON.stringify(status)], [ctl + 'uiop status', 'V2 NONE -'],
     [ctl + 'log 300', 'INFO fixture gateway ready'], [ctl + 'supervisor-log 200', 'INFO fixture supervisor ready']]);
+  // Another page started this task. Only observation is allowed; even clear-if
+  // is unexpected here. Hold RUNNING until the rendered dock has been exercised.
+  state.observeTask = () => {
+    const id = 'a'.repeat(32), head = ctl + 'uiop status', pinned = head + ' ' + id;
+    const running = `V2 RUNNING ${id}\nlan off\n65\n`;
+    replies.set(head, running); replies.set(pinned, running);
+    return () => {
+      const done = `V2 DONE ${id} 75\nlan off\n68\n`;
+      replies.set(head, done); replies.set(pinned, done);
+    };
+  };
   state.withoutGateway = reason => {
     const conflict = reason === 'port_conflict', timedOut = reason === 'status_timeout';
     replies.set(ctl + 'status-json', JSON.stringify(reason ? {
@@ -144,6 +155,17 @@ async function exercise(width, mock) {
   async function until(test, message, timeout = 4000) {
     const start = performance.now();
     while (!test()) { clean(); check(performance.now() - start < timeout, message); await new Promise(r => setTimeout(r, 20)); }
+  }
+  async function tap(selector) {
+    // A DOM click alone would also succeed behind a mask or outside the viewport.
+    await until(() => {
+      const b = document.querySelector(selector);
+      if (!b || b.disabled || !visible(b)) return false;
+      const r = b.getBoundingClientRect();
+      return r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight &&
+        b.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+    }, 'unreachable control: ' + selector);
+    one(selector).click();
   }
   function layout(name) {
     const pages = all('.page').filter(visible), current = all('#nav [aria-current="page"]');
@@ -194,7 +216,23 @@ async function exercise(width, mock) {
     state.withoutGateway('supervisor_pending'); visit('home');
     await until(() => text('#statusWhy').includes('守护进程已登记'), 'missing pending status reason', 9000);
     closed(); layout('home'); check(text('#heroT') === '网关状态未知', 'pending classified as stopped');
+    const finish = state.observeTask();
     state.withoutGateway(''); one('#staleBanner').click();
+    const collapse = '.progress-sheet[aria-modal="true"] .progress-collapse';
+    await tap(collapse);
+    check(one('#btnToggle').disabled && one('[data-sw="lan"]').getAttribute('aria-disabled') === 'true',
+      'collapsed task released write controls');
+    const reads = state.statusReads;
+    await tap('.op-progress-status'); layout('home');
+    await until(() => state.statusReads > reads, 'dock did not request a fresh status');
+    await tap('.op-progress-logs'); layout('logs');
+    await until(() => text('#logOut').includes('fixture supervisor ready'), 'dock did not load the supervisor log');
+    await tap('.op-progress-open'); await tap(collapse);
+    finish();
+    await until(() => !document.querySelector('.op-dock') && !document.body.classList.contains('op-docked') &&
+      text('#opReceipt').includes('返回 75'), 'observed task did not close with its receipt');
+    // The receipt can arrive before the closing sheet's mask has faded out.
+    await tap('#chips [data-tab="gw"]'); visit('home');
     await until(() => !one('#btnToggle').disabled && text('#localUrl') === 'http://127.0.0.1:3100/v1',
       'retry did not restore the verified snapshot');
     check(!visible(one('#statusNotice')), 'stale notice survived recovery');

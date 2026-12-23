@@ -262,6 +262,13 @@ pre.out.empty{color:var(--sum);font-family:var(--font);font-size:14px;text-align
 .plog:empty{display:none}
 /* Scroll the focused dialog, not the polling output node: new progress cannot pull the reader to the end. */
 .progress-sheet .plog{max-height:none;overflow:visible}.progress-sheet .prog{position:sticky;top:0;background:var(--dlg-bg);padding-block:4px}
+.op-dock{position:fixed;left:12px;right:12px;bottom:calc(72px + env(safe-area-inset-bottom));z-index:40;display:flex;align-items:center;gap:12px;
+  padding:12px 14px;border:1px solid var(--outline);border-radius:18px;background:var(--dlg-bg);color:var(--on);box-shadow:0 6px 24px rgba(0,0,0,.2)}
+body.op-docked{padding-bottom:calc(236px + env(safe-area-inset-bottom))}
+.op-dock[hidden]{display:none!important}.op-dock .op-dock-copy{flex:1;min-width:0}.op-dock .op-dock-title{font-size:15px;font-weight:600;overflow-wrap:anywhere}
+.op-dock .op-dock-time,.op-dock .op-dock-note{font-size:12px;color:var(--sum);margin-top:2px;overflow-wrap:anywhere}
+.op-dock .op-dock-actions{display:flex;gap:6px;flex:none}.op-dock .btn{min-height:44px;padding:9px 11px;border-radius:14px;font-size:14px}
+@media (max-width:420px){.op-dock{align-items:flex-start;flex-wrap:wrap}.op-dock .op-dock-copy{flex-basis:100%}.op-dock .op-dock-actions{width:100%}.op-dock .op-dock-actions .btn{flex:1}}
 .mini.tap{cursor:pointer;transition:transform .2s cubic-bezier(.22,1.1,.36,1)}
 .mini.tap:active{transform:scale(.94)}
 .mini.tap{width:100%;border:0;text-align:left;color:var(--on);font:inherit}
@@ -793,7 +800,7 @@ window.addEventListener('pagehide', () => {
   invalidate('已离开页面，需重新读取状态');
 });
 window.addEventListener('pageshow', () => {
-  if (pageAway) { pageAway = false; if (!opHidden() && !opActive) reconnectOnForeground(); }
+  if (pageAway) { pageAway = false; if (!opHidden()) reconnectOnForeground(); }
 });
 document.addEventListener('visibilitychange', () => { if (document.hidden) ++opVisibility; });
 function opForeground() {
@@ -825,11 +832,65 @@ async function pollOp(id) {
   if (!lines[1] || opCommand(lines[1]) !== lines[1] || !/^\d+$/.test(lines[2] || '') || !Number.isSafeInteger(+lines[2])) return invalid;
   return { state, id: found, cmd: lines[1], rc: rc === undefined ? null : +rc, secs: +lines[2], out: lines.slice(3).join('\n').trim() };
 }
+function opWaitText(seconds) {
+  const s = Math.max(0, Number(seconds) || 0);
+  return '已用 ' + s + ' 秒' + (s >= 60 ? '。耗时较长时，可能是系统暂停了后台任务；可收起查看服务状态和日志，任务不会被取消或重复提交。' : '');
+}
 function opSheet(title) {
-  const ui = sheet('<div class="prog"><div class="ring"></div><div><div class="pt"></div><div class="ps">请稍候…</div></div></div><pre class="plog"></pre>');
-  ui.d.querySelector('.pt').textContent = title || '正在处理';
-  ui.d.addEventListener('keydown', e => { if (e.key === 'Tab') { e.preventDefault(); ui.d.focus(); } });
-  ui.d.focus(); return ui;
+  const state = { title: title || '正在处理', seconds: 0, output: '', live: false, modal: null, dock: null, closed: false };
+  const docked = on => document.body.classList.toggle('op-docked', on);
+  const updateView = () => {
+    if (state.modal) {
+      state.modal.d.querySelector('.pt').textContent = state.title;
+      state.modal.d.querySelector('.ps').textContent = opWaitText(state.seconds);
+      state.modal.d.querySelector('.plog').textContent = state.live ? state.output : '';
+    }
+    if (state.dock) {
+      state.dock.querySelector('.op-dock-title').textContent = state.title;
+      state.dock.querySelector('.op-dock-time').textContent = '已用 ' + state.seconds + ' 秒';
+    }
+  };
+  const collapse = () => {
+    if (state.closed || !state.modal) return;
+    state.modal.close(); state.modal = null;
+    const dock = document.createElement('section'); dock.className = 'op-dock'; dock.setAttribute('role','region');
+    dock.setAttribute('aria-label','后台任务进度');
+    dock.innerHTML = '<div class="op-dock-copy"><div class="op-dock-title"></div><div class="op-dock-time"></div><div class="op-dock-note">收起不会取消或重复提交任务；完成前暂不能修改设置。</div></div>' +
+      '<div class="op-dock-actions"><button type="button" class="btn pri op-progress-open">查看进度</button><button type="button" class="btn op-progress-status">服务状态</button><button type="button" class="btn op-progress-logs">查看日志</button></div>';
+    dock.querySelector('.op-progress-open').onclick = expand;
+    dock.querySelector('.op-progress-status').onclick = () => { go('home'); return reconnect(true); };
+    dock.querySelector('.op-progress-logs').onclick = () => go('logs','sup');
+    document.body.appendChild(dock); state.dock = dock; docked(true); updateView();
+    dock.querySelector('.op-progress-open').focus();
+  };
+  const expand = () => {
+    if (state.closed || state.modal) return;
+    const modal = sheet('<div class="prog"><div class="ring"></div><div><div class="pt"></div><div class="ps">任务仍在运行</div></div></div><pre class="plog"></pre><div class="btns"><button type="button" class="btn progress-collapse">收起并查看状态</button></div>');
+    state.modal = modal;
+    if (state.dock) { state.dock.remove(); state.dock = null; docked(false); }
+    modal.d.querySelector('.progress-collapse').onclick = collapse;
+    modal.d.addEventListener('keydown', e => {
+      if (e.key !== 'Tab') return;
+      const controls = [...modal.d.querySelectorAll('button')].filter(button => !button.disabled);
+      if (!controls.length) { e.preventDefault(); modal.d.focus(); return; }
+      const index = controls.indexOf(document.activeElement);
+      e.preventDefault();
+      controls[e.shiftKey ? (index <= 0 ? controls.length - 1 : index - 1) : (index < 0 || index === controls.length - 1 ? 0 : index + 1)].focus();
+    });
+    updateView(); modal.d.focus();
+  };
+  const ui = {
+    get d() { return state.modal && state.modal.d; },
+    setTitle(value) { state.title = value || '正在处理'; updateView(); },
+    update(p, live = false) { state.seconds = Math.max(0, Number(p.secs) || 0); if (live) { state.live = true; state.output = p.out || ''; } updateView(); },
+    collapse, expand,
+    close() {
+      if (state.closed) return; state.closed = true;
+      if (state.modal) state.modal.close(); if (state.dock) { state.dock.remove(); docked(false); }
+      state.modal = state.dock = null;
+    },
+  };
+  expand(); return ui;
 }
 const opBusy = '已有后台任务在运行，本次操作未开始。请任务完成后重试。';
 const protocolUnknown = '尚未确认控制脚本的 V2 任务协议；仅供读取。请重试读取或同时更新模块与管理页。';
@@ -872,7 +933,7 @@ async function runOp(args, opts = {}) {
       // The old view may have disappeared during clear. Even NONE at its own
       // generation is not permission to silently repeat that user's action.
       const name = prior.cmd.split(' ')[0];
-      if (ui) ui.d.querySelector('.pt').textContent = OP_TITLES[name] || '正在处理';
+      if (ui) ui.setTitle(OP_TITLES[name] || '正在处理');
       const r = await followOp(ui, {}, prior, false, head.state === 'NONE' ? null : head);
       await reportTask(prior, r, true, true);
       return { rc: null, reconciled: true, restoredCommand: r.terminal === 'DONE' ? prior.cmd : null,
@@ -886,10 +947,11 @@ async function runOp(args, opts = {}) {
     catch (_) { return { rc: null, out: '无法生成任务编号，本次操作未开始。' }; }
     const op = { id, cmd };
     rememberOp(op); // before spawn, even if its acknowledgement never arrives
+    taskNotice = '后台任务进行中；完成前暂不能修改设置。'; render();
     const st = await opCall('submit', id, head.id, ...cmd.split(' '));
     const ack = st.stdout.trim();
     if ((st.errno === 3 && ack === 'V2 BUSY ' + id) || (st.errno === 1 && ack === 'V2 REJECTED ' + id)) {
-      forgetOp(op); return { rc: null, out: restore ? '回滚任务或恢复方案已失效或正忙，未提交数据库恢复。' : st.errno === 3 ? opBusy : '无法启动后台任务' };
+      forgetOp(op); taskNotice = ''; return { rc: null, out: restore ? '回滚任务或恢复方案已失效或正忙，未提交数据库恢复。' : st.errno === 3 ? opBusy : '无法启动后台任务' };
     }
     // A bridge error, timeout or malformed reply is NOT evidence of non-start.
     const r = await followOp(ui, opts, op, st.errno === 0 && ack === 'V2 STARTED ' + id);
@@ -913,10 +975,7 @@ async function followOp(ui, opts, op, accepted, first) {
     }
     if (p.id !== op.id || p.cmd !== op.cmd) return { rc: -3, replaced: true, out: '后台任务已切换，无法确认本次结果。' };
     accepted = true; misses = 0;
-    if (ui) {
-      ui.d.querySelector('.ps').textContent = '已用 ' + p.secs + ' 秒' + (p.secs > 20 ? '，离开本页后任务也会继续' : '');
-      if (opts.live) { const pl = ui.d.querySelector('.plog'); pl.textContent = p.out; pl.scrollTop = pl.scrollHeight; }
-    }
+    if (ui) ui.update(p, opts.live);
     if (opts.onOutput) opts.onOutput(p.out);
     if (p.state === 'DONE') return { rc: p.rc, out: p.out, terminal: 'DONE' };
     if (p.state === 'LOST') return { rc: -3, out: p.out || '后台任务意外退出', terminal: 'LOST' };
@@ -1000,7 +1059,8 @@ async function finishOpResult(name, r, resumed = false, target = '') {
     updateFeedback(lines.join('\n'), r.rc !== 0 || !match || s.updating || s.transaction_pending === true || !s.healthy);
   } else if (r.rc === 75 && ['start','restart','lan'].includes(name)) {
     const msg = prefix + '请求已受理，任务返回时健康状态尚未确认；不会自动重试。\n' +
-      '随后复核：' + healthText(s) + (name === 'lan' ? '。' + exposure(s, s && listenerState(s)) : '') + '。';
+      '随后服务状态只读复核' + (s ? '（' + snapshotTime() + '）' : '（读取失败）') + '：' + healthText(s) +
+      (name === 'lan' ? '。' + exposure(s, s && listenerState(s)) : '') + '。';
     serviceFeedback(name, msg);
   } else if (name === 'lan') {
     serviceFeedback(name, prefix + exposure(s, s && listenerState(s)) + (r.rc !== 0 ? '；请核对状态与日志。' : ''));
@@ -1838,14 +1898,18 @@ window.addEventListener('scroll', onScroll, { passive: true });
 
 /* ── 启动 ─────────────────────────────────────────────────── */
 function reconnectOnForeground() {
-  if (foregroundReadStarted || opActive || opHidden() || !hasBridge()) return;
+  if (foregroundReadStarted || opHidden() || !hasBridge()) return;
   foregroundReadStarted = true;
+  // Keep the task's single pinned V2 poller. Foreground recovery is a separate,
+  // read-only service snapshot and must never turn into a submit or task resume.
+  if (opActive) return refresh(true);
   const foregroundRecheck = RETRYABLE_STATUS.has(statusErrorCode) || hasNonretryableUnknown();
   const preserveUnknownGuard = hasNonretryableUnknown();
   return reconnect(false, foregroundRecheck && RETRYABLE_STATUS.has(statusErrorCode), foregroundRecheck, false, preserveUnknownGuard);
 }
 async function reconnect(manual = false, automaticRetry = false, foregroundRecheck = false, allowExhausted = false, skipTaskResume = false) {
-  if (opActive || opHidden() || !hasBridge()) return;
+  if (opHidden() || !hasBridge()) return;
+  if (opActive) return refresh(true, manual);
   if (!manual && statusErrorCode && !canRetryStatus() && !foregroundRecheck && !allowExhausted) return;
   const s = await refresh(foregroundRecheck, manual, automaticRetry);
   if (!skipTaskResume && !intentActive && ((s && s === freshStatus()) || savedOp())) return resumeOp(manual);
@@ -1875,7 +1939,7 @@ document.addEventListener('visibilitychange', () => {
   else if (!foregroundReadStarted) invalidate('页面可见性已变化，需重新读取状态');
   clearTimeout(startupPollTimer); startupPollTimer = null;
   if (document.hidden) return;
-  if (!opActive && hasBridge()) reconnectOnForeground();
+  if (hasBridge()) reconnectOnForeground();
   timer = setInterval(tick, 5000);
 });
 </script>

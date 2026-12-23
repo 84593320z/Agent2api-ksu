@@ -510,6 +510,63 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(trace.count('retry-wait'), 1)
         self.assertNotIn('forbidden-wait', trace)
 
+    def test_supervisor_gate_rechecks_an_incomplete_observation_once_but_never_a_writer(self):
+        trace, _ = self.shell(r'''
+        _boot_start=0; n=0
+        quiescent() { n=$((n+1)); if [ "$n" = 1 ]; then _quiet_reason=fd_list; return 3; fi; _quiet_reason=; return 0; }
+        sleep() { must test "$1" = 1; trace supervisor-retry; }
+        must supervisor_start_quiet; must test "$n" = 2
+        must grep -q '^log 停写检查暂时无法完成（fd_list）' "$D/trace"
+        # A second incomplete observation is still a refusal; never loop.
+        n=0; quiescent() { n=$((n+1)); _quiet_reason=fd_target; return 3; }
+        rc=0; supervisor_start_quiet || rc=$?; must test "$rc:$n:$_quiet_reason" = 3:2:fd_target
+        # Positive writer or old-session evidence is never retried.
+        sleep() { trace forbidden-wait; }
+        for reason in db_open old_session; do
+          n=0; quiescent() { n=$((n+1)); _quiet_reason=$reason; return 1; }
+          rc=0; supervisor_start_quiet || rc=$?; must test "$rc:$n:$_quiet_reason" = "1:1:$reason"
+        done
+        # A stop requested during the pause still wins after a clean recheck.
+        n=0; quiescent() { n=$((n+1)); if [ "$n" = 1 ]; then _quiet_reason=proc_stat; return 3; fi; _quiet_reason=; return 0; }
+        sleep() { : > "$STOPF"; }
+        rc=0; supervisor_start_quiet || rc=$?; must test "$rc:$n:$_quiet_reason" = 1:2:stop_requested
+        # Outside the supervisor and boot paths, a manual start does not wait.
+        must rm "$STOPF"; n=0; sleep() { trace forbidden-manual-wait; }
+        quiescent() { n=$((n+1)); _quiet_reason=fd_list; return 3; }
+        rc=0; start_quiet || rc=$?; must test "$rc:$n" = 3:1
+        ''')
+        self.assertEqual(trace.count('supervisor-retry'), 2)
+        self.assertNotIn('forbidden-wait', trace)
+        self.assertNotIn('forbidden-manual-wait', trace)
+
+    def test_supervisor_gate_backoff_is_short_only_for_incomplete_observations(self):
+        trace, _ = self.shell(r'''
+        sup_nap() { trace "nap $1"; }; quiet_fails=0
+        for i in 1 2 3 4 5 6 7; do _quiet_reason=fd_list; supervisor_gate_nap; done
+        for reason in db_open old_session records; do _quiet_reason=$reason; supervisor_gate_nap; done
+        _quiet_reason=proc_stat; supervisor_gate_nap; _quiet_reason=; supervisor_gate_nap
+        ''')
+        self.assertEqual([x for x in trace if x.startswith('nap ')],
+                         ['nap 1', 'nap 2', 'nap 4', 'nap 8', 'nap 15', 'nap 30', 'nap 30',
+                          'nap 30', 'nap 30', 'nap 30', 'nap 1', 'nap 30'])
+
+    def test_supervisor_loop_retries_an_incomplete_backup_gate_with_short_backoff(self):
+        trace, _ = self.shell(r'''
+        rollback_images; rounds=0
+        sync_core() { :; }; escape_cgroup() { :; }; start_ticker() { :; }
+        backup_db_for() {
+          rounds=$((rounds+1)); _quiet_reason=fd_list
+          [ "$rounds" -lt 3 ] || : > "$STOPF"
+          return 1
+        }
+        sup_nap() { must_not test -d "$D/held-core"; trace "nap $1"; }
+        must cmd_supervise; must test "$rounds" = 3
+        must_not db_exists "$PIDF"; must test "$(cat "$STATEF")" = stopped
+        must assert_displaced_untouched
+        ''')
+        self.assertEqual([x for x in trace if x.startswith('nap ')], ['nap 1', 'nap 2', 'nap 4'])
+        self.assertEqual(sum(x.startswith('log 启动前备份检查未通过（fd_list）') for x in trace), 3)
+
     def test_boot_retries_transient_proc_evidence_once_within_deadline(self):
         trace, _ = self.shell(r'''
         _boot_start=1; _boot_deadline=30000; _before_stop=absent; A2A_AUTOSTART=1

@@ -871,7 +871,7 @@ test('start, restart and LAN rc 75: acknowledge exactly one submit, separate lat
       live_lan:null, live_port:null, live_panel_port:null, live_url_host:null, pending_restart:null}; return {rc:75,out:'output is not a health receipt'}; };
     await ui.fire(selector); assert.deepEqual(ui.ops,[cmd]); const receipt = ui.id('opReceipt'); assert.equal(receipt.hidden,false);
     assert.match(receipt.textContent,/返回 75.*已受理.*健康状态尚未确认.*不会自动重试/s);
-    assert.match(receipt.textContent,cmd === 'restart' ? /随后复核：.*健康检查通过/ : /随后复核：.*健康检查未通过/);
+    assert.match(receipt.textContent,cmd === 'restart' ? /随后服务状态只读复核.*健康检查通过/ : /随后服务状态只读复核.*健康检查未通过/);
     if (cmd === 'lan on') assert.match(receipt.textContent,/实际监听：未知.*请求设置：允许/);
     assert.equal(ui.id('lanItem').hidden,true); assert.equal(ui.id('panelUrl').textContent,'当前不可用');
     await ui.fire('#staleBanner'); assert.deepEqual(ui.ops,[cmd]);
@@ -1030,4 +1030,101 @@ test('concurrent status reads coalesce; bridge and controller timeouts revoke st
   assert.equal(ui.id('btnToggle').textContent,'启动'); late.resolve(running()); await tick();
   assert.equal(ui.id('btnToggle').textContent,'启动'); assert.equal(ui.id('localUrl').textContent,'当前不可用');
   ui.clock += 5000; await ui.run('tick()'); assert.equal(reads(),initial+6); assert.deepEqual(ui.ops,[]);
+});
+
+test('long task collapses to read-only status/logs, foreground rechecks once, and never resubmits', async () => {
+  const ui = fixture(); await tick();
+  const task = deferred();
+  ui.onOp = cmd => { assert.equal(cmd,'lan on'); ui.status = {...running(),lan:true,live_lan:true}; return task.promise; };
+  ui.onCommand = cmd => cmd.endsWith(' supervisor-log 200') ? {stdout:'safe supervisor fixture'} : failed;
+  ui.answers.push(yes);
+  const pending = ui.fire('[data-sw="lan"]'); await tick(); await tick();
+  assert.deepEqual(ui.ops,['lan on']);
+  const collapseButton = ui.doc.querySelector('.progress-collapse');
+  assert.ok(collapseButton,'the default progress dialog remains visible until explicitly collapsed');
+  let tabPrevented = false;
+  ui.doc.querySelector('.dlg').events.keydown[0]({key:'Tab',preventDefault(){tabPrevented = true;}});
+  assert.equal(tabPrevented,true); assert.equal(ui.doc.activeElement,collapseButton,'the collapse action stays keyboard reachable');
+  assert.match(ui.id('statusWhy').textContent,/后台任务进行中/);
+
+  collapseButton.click();
+  const dock = ui.doc.querySelector('.op-dock'); assert.ok(dock,'collapse leaves a small progress dock');
+  assert.match(dock.textContent,/不会取消或重复提交任务.*暂不能修改设置/);
+  assert.equal(ui.doc.body.classList.contains('op-docked'),true,'the page reserves room above the dock');
+  assert.equal(ui.run('opWaitText(59)'),'已用 59 秒');
+  assert.match(ui.run('opWaitText(60)'),/可能是系统暂停了后台任务.*不会被取消或重复提交/);
+  await assertClosed(ui);
+  assert.deepEqual(ui.ops,['lan on'],'collapsed progress cannot start another write');
+
+  const taskReads = () => ui.cmds.filter(c => / uiop status(?: |$)/.test(c)).length;
+  const beforeTaskReads = taskReads(), beforeStatus = ui.cmds.filter(c => c.endsWith(' status-json')).length;
+  await ui.doc.querySelector('.op-progress-status').click(); await tick();
+  assert.equal(ui.cmds.filter(c => c.endsWith(' status-json')).length,beforeStatus + 1,'collapsed status action performs a read-only refresh');
+  assert.equal(taskReads(),beforeTaskReads); assert.deepEqual(ui.ops,['lan on']);
+  const afterManualStatus = ui.cmds.filter(c => c.endsWith(' status-json')).length;
+  await ui.doc.querySelector('.op-progress-logs').click(); await tick();
+  assert.equal(ui.id('logOut').textContent,'safe supervisor fixture');
+  assert.equal(taskReads(),beforeTaskReads,'viewing logs does not create a second task poller');
+  assert.deepEqual(ui.ops,['lan on']);
+
+  const clearsBeforeHide = ui.cmds.filter(c => c.includes(' uiop clear-if ')).length;
+  ui.doc.hidden = true; ui.handlers.get('visibilitychange')(); ui.window.dispatchEvent(new Event('pagehide'));
+  ui.samples.push({...running(),lan:true,live_lan:true});
+  ui.doc.hidden = false; ui.window.dispatchEvent(new Event('pageshow')); ui.handlers.get('visibilitychange')(); await tick(); await tick();
+  assert.equal(ui.cmds.filter(c => c.endsWith(' status-json')).length,afterManualStatus + 1,'foreground performs one read-only service recheck');
+  assert.equal(taskReads(),beforeTaskReads,'foreground recheck does not duplicate the pinned task poller');
+  assert.equal(ui.cmds.filter(c => c.includes(' uiop clear-if ')).length,clearsBeforeHide,'hiding the page does not clear an unfinished task');
+  assert.equal(ui.run('freshStatus()').lan,true);
+  assert.equal(ui.id('snapshotStamp').hidden,false);
+  assert.match(ui.id('snapshotStamp').textContent,/本次状态读取/);
+  assert.deepEqual(ui.ops,['lan on']);
+
+  await ui.doc.querySelector('.op-progress-open').click();
+  assert.equal(ui.doc.querySelectorAll('.dlg').filter(d => d.getAttribute('aria-modal') === 'true').length,1,'viewing progress restores one modal');
+  assert.equal(ui.doc.querySelector('.op-dock'),null);
+  assert.equal(ui.doc.body.classList.contains('op-docked'),false);
+  assert.deepEqual(ui.ops,['lan on']);
+  task.resolve({rc:75,out:'task receipt fixture'}); await pending;
+  assert.deepEqual(ui.ops,['lan on']);
+  assert.equal(ui.doc.querySelector('.op-dock'),null);
+  assert.match(ui.id('opReceipt').textContent,/局域网设置回执.*返回 75/s);
+});
+
+test('resumed running task can collapse and finish without a second submit or empty dialog access', async () => {
+  const ui = fixture(); await tick(); const id = 'c'.repeat(32); let polls = 0;
+  ui.run(`rememberOp({id:'${id}',cmd:'lan on'})`);
+  ui.onWire = ([verb,pinned]) => {
+    if (verb === 'clear-if') return {stdout:'V2 CLEARED ' + pinned};
+    assert.equal(verb,'status'); assert.equal(pinned,id);
+    return ++polls === 1 ? {stdout:`V2 RUNNING ${id}\nlan on\n12\npending fixture`} :
+      {stdout:`V2 DONE ${id} 75\nlan on\n13\nfinished fixture`};
+  };
+  const resumed = ui.run('resumeOp()'); await tick(); await tick();
+  assert.equal(polls,1); assert.ok(ui.doc.querySelector('.progress-collapse'));
+  ui.doc.querySelector('.progress-collapse').click();
+  assert.ok(ui.doc.querySelector('.op-dock'));
+  assert.equal(ui.cmds.filter(c => c.includes(' uiop submit ')).length,0);
+  ui.advance(900); await tick(); await tick(); await resumed;
+  assert.equal(polls,2); assert.equal(ui.cmds.filter(c => c.includes(' uiop submit ')).length,0);
+  assert.equal(ui.cmds.filter(c => c.includes(' uiop clear-if ')).length,1);
+  assert.equal(ui.doc.querySelector('.op-dock'),null);
+  assert.match(ui.id('opReceipt').textContent,/上次任务返回 75/);
+});
+
+test('rc 75 receipt distinguishes the task result from the actual post-return service snapshot', async () => {
+  const healthy = fixture(); await tick(); healthy.answers.push(yes);
+  healthy.onOp = () => { healthy.status = {...running(),lan:true,live_lan:true,live_host:'0.0.0.0'}; return {rc:75,out:'task returned before health confirmation'}; };
+  await healthy.fire('[data-sw="lan"]');
+  assert.match(healthy.id('opReceipt').textContent,/返回 75.*不会自动重试/s);
+  assert.match(healthy.id('opReceipt').textContent,/随后服务状态只读复核（[^）]+）：服务运行中，健康检查通过。实际监听：允许局域网；请求设置：允许局域网/s);
+  assert.match(healthy.id('snapshotStamp').textContent,/本次状态读取/);
+  assert.equal(healthy.id('lanItem').hidden,false);
+  assert.deepEqual(healthy.ops,['lan on']);
+
+  const unreadable = fixture(); await tick(); unreadable.answers.push(yes);
+  unreadable.onOp = () => { unreadable.samples.push(failed); return {rc:75,out:'task result is not service state'}; };
+  await unreadable.fire('[data-sw="lan"]');
+  assert.match(unreadable.id('opReceipt').textContent,/返回 75.*随后服务状态只读复核（读取失败）：服务状态未知。实际监听：未知；请求设置：未知/s);
+  assert.equal(unreadable.id('lanItem').hidden,true);
+  assert.deepEqual(unreadable.ops,['lan on']);
 });

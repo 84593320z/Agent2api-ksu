@@ -395,6 +395,32 @@ ACTION
         [ "$(cmd_uiop poll)" = NONE ]; [ "$(cat "$UIOP/out")" = 'fixture pending' ]
         ''')
 
+    def test_app_cgroup_escape_reports_only_verified_containment(self):
+        # Relocate every cgroup path, including the /acct and /dev/cpuset ones that
+        # DEFS leaves alone, and replace SETUP's stub with the shipped wrapper.
+        shipped = SOURCE[SOURCE.index('leave_app_cgroup() {'):SOURCE.index('\npreflight() {')]
+        device = r'(?<![\w/])/(proc|sys|acct|dev/cpuset)/'
+        shipped = re.sub(device, r'$BOX/\1/', shipped)
+        self.assertIsNone(re.search(device, shipped))
+        self.assertEqual(shipped.count('$BOX/'), 7)
+        out = self.run_sh(shipped + r'''
+        set +e
+        mkdir -p "$BOX/sys/fs/cgroup" "$BOX/acct" "$BOX/dev/cpuset"
+        : > "$BOX/sys/fs/cgroup/cgroup.procs"; : > "$BOX/acct/cgroup.procs"; : > "$BOX/dev/cpuset/cgroup.procs"
+        echo '0::/' > "$P/$$/cgroup"; leave_app_cgroup; echo "root=$?"
+        [ ! -s "$BOX/sys/fs/cgroup/cgroup.procs" ] && [ ! -s "$BOX/acct/cgroup.procs" ] || exit 81
+        echo '0::/apps/uid_10388/pid_1' > "$P/$$/cgroup"
+        echo /top-app > "$P/$$/cpuset"
+        rc=0; leave_app_cgroup || rc=$?; echo "contained=$rc"
+        for f in sys/fs/cgroup acct dev/cpuset; do [ "$(cat "$BOX/$f/cgroup.procs")" = "$$" ] || exit 82; done
+        sup_log() { echo "log $*"; }; escape_cgroup; echo "escape=$?"
+        rm "$P/$$/cgroup"; leave_app_cgroup; echo "unreadable=$?"
+        exit 0
+        ''')
+        self.assertEqual([line for line in out.splitlines() if '=' in line or line.startswith('log ')],
+                         ['root=0', 'contained=1', 'log ⚠️ 未能脱离 App 的 cgroup，关闭管理器可能连带停止网关',
+                          'escape=0', 'unreadable=0'])
+
     def test_ui_update_policy_applied_only_by_the_admitted_worker(self):
         self.run_sh(r'''
         id=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; SELF=$BOX/inert-action

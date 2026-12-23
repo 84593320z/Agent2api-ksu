@@ -36,7 +36,7 @@ async function page(t, {decide, changeOffer, loseClear = false} = {}) {
   window.crypto = {getRandomValues: a => a.fill(++nonce)};
   const ctx = vm.createContext({window, document, URL, setInterval:() => 1, clearInterval(){}, setTimeout:() => 1, clearTimeout(){},
     ask: async d => { dialogs.push(d); return {index: dialogs.length === 1 ? 1 : (decide?.(must) ?? 1)}; },
-    progress:() => ({d:node('progress'),close(){}})});
+    progress:() => ({d:node('progress'),close(){},update(){},setTitle(){}})});
   program.runInContext(ctx); // preview until the fixture bridge is attached
   vm.runInContext('dialog = ask; opSheet = progress;',ctx); // only supply human decisions / progress DOM
   window.ksu = ctx.ksu = {toast(){}, spawn(cmd,_a,_o,handle) {
